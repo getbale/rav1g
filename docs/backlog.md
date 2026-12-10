@@ -56,6 +56,25 @@ have. The gap is in rav1d's own Rust code.
 Measure on the console in the idle state, paced playback first (late frames in 300 or 1200), full speed
 second; the heaviest one-tile 4K streams first (the 40 Mbps bar, the 60 Mbps clip as headroom).
 
+## 2. Fuzzing: damaged streams end in a clean error (2026-12-10, not started)
+
+**The gap.** rav1g has no fuzz targets. Argon and the conformance sets are valid streams; rav1d's patches
+(`third_party/rav1d/PATCHES.md`) and the parse-to-GPU sink (`crates/rav1g-parse/src/sink.rs`) have never
+been fed damaged input. On the GPU an index out of the range a shader assumes is not a clean crash but a
+hang or a removed device (the queue is not preempted, AGENTS.md), so the CPU side must bound everything it
+hands over.
+
+**Where to start, cheapest first.**
+
+1. `cargo fuzz` on Linux over `rav1g-parse` with the patched rav1d, seeded from the conformance streams
+   (never committed). The check that matters: every record and buffer the sink writes stays within the
+   limits the shaders assume (indices, block and tile counts, coefficient ranges), besides the usual
+   panics and overflows. A few days to set up, then overnight runs.
+2. The stream-facing parts of `crates/rav1g` on the CPU: headers, frame setup, sizes and dispatch counts
+   (the crate has about 900 `unsafe` uses). About a week.
+3. Damaged streams through the whole GPU decoder on the console (or Windows): each must give
+   `RAV1G_STATUS_CORRUPT_FRAME` or a skip, never a removed device. Needs the console lock.
+
 ## Smaller items
 
 - **A missing `PIPELINE states` line.** In one of four console launches of the test player with
