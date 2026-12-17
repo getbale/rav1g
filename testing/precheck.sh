@@ -1,7 +1,7 @@
 #!/bin/sh
 # The local check before a push: the checks of CI that run natively on Linux (gcc, g++, python3, cargo,
 # no GPU), for the files a change touches, with the flags CI gives them (.github/workflows/build.yml),
-# plus cargo fmt and, when the local images are there, the Windows cross-build and clippy.
+# plus cargo fmt and, when cargo-xwin and an LLVM are on the host, the Windows cross-build and clippy.
 #
 #   sh testing/precheck.sh                 the checks for the files changed against origin/main: commits,
 #                                          staged and unstaged changes, and untracked files
@@ -161,13 +161,25 @@ precheck_shader_regs() {
   return "$status"
 }
 
-# The jobs rust-cross (cargo xwin build) and clippy, in the local image localhost/rav1g-xwin (podman,
-# cargo-xwin, clang-cl, lld-link) with the host's cargo, rustup and xwin cache. The library embeds the
-# shader bytecode: RAV1G_SHADER_DIR if set, else the shaders built here by testing/shader_cache/shaders.py
-# with the Linux DXC of testing/shader_regs (its cache in $XDG_CACHE_HOME/rav1g/precheck).
+# The jobs rust-cross (cargo xwin build) and clippy, with host tools: cargo-xwin (cargo install --locked
+# cargo-xwin), the rustup target x86_64-pc-windows-msvc and an LLVM release for clang-cl and lld-link
+# (RAV1G_LLVM_DIR, default ~/.local/opt/llvm); cargo-xwin keeps the Windows CRT and SDK in its cache
+# (~/.cache/cargo-xwin) and downloads them only when it is missing. The library embeds the shader bytecode:
+# RAV1G_SHADER_DIR if set, else the shaders built here by testing/shader_cache/shaders.py with the Linux DXC
+# of testing/shader_regs (its cache in $XDG_CACHE_HOME/rav1g/precheck). Each cargo run goes through
+# heavy-run when the host has it (a shared memory budget for builds; a nested call just runs).
 precheck_xwin() {
-  if ! command -v podman > /dev/null 2>&1 || ! podman image exists localhost/rav1g-xwin; then
-    echo "SKIP: no local image localhost/rav1g-xwin (podman): no Windows cross-build, no clippy"
+  llvm_dir=${RAV1G_LLVM_DIR:-$HOME/.local/opt/llvm}
+  if ! cargo xwin --version > /dev/null 2>&1; then
+    echo "SKIP: no cargo-xwin (cargo install --locked cargo-xwin): no Windows cross-build, no clippy"
+    return 0
+  fi
+  if [ ! -x "$llvm_dir/bin/clang-cl" ] || [ ! -x "$llvm_dir/bin/lld-link" ]; then
+    echo "SKIP: no clang-cl and lld-link in $llvm_dir/bin (set RAV1G_LLVM_DIR): no Windows cross-build, no clippy"
+    return 0
+  fi
+  if ! rustup target list --installed 2> /dev/null | grep -qx x86_64-pc-windows-msvc; then
+    echo "SKIP: no rustup target x86_64-pc-windows-msvc (rustup target add x86_64-pc-windows-msvc)"
     return 0
   fi
   shader_dir=${RAV1G_SHADER_DIR:-}
@@ -180,25 +192,28 @@ precheck_xwin() {
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/rav1g/precheck
     shader_dir=$cache/shaders
     python3 testing/shader_cache/shaders.py build --dxc "$dxc" --cache "$cache/shader-cache" --root "$shader_dir" \
-      --jobs 4 | tail -n 1 || return 1
+      --jobs 4 > "$logs/xwin-shaders.txt" 2>&1 || { tail -n 20 "$logs/xwin-shaders.txt"; return 1; }
+    tail -n 1 "$logs/xwin-shaders.txt"
   fi
   shader_dir=$(cd "$shader_dir" && pwd)
-  mkdir -p target/precheck-xwin "$HOME/.cache/cargo-xwin"
+  mkdir -p target/precheck-xwin
+  heavy=
+  if command -v heavy-run > /dev/null 2>&1; then
+    heavy="heavy-run --preset cargo --name rav1g-precheck-xwin --"
+  fi
   # Clippy: a warning in a first-party file this change touches fails (-D warnings, for the change); the
   # warnings of the files it does not touch are listed, and those of third_party/rav1d (its upstream's
   # lint set) are left out.
-  # The image mounts the host's ~/.cargo, whose config.toml may name a compiler wrapper (sccache) or a linker
-  # (mold) the image does not have: both are switched off for the container (empty values override the config).
-  podman run --rm --security-opt label=disable -v "$repo:/src:ro" -v "$repo/target/precheck-xwin:/target" \
-    -v "$HOME/.cargo:/root/.cargo" -v "$HOME/.rustup:/root/.rustup:ro" -v "$HOME/.cache/cargo-xwin:/root/.cache/cargo-xwin" \
-    -v "$shader_dir:/shaders:ro" -e RAV1G_SHADER_DIR=/shaders -e CARGO_TARGET_DIR=/target \
-    -e RUSTC_WRAPPER= -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS= \
-    -e PATH=/root/.cargo/bin:/usr/local/bin:/usr/bin -e CARGO_TERM_COLOR=never -w /src localhost/rav1g-xwin \
-    sh -c 'set -e
-      echo "== cargo xwin build --release --locked --target x86_64-pc-windows-msvc"
-      cargo xwin build --release --locked --target x86_64-pc-windows-msvc
-      echo "== cargo xwin clippy --release --locked --target x86_64-pc-windows-msvc"
-      cargo xwin clippy --release --locked --target x86_64-pc-windows-msvc --message-format=short 2>&1 | tee /target/clippy.txt' || return 1
+  echo "== cargo xwin build --release --locked --target x86_64-pc-windows-msvc"
+  # shellcheck disable=SC2086
+  PATH="$llvm_dir/bin:$PATH" RAV1G_SHADER_DIR="$shader_dir" CARGO_TARGET_DIR="$repo/target/precheck-xwin" \
+    CARGO_TERM_COLOR=never $heavy cargo xwin build --release --locked --target x86_64-pc-windows-msvc || return 1
+  echo "== cargo xwin clippy --release --locked --target x86_64-pc-windows-msvc"
+  # shellcheck disable=SC2086
+  PATH="$llvm_dir/bin:$PATH" RAV1G_SHADER_DIR="$shader_dir" CARGO_TARGET_DIR="$repo/target/precheck-xwin" \
+    CARGO_TERM_COLOR=never $heavy cargo xwin clippy --release --locked --target x86_64-pc-windows-msvc \
+    --message-format=short > target/precheck-xwin/clippy.txt 2>&1 || { cat target/precheck-xwin/clippy.txt; return 1; }
+  cat target/precheck-xwin/clippy.txt
   grep -E '^[^ ]+:[0-9]+:[0-9]+: (warning|error)' target/precheck-xwin/clippy.txt | grep -v '^third_party/' > "$logs/clippy-first-party.txt" || true
   status=0
   while IFS= read -r line; do
