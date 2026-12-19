@@ -47,3 +47,11 @@ the logs. `/tmp` may be a small tmpfs: point `TMPDIR` at a directory on a disk w
 
 **Tools.** POSIX sh, git, gcc and g++, python3, cargo (for `tables_check`, `residual_clear_check` and
 fmt); cargo-xwin and an LLVM for `xwin`. No GPU.
+
+## cargo deny
+
+`cargo deny check` (with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) installed) checks the
+workspace's dependencies against `deny.toml`: known advisories, licences a BSD-2-Clause library may
+depend on, wildcard versions and unknown sources; duplicate versions are warnings. It is not part of the
+precheck or CI yet. Run it when `Cargo.lock` changes. An advisory without a fixed version goes into
+`deny.toml`'s ignore list with its reason.
