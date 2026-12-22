@@ -81,8 +81,8 @@ pub(crate) unsafe fn grow(dec: *mut Av1Core, td: *const av1_frame_thread_data, k
                 true,
                 &format!(
                     "MEMORY REFUSED pool {} grown for frame {frame}: {bytes} bytes ({:.1} MiB) for the new \
-                         backing and the margin of {:.1} MiB exceed the {:.1} MiB the application has left while \
-                         the old backing is still in use",
+                     backing and the margin of {:.1} MiB exceed the {:.1} MiB the application has left while \
+                     the old backing is still in use",
                     name.to_string_lossy(),
                     to_mib(bytes as u64),
                     to_mib(MEMORY_GUARD_MARGIN_BUFFER),

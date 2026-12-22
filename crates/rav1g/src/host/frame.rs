@@ -474,9 +474,9 @@ unsafe fn palette_buffer_for_frame(dec: *mut Av1Core, cm: &AV1_COMMON, td: &mut 
                 true,
                 &format!(
                     "MEMORY REFUSED palette buffer of slot {} (frame {} allows screen content tools): {size} \
-                         bytes ({:.1} MiB) and the margin of {:.1} MiB do not fit the {:.1} MiB the application has \
-                         left for the decoder. The frame is a decode error; nothing was allocated and the D3D12 \
-                         device is intact",
+                     bytes ({:.1} MiB) and the margin of {:.1} MiB do not fit the {:.1} MiB the application has \
+                     left for the decoder. The frame is a decode error; nothing was allocated and the D3D12 \
+                     device is intact",
                     td.slot_index,
                     td.frame_number,
                     to_mib(size),

@@ -119,12 +119,14 @@ typedef int64_t (*av1_memory_available_cb_fn_t)(void *priv);
  *
  * Nothing is added for the creation itself. Measured in a console app (limit
  * 1024 MiB): the pipeline states of av1_create_pipeline_cache_handle take
- * about 84 MiB of the app's memory, once per process. The first decoder
- * creation waits for them before it asks the callback, so they are in what
- * the callback reports (77 MiB in use before that creation, 160.8 MiB when
- * the callback was asked). Creating the 4096x2176 10-bit decoder with two
- * slots, 681.9 MiB of device buffers, then raised the app's memory to 812.7
- * MiB: by about 652 MiB, less than its buffers. The margin used to be 84 MiB,
+ * about 84 MiB of the app's memory, once per process. They are not a cost of
+ * the creation either: a creation waits for those its stream needs before it
+ * asks the callback, and takes 1 MiB off the answer for each one that is still
+ * queued or compiling. (When these numbers were measured it waited for all of
+ * them: 77 MiB in use before that creation, 160.8 MiB when the callback was
+ * asked.) Creating the 4096x2176 10-bit decoder with two slots, 681.9 MiB of
+ * device buffers, then raised the app's memory to 812.7 MiB: by about 652
+ * MiB, less than its buffers. The margin used to be 84 MiB,
  * from reading the pipeline states as a cost of the creation (51 MiB) and
  * adding 32 MiB; with a 4-image 4K output pool that refused the default
  * decoder in a fresh launch by 3.6 MiB. */
@@ -606,12 +608,11 @@ void av1_destroy_pipeline_cache_handle(void* handle);
 /*!\brief Wait until the pipeline states of the handle are created.
  *
  * With threads the creation above returns while they are still being
- * created, and the first decoder creation waits for them. An application that
- * measures its memory (aom_codec_dec_cfg_t::memory_available_cb, a log) waits
- * here first: the pipeline states are memory of the process, not of a
- * decoder, and stay until av1_destroy_pipeline_cache_handle. Returns 0 when
- * all were created. Not to be called while a decoder is being created with
- * the handle on another thread. */
+ * created, and a decoder creation waits only for those its stream needs. This
+ * leaves the threads at their priority. An application that measures its
+ * memory (a log) waits here first: the pipeline states are memory of the
+ * process, not of a decoder, and stay until av1_destroy_pipeline_cache_handle.
+ * Returns 0 when all were created. */
 int av1_wait_pipeline_cache_handle(void* handle);
 #ifdef __cplusplus
 }

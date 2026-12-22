@@ -89,14 +89,3 @@ hands over.
   frame: left unless the GPU comes near its ceiling.
 - **The CI colour job's ffmpeg download** hung past its timeout twice (2026-11-23, 2026-11-24); a rerun
   passed both times. A retry or a cached copy would stop the false failures.
-- **The pipeline states a stream needs, first.** `rav1g_device_create` compiles all 96 pipeline states
-  (about 6.5 s and 77 MiB on the console; a disk cache removes the device there, integration.md). A 10-bit
-  stream without film grain, super-resolution, scaled references or the display pass uses about half:
-  compiling those first and letting `rav1g_decoder_create` wait only for them would roughly halve the
-  first-open wait; leaving the rest uncompiled until a stream needs them would also save about 30-40 MiB,
-  at the cost of a compile (0.1-0.5 s) on first use mid-stream. Needs readiness per pipeline at every
-  dispatch site and a test mode that catches a missing one. Bale prewarms the device when an AV1 title's
-  Detail page opens, which hides the 6.5 s today. (The 6.5 s and 77 MiB were measured with 106; the
-  retired A/B switches took 10 with them on 2026-11-27: `-intrafilterlegacy` one, `-intrav2` four
-  (`intra_v2`, `intra_main`, both bit depths) and `-interfast` five (`inter_fast`, `inter_compound_fast`,
-  both bit depths, and `gen_pred_blocks_fast`).)

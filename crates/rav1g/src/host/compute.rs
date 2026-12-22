@@ -657,7 +657,8 @@ pub(crate) unsafe fn prepare_for_decoder(lib: *mut compute_shader_lib, needed: u
     log(
         false,
         &format!(
-            "PIPELINE decoder creation: needs {} states ({}), {missing} were not ready; waited {waited:.0} ms; {} states left for the background thread",
+            "PIPELINE decoder creation: needs {} states ({}), {missing} were not ready; waited {waited:.0} ms; {} \
+             states left for the background thread",
             needed_slots.len(),
             class::names(needed),
             scheduler(lib).unfinished()

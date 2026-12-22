@@ -172,9 +172,9 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
                     true,
                     &format!(
                         "MEMORY REFUSED buffer {name} grown for frame {frame}, which writes {} records: {:.1} \
-                             MiB more ({:.1} to {:.1} MiB) and the margin of {:.1} MiB do not fit the {:.1} MiB the \
-                             application has left for the decoder. The frame is a decode error; nothing was \
-                             allocated and the D3D12 device is intact",
+                         MiB more ({:.1} to {:.1} MiB) and the margin of {:.1} MiB do not fit the {:.1} MiB the \
+                         application has left for the decoder. The frame is a decode error; nothing was \
+                         allocated and the D3D12 device is intact",
                         records[index],
                         to_mib(added),
                         to_mib(current as u64),

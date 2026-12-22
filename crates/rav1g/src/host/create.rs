@@ -1283,7 +1283,7 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
         (*dec).memory_available_cb = cfg.memory_available_cb;
         (*dec).memory_available_priv = cfg.memory_available_priv;
         let count = unfinished_states((*dec).shader_lib);
-        if count != 0 {
+        if count != 0 && cfg.memory_available_cb.is_some() {
             log(
                 false,
                 &format!(

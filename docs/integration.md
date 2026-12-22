@@ -343,7 +343,8 @@ rav1g_decoder_create(device, &settings, &decoder);
   created"). The log names it ("MEMORY FAILED compute pipeline state ...").
 - **Memory.** A state keeps about 0.8–0.9 MiB on the console. At creation and each buffer growth
   the budget guard subtracts 1 MiB per queued or compiling state from the app's available memory.
-  A `MEMORY pipeline states` line gives the count and reserve at creation when work remains.
+  With `memory_available`, a `MEMORY pipeline states` line gives the count and reserve at creation when
+  work remains.
 - **Log lines.** `PIPELINE prepare: 56 of 96 states (...)` at the creation of a device that does not
   prepare all; `PIPELINE states: N created in X ms on T threads, Y ms in all; slowest (ms): ...` when the
   prepared states are complete, possibly long after the first decoder starts. The library logs each
