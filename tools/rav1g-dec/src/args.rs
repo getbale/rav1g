@@ -249,6 +249,8 @@ pub struct Globals {
     pub shader_pick: String,
     /// -prepare <list>: the pipeline states the device prepares; `None` is all of them.
     pub prepare: Option<rav1g::Prepare>,
+    /// -nopipelinewait
+    pub no_pipeline_wait: bool,
     /// -preparetest <mode>: `rav1g::switches::set_pipeline_prepare_test`.
     pub prepare_test: u32,
 }
@@ -446,6 +448,7 @@ pub fn usage() {
     say!("                        sdr, pq, hlg (display pass), grain, superres, scaled, core (none of these). The");
     say!("                        others are compiled when a decoder needs them ('PIPELINE ...' lines; docs/");
     say!("                        integration.md, \"Preparing the pipeline states\"). The output is the same");
+    say!("  -nopipelinewait       start decoding without waiting for all prepared pipeline states");
     say!("  -preparetest <mode>   the test of the on-demand states: 1 the device prepares nothing (a decoder creation");
     say!("                        or a frame compiles what it needs), 2 nothing is prepared anywhere (every state at");
     say!("                        its first dispatch). The output is the same");
@@ -623,6 +626,7 @@ pub fn parse_args(args: &[String], task: &mut Task, mut globals: Option<&mut Glo
                     "-playersmoke" => globals.player_smoke = value()?,
                     "-shaderpick" => globals.shader_pick = value()?,
                     "-prepare" => globals.prepare = Some(parse_prepare(&value()?)?),
+                    "-nopipelinewait" => globals.no_pipeline_wait = true,
                     "-preparetest" => {
                         let mode = value()?;
                         globals.prepare_test = match mode.as_str() {
@@ -840,6 +844,17 @@ mod tests {
         // -lowmem is the three parts it always was.
         assert_eq!(parts("32", true), Ok(LOWMEM_ALL));
         assert_eq!(LOWMEM_PARTS as u32, (rav1g::LowMemory::ALL | rav1g::LowMemory::LATE_FRAME_BUFFER).0);
+    }
+
+    #[test]
+    fn skipping_the_pipeline_wait_is_a_program_option() {
+        let mut globals = Globals::default();
+        assert!(!globals.no_pipeline_wait);
+        let mut task = Task::default();
+        let args = strings(&["-nopipelinewait"]);
+        parse_args(&args, &mut task, Some(&mut globals)).unwrap();
+        assert!(globals.no_pipeline_wait);
+        assert!(parse_args(&args, &mut task, None).is_err());
     }
 
     #[test]

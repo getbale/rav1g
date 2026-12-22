@@ -204,14 +204,17 @@ fn real_main() -> i32 {
     let pso_start = Instant::now();
     // The decoder's device: the program's D3D12 device and queue, and the pipeline states on it.
     let prepare = globals.prepare.unwrap_or(rav1g::Prepare::ALL);
-    let library = match Library::open(&dev, globals.capi, args::PSO_THREADS as u32, prepare) {
+    let wait = !globals.no_pipeline_wait;
+    let library = match Library::open(&dev, globals.capi, args::PSO_THREADS as u32, prepare, wait) {
         Ok(library) => library,
         Err(reason) => {
             say!("ERROR decoder device creation: {reason}");
             return EXIT_USAGE;
         }
     };
-    say!("PIPELINE states created in {:.0} ms", pso_start.elapsed().as_secs_f64() * 1000.0);
+    if wait {
+        say!("PIPELINE states created in {:.0} ms", pso_start.elapsed().as_secs_f64() * 1000.0);
+    }
     if globals.capi {
         say!("INTERFACE the decoder is used through the functions of rav1g.h (-capi)");
     }

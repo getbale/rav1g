@@ -351,8 +351,14 @@ pub enum Library {
 }
 
 impl Library {
-    /// Creates the decoder's device with the pipeline states of `prepare` and waits for them.
-    pub fn open(dev: &Device, capi: bool, threads: u32, prepare: rav1g::Prepare) -> Result<Library, String> {
+    /// Creates the decoder's device with the pipeline states of `prepare` and optionally waits for them.
+    pub fn open(
+        dev: &Device,
+        capi: bool,
+        threads: u32,
+        prepare: rav1g::Prepare,
+        wait: bool,
+    ) -> Result<Library, String> {
         if capi {
             // The device of rav1g_device_create when every state is prepared, as an application that
             // says nothing has it.
@@ -371,7 +377,7 @@ impl Library {
             }
             let library = Library::C(device);
             // SAFETY: a device of rav1g_device_create.
-            if unsafe { capi::rav1g_device_wait_pipelines(device) } != Rav1gStatus::Ok {
+            if wait && unsafe { capi::rav1g_device_wait_pipelines(device) } != Rav1gStatus::Ok {
                 return Err(c_text(capi::rav1g_last_error()));
             }
             Ok(library)
@@ -379,7 +385,9 @@ impl Library {
             let settings = rav1g::DeviceSettings { pipeline_threads: threads, prepare };
             let device = rav1g::Device::with_d3d12_settings(&dev.device, Some(&dev.queue), &settings)
                 .map_err(|e| e.to_string())?;
-            device.wait_pipelines().map_err(|e| e.to_string())?;
+            if wait {
+                device.wait_pipelines().map_err(|e| e.to_string())?;
+            }
             Ok(Library::Rust(device))
         }
     }
