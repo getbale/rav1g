@@ -166,26 +166,24 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
             let added = (size - current) as u64;
             // The allocator after the creation: the decode thread creates palette buffers with it.
             let _memory = (*dec).memory_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(available_cb) = (*dec).memory_available_cb {
-                let available = available_cb((*dec).memory_available_priv);
-                if available >= 0 && added + MEMORY_GUARD_MARGIN_BUFFER > available as u64 {
-                    log(
-                        true,
-                        &format!(
-                            "MEMORY REFUSED buffer {name} grown for frame {frame}, which writes {} records: {:.1} \
+            let available = super::create::available_budget(dec);
+            if available >= 0 && added + MEMORY_GUARD_MARGIN_BUFFER > available as u64 {
+                log(
+                    true,
+                    &format!(
+                        "MEMORY REFUSED buffer {name} grown for frame {frame}, which writes {} records: {:.1} \
                              MiB more ({:.1} to {:.1} MiB) and the margin of {:.1} MiB do not fit the {:.1} MiB the \
                              application has left for the decoder. The frame is a decode error; nothing was \
                              allocated and the D3D12 device is intact",
-                            records[index],
-                            to_mib(added),
-                            to_mib(current as u64),
-                            to_mib(size as u64),
-                            to_mib(MEMORY_GUARD_MARGIN_BUFFER),
-                            to_mib(available as u64)
-                        ),
-                    );
-                    return false;
-                }
+                        records[index],
+                        to_mib(added),
+                        to_mib(current as u64),
+                        to_mib(size as u64),
+                        to_mib(MEMORY_GUARD_MARGIN_BUFFER),
+                        to_mib(available as u64)
+                    ),
+                );
+                return false;
             }
             // Other frames in flight use shared buffers. The index list and the runs belong to this slot.
             if !waited && !matches!(index, INDEX_LIST | GRID_RUNS) {

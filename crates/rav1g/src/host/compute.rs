@@ -601,10 +601,16 @@ fn scheduler(lib: &ShaderLib) -> &Arc<Scheduler> {
     lib.scheduler.as_ref().expect("the library has its schedule")
 }
 
-/// `wait_shader_create_complete` of the C++: waits for the states the device prepared at its creation
-/// (the calling thread compiles those no thread has begun). Returns 0 when all were created, -1 without
-/// a library, else the codes of the failures or'ed. A state that could not be created stays failed: every
-/// later wait for it fails too.
+/// Count what can still add to the device's memory use.
+///
+/// # Safety
+/// `lib` is null or a live library.
+pub(crate) unsafe fn unfinished_states(lib: *mut compute_shader_lib) -> usize {
+    // SAFETY: the caller's contract.
+    unsafe { lib.cast::<ShaderLib>().as_ref() }.map_or(0, |lib| scheduler(lib).unfinished())
+}
+
+/// Wait for the prepared states without raising them. Return their failure codes or'ed, or -1 without a library.
 ///
 /// # Safety
 /// `lib` is null or a library of [`create_pipeline_library`].
@@ -613,16 +619,11 @@ unsafe fn wait_shader_create_complete(lib: *mut compute_shader_lib) -> c_int {
     let Some(shader_lib) = (unsafe { lib.cast::<ShaderLib>().as_ref() }) else {
         return -1;
     };
-    scheduler(shader_lib).wait(&shader_lib.batch, None)
+    scheduler(shader_lib).wait_plain(&shader_lib.batch)
 }
 
-/// What a decoder needs of the states of its device (`aom_codec_dec_cfg::pipelines_needed`,
-/// `pipelines_later`): the classes its creation waits for, and those it may need later, which are
-/// compiled in the background. The creation also waits for the states the device prepared, as every
-/// creation did before interface version 4: none of them is still being compiled, on the device's
-/// threads above normal priority, while the decoder's first frames are parsed. One line says what the
-/// creation needed and waited for, one per batch what was compiled for it, and one what goes to the
-/// background. Returns 0, or the codes of the states that could not be created or'ed.
+/// Wait only for the stream's required states and return their failure codes or'ed. Leave the rest of
+/// the batch to one background thread, with states the stream may need later ahead of the rest.
 ///
 /// # Safety
 /// `lib` is a library of [`create_pipeline_library`].
@@ -638,27 +639,12 @@ pub(crate) unsafe fn prepare_for_decoder(lib: *mut compute_shader_lib, needed: u
         return 0;
     }
     let start = Instant::now();
+    scheduler(lib).defer_batch();
     let needed_slots = slots_of(lib, needed);
     let missing = not_ready(lib, &needed_slots);
-    // The states of the stream first (at the priority of a waiter, with the device's threads), then
-    // every one of them and of the prepared states: this thread helps with what is left of both.
     let label = format!("on demand for the decoder creation ({})", class::names(needed & !lib.ready_classes()));
-    scheduler(lib).queue(&needed_slots, Priority::Needed, Some(&label));
-    let mut slots = lib.batch.clone();
-    slots.extend(needed_slots.iter().filter(|slot| !lib.batch.contains(slot)));
-    let prepared_missing = not_ready(lib, &lib.batch);
-    let code = scheduler(lib).wait(&slots, None);
-    log(
-        false,
-        &format!(
-            "PIPELINE decoder creation: needs {} states ({}), {missing} were not ready ({prepared_missing} of the \
-             {} prepared ones); waited {:.0} ms",
-            needed_slots.len(),
-            class::names(needed),
-            lib.batch.len(),
-            start.elapsed().as_secs_f64() * 1000.0
-        ),
-    );
+    let code = scheduler(lib).wait(&needed_slots, Some(&label));
+    let waited = start.elapsed().as_secs_f64() * 1000.0;
     let later = later & !needed & !lib.ready_classes();
     if later != 0 {
         let background: Vec<usize> = slots_of(lib, later);
@@ -668,6 +654,15 @@ pub(crate) unsafe fn prepare_for_decoder(lib: *mut compute_shader_lib, needed: u
             log(false, &format!("PIPELINE background: {} states ({}) queued", queued.len(), class::names(later)));
         }
     }
+    log(
+        false,
+        &format!(
+            "PIPELINE decoder creation: needs {} states ({}), {missing} were not ready; waited {waited:.0} ms; {} states left for the background thread",
+            needed_slots.len(),
+            class::names(needed),
+            scheduler(lib).unfinished()
+        ),
+    );
     code
 }
 

@@ -15,7 +15,8 @@
 //! the host pool; this one is an allocation of its own ([`Av1Core::new`], with its allocator), and the
 //! pool holds what the entropy decoder is given: its state, its buffer pool, its contexts and motion
 //! vectors, the tiles of the slots. Both exist before the budget guard asks the application what it has
-//! left, so the answer already has them, and the guard counts what comes after it: the device buffers.
+//! left, so the answer already has them, and the guard counts what comes after it: the device buffers and
+//! unfinished pipeline states.
 
 use std::ffi::{CStr, c_int, c_void};
 use std::fmt::Write as _;
@@ -26,7 +27,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::core::Interface;
 
 use super::completion::av1_drain_gpu_decoder;
-use super::compute::{prepare_for_decoder, upload_luts};
+use super::compute::{prepare_for_decoder, unfinished_states, upload_luts};
 use super::log::{clear_create_error, log, log_create_error};
 use super::memory::{Allocator, Plan, log_video_memory, memory_type_name};
 use super::pool::{COEF_CHUNK, KINDS, Kind, MODE_INFO_CHUNK, Pools, TXB_CHUNK};
@@ -691,6 +692,25 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     true
 }
 
+// A pipeline state keeps 0.8–0.9 MiB on the console. Count it before the callback, so a state
+// finishing during the call can only make the estimate conservative.
+const STATE_BYTES: i64 = 1 << 20;
+
+fn reserve_states(available: i64, unfinished: usize) -> i64 {
+    if available < 0 { available } else { (available - unfinished as i64 * STATE_BYTES).max(0) }
+}
+
+/// # Safety
+/// `dec` is live, with its library and the application's callback data.
+pub(crate) unsafe fn available_budget(dec: *const Av1Core) -> i64 {
+    // SAFETY: the caller's contract. Release the scheduler lock before calling the application.
+    unsafe {
+        let Some(callback) = (*dec).memory_available_cb else { return -1 };
+        let count = unfinished_states((*dec).shader_lib);
+        reserve_states(callback((*dec).memory_available_priv), count)
+    }
+}
+
 /// What the application has left for the decoder (`memory_available_cb`), for a creation that needs
 /// `needed` bytes: the first answer, the last one and the milliseconds between them; -1 without a
 /// callback or when the callback does not know. An answer that is too small is not taken at once: the
@@ -699,17 +719,10 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
 /// Bounded: AV1_MEMORY_GUARD_WAIT_MS, and AV1_MEMORY_GUARD_SETTLE_MS without a gain of 1 MiB ends it.
 ///
 /// # Safety
-/// The callback is the application's and `private` what it takes.
-unsafe fn settled_budget(
-    callback: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
-    private: *mut c_void,
-    needed: u64,
-) -> (i64, i64, u32) {
-    let Some(callback) = callback else {
-        return (-1, -1, 0);
-    };
+/// As for [`available_budget`].
+unsafe fn settled_budget(dec: *const Av1Core, needed: u64) -> (i64, i64, u32) {
     // SAFETY: the caller's contract, for every call below.
-    let first = unsafe { callback(private) };
+    let first = unsafe { available_budget(dec) };
     let mut available = first;
     let mut best = available;
     let mut waited_ms = 0u32;
@@ -722,7 +735,7 @@ unsafe fn settled_budget(
         std::thread::sleep(Duration::from_millis(u64::from(GUARD_POLL_MS)));
         waited_ms += GUARD_POLL_MS;
         // SAFETY: as above.
-        available = unsafe { callback(private) };
+        available = unsafe { available_budget(dec) };
         if available < 0 {
             break;
         }
@@ -1187,9 +1200,8 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
         if (*dec).shader_lib.is_null() {
             return create_failed(dec, &rcfg, Some(&vm_before), "no pipeline cache (dxPsos) given", E_POINTER.0);
         }
-        // The states the stream needs that the device has not prepared (docs/integration.md, "Preparing
-        // the pipeline states"), compiled now, before the buffers: what they take of the memory is then in
-        // what the budget guard sees. Those it may need later go to the background.
+        // The stream's required states exist before the budget check. Reserve space for the rest
+        // as long as they are queued or compiling.
         let shader_errors = prepare_for_decoder((*dec).shader_lib, cfg.pipelines_needed, cfg.pipelines_later);
         if shader_errors != 0 {
             return create_failed(dec, &rcfg, Some(&vm_before), "compute pipeline states (shaders)", shader_errors);
@@ -1270,6 +1282,16 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
         // afford.
         (*dec).memory_available_cb = cfg.memory_available_cb;
         (*dec).memory_available_priv = cfg.memory_available_priv;
+        let count = unfinished_states((*dec).shader_lib);
+        if count != 0 {
+            log(
+                false,
+                &format!(
+                    "MEMORY pipeline states: {count} unfinished, reserving {:.1} MiB",
+                    to_mib(count as u64 * STATE_BYTES as u64)
+                ),
+            );
+        }
         // The headroom: a decoder that fits the hard margin below can still leave the application so
         // little that the passes which read frame buffers run several times slower (docs/phase2-rav1d.md,
         // step 6). That is no reason to fail: the decoder is then created with fewer slots and frames
@@ -1282,8 +1304,7 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
                 let planned = planned_device_bytes(dec, &ResourceConfig::with_slots(cfg, next.slots)).0 as u64;
                 ladder.push((next, planned));
             }
-            let (_, available, waited_ms) =
-                settled_budget((*dec).memory_available_cb, (*dec).memory_available_priv, ladder[0].1 + headroom);
+            let (_, available, waited_ms) = settled_budget(dec, ladder[0].1 + headroom);
             let by_default = if cfg.frames_in_parse <= 0 && cfg.frame_slots == 0 {
                 format!(" (the default for {}x{})", rcfg.width as u32, rcfg.height as u32)
             } else {
@@ -1364,11 +1385,10 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
             let (planned, deferred) = planned_device_bytes(dec, &rcfg);
             (*dec).device_bytes = planned;
             let callback = (*dec).memory_available_cb;
-            let private = (*dec).memory_available_priv;
             let needed = planned as u64 + MEMORY_GUARD_MARGIN;
             // Not refused at once: the answer is asked again for as long as it keeps growing
             // (`settled_budget`).
-            let (first, available, waited_ms) = settled_budget(callback, private, needed);
+            let (first, available, waited_ms) = settled_budget(dec, needed);
             if callback.is_some() && first >= 0 && needed > first as u64 && available >= 0 {
                 log(
                     false,
@@ -1733,6 +1753,23 @@ pub(crate) unsafe extern "C" fn av1_destroy_gpu_decoder(dec: *mut Av1Core) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_reserve_preserves_unknown_budgets_and_stops_at_zero() {
+        let mut dec = Av1Core::new().unwrap();
+        // SAFETY: no library, and the callback needs no private data.
+        unsafe {
+            assert_eq!(available_budget(&*dec), -1);
+            unsafe extern "C" fn unknown(_: *mut c_void) -> i64 {
+                -7
+            }
+            dec.memory_available_cb = Some(unknown);
+            assert_eq!(available_budget(&*dec), -7);
+        }
+        assert_eq!(reserve_states(-7, 2), -7);
+        assert_eq!(reserve_states(123, 2), 0);
+        assert_eq!(reserve_states((3 << 20) + 123, 3), 123);
+    }
 
     #[test]
     fn a_bounded_line_cuts_like_snprintf() {

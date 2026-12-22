@@ -75,23 +75,21 @@ pub(crate) unsafe fn grow(dec: *mut Av1Core, td: *const av1_frame_thread_data, k
         let name = std::ffi::CStr::from_ptr(old.name);
         let frame = (*td).frame_number;
         let bytes = chunks * chunk_bytes(kind);
-        if let Some(available) = (*dec).memory_available_cb {
-            let available = available((*dec).memory_available_priv);
-            if available >= 0 && bytes as u64 + MEMORY_GUARD_MARGIN_BUFFER > available as u64 {
-                log(
-                    true,
-                    &format!(
-                        "MEMORY REFUSED pool {} grown for frame {frame}: {bytes} bytes ({:.1} MiB) for the new \
+        let available = super::create::available_budget(dec);
+        if available >= 0 && bytes as u64 + MEMORY_GUARD_MARGIN_BUFFER > available as u64 {
+            log(
+                true,
+                &format!(
+                    "MEMORY REFUSED pool {} grown for frame {frame}: {bytes} bytes ({:.1} MiB) for the new \
                          backing and the margin of {:.1} MiB exceed the {:.1} MiB the application has left while \
                          the old backing is still in use",
-                        name.to_string_lossy(),
-                        to_mib(bytes as u64),
-                        to_mib(MEMORY_GUARD_MARGIN_BUFFER),
-                        to_mib(available as u64)
-                    ),
-                );
-                return false;
-            }
+                    name.to_string_lossy(),
+                    to_mib(bytes as u64),
+                    to_mib(MEMORY_GUARD_MARGIN_BUFFER),
+                    to_mib(available as u64)
+                ),
+            );
+            return false;
         }
         let memory = &mut *(*dec).memory;
         let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device);

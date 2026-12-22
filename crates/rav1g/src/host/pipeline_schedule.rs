@@ -10,26 +10,23 @@
 //! (`compute.rs` has the states; docs/integration.md, "Preparing the pipeline states").
 //!
 //! A state is compiled once, by one thread, and is then ready for good (or failed for good). There are
-//! three priorities:
-//!
-//! - **Needed**: a decoder creation, a frame or a dispatch waits for the state. The waiting thread compiles
-//!   the states it waits for itself, next to up to `threads - 1` helper threads, so a waiter never waits
-//!   behind a queue: a state it needs is either compiled by it or already being compiled.
-//! - **Batch**: the states prepared at the device creation, on the device's threads (at most 6, as many
-//!   as the application gave; the console's 4 cores give no gain beyond 4).
-//! - **Background**: the states a decoder may need later (the scaled-reference inter states). One thread
-//!   at the lowest priority: it takes only what the 4 shared cores leave, and the decode thread never
-//!   compiles them unless a frame needs one right then.
+//! four priorities. Helpers take Needed and Batch, and one background thread takes any, highest first.
+//! Only Needed runs above normal on workers. The rest runs at the lowest priority so the application's
+//! UI can use the four shared cores. A decoder, frame or dispatch also compiles its own Needed states.
+//! The device wait leaves the work to the workers unless none can take it. Once a decoder starts, the
+//! background thread finishes the batch (Rest) after states the stream may need later (Background).
 //!
 //! Every thread of the schedule exits when there is nothing left for it: no thread waits idle while
 //! decoders run. Threads are started again by the next request.
 
+use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Instant;
+use windows::Win32::Foundation::HANDLE;
 
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_LOWEST,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_LOWEST,
 };
 
 use super::log::log;
@@ -38,19 +35,21 @@ use super::thread::{lock, spawn_thread};
 /// Who waits for a state.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Priority {
+    /// Prepared states left after a decoder starts.
+    Rest,
     /// Nobody yet: a state a decoder may need later.
-    Background = 0,
+    Background,
     /// The states the device prepares at its creation.
-    Batch = 1,
+    Batch,
     /// A creation, a frame or a dispatch.
-    Needed = 2,
+    Needed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Slot {
     Idle,
     Queued(Priority),
-    Compiling,
+    Compiling(Option<ThreadId>), // None for a waiter.
     Ready,
     Failed(i32),
 }
@@ -105,6 +104,11 @@ pub(crate) struct Scheduler {
     report: Box<ReportFn>,
 }
 
+fn raise(worker: &JoinHandle<()>) {
+    // SAFETY: the join handle owns this thread handle throughout the call.
+    let _ = unsafe { SetThreadPriority(HANDLE(worker.as_raw_handle()), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
 impl Scheduler {
     /// A schedule of `count` states, none of them compiled, with `threads` threads for the batch.
     pub(crate) fn new(count: usize, threads: usize, compile: Box<Compile>, report: Box<ReportFn>) -> Arc<Scheduler> {
@@ -136,7 +140,7 @@ impl Scheduler {
             && !pending.is_empty()
         {
             let threads = match priority {
-                Priority::Background => 1,
+                Priority::Rest | Priority::Background => 1,
                 Priority::Batch => self.threads,
                 Priority::Needed => self.threads.max(1),
             };
@@ -163,7 +167,7 @@ impl Scheduler {
         loop {
             if let Some(&slot) = pending.iter().find(|&&slot| matches!(state.slots[slot], Slot::Queued(_) | Slot::Idle))
             {
-                state.slots[slot] = Slot::Compiling;
+                state.slots[slot] = Slot::Compiling(None);
                 drop(state);
                 self.run(slot);
                 state = lock(&self.state);
@@ -173,6 +177,70 @@ impl Scheduler {
                 return Self::failures(&state, slots);
             }
             state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Leave the batch to the background thread, unless it could not start.
+    pub(crate) fn defer_batch(self: &Arc<Self>) {
+        let mut state = lock(&self.state);
+        if !state.slots.contains(&Slot::Queued(Priority::Batch)) {
+            return;
+        }
+        self.start_background(&mut state);
+        if state.background_worker {
+            for slot in &mut state.slots {
+                if *slot == Slot::Queued(Priority::Batch) {
+                    *slot = Slot::Queued(Priority::Rest);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn unfinished(&self) -> usize {
+        lock(&self.state).slots.iter().filter(|s| matches!(s, Slot::Queued(_) | Slot::Compiling(_))).count()
+    }
+
+    /// Wait for the device batch without promoting it. Only take work that has no worker even after
+    /// retrying a failed spawn. A background worker can take any state, helpers only Batch and Needed.
+    pub(crate) fn wait_plain(self: &Arc<Self>, slots: &[usize]) -> i32 {
+        let mut state = lock(&self.state);
+        loop {
+            let mut done = true;
+            let mut fallback = None;
+            for &slot in slots {
+                let priority = match state.slots[slot] {
+                    Slot::Ready | Slot::Failed(_) => continue,
+                    Slot::Compiling(_) => {
+                        done = false;
+                        continue;
+                    }
+                    Slot::Idle => {
+                        state.slots[slot] = Slot::Queued(Priority::Batch);
+                        Priority::Batch
+                    }
+                    Slot::Queued(p) => p,
+                };
+                done = false;
+                let covered = |s: &State| s.background_worker || (priority >= Priority::Batch && s.urgent_workers > 0);
+                if !covered(&state) {
+                    self.start_workers(&mut state, self.threads);
+                    if !covered(&state) {
+                        fallback = Some(slot);
+                        break;
+                    }
+                }
+            }
+            if done {
+                return Self::failures(&state, slots);
+            }
+            if let Some(slot) = fallback {
+                state.slots[slot] = Slot::Compiling(None);
+                drop(state);
+                self.run(slot);
+                state = lock(&self.state);
+            } else {
+                state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
         }
     }
 
@@ -193,6 +261,9 @@ impl Scheduler {
                     *slot = Slot::Idle;
                 }
             }
+            for worker in &state.handles {
+                raise(worker);
+            }
             std::mem::take(&mut state.handles)
         };
         for handle in handles {
@@ -212,7 +283,12 @@ impl Scheduler {
             match state.slots[slot] {
                 Slot::Idle => state.slots[slot] = Slot::Queued(priority),
                 Slot::Queued(queued) => state.slots[slot] = Slot::Queued(queued.max(priority)),
-                Slot::Compiling => {}
+                Slot::Compiling(Some(id)) if priority == Priority::Needed => {
+                    if let Some(worker) = state.handles.iter().find(|h| h.thread().id() == id) {
+                        raise(worker);
+                    }
+                }
+                Slot::Compiling(_) => {}
                 Slot::Ready | Slot::Failed(_) => continue,
             }
             if !pending.contains(&slot) {
@@ -252,8 +328,14 @@ impl Scheduler {
                 }
             }
         }
-        let background = state.slots.contains(&Slot::Queued(Priority::Background));
-        if background && !state.background_worker {
+        let background = state.slots.iter().any(|s| matches!(s, Slot::Queued(p) if *p < Priority::Batch));
+        if background {
+            self.start_background(state);
+        }
+    }
+
+    fn start_background(self: &Arc<Self>, state: &mut State) {
+        if !state.closing && !state.background_worker {
             let scheduler = self.clone();
             match spawn_thread(move || scheduler.work(false)) {
                 Ok(handle) => {
@@ -269,10 +351,10 @@ impl Scheduler {
     /// A thread of the schedule: takes the queued state of the highest priority until none is left (a
     /// helper takes only Batch and Needed states, the background thread any).
     fn work(self: Arc<Self>, urgent: bool) {
-        let mut priority = None;
+        let id = std::thread::current().id();
         loop {
             let mut state = lock(&self.state);
-            let next = if state.closing { None } else { Self::take(&mut state, urgent) };
+            let next = if state.closing { None } else { Self::next(&state, urgent) };
             let Some((slot, taken)) = next else {
                 if urgent {
                     state.urgent_workers -= 1;
@@ -281,23 +363,19 @@ impl Scheduler {
                 }
                 return;
             };
+            // A waiter can raise this worker while it compiles. Reset even between two batch states,
+            // under the same lock as the raise, so it applies to exactly the intended state.
+            state.slots[slot] = Slot::Compiling(Some(id));
+            let level = if taken == Priority::Needed { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_LOWEST };
+            // SAFETY: the pseudo handle of this thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), level) };
             drop(state);
-            if priority != Some(taken) {
-                // Above normal for what a creation or the device waits for, as the pipeline threads of
-                // the C++ (aom_thread.h); the lowest for the background, which takes only what the
-                // decoder's threads leave of the 4 shared cores.
-                let level: THREAD_PRIORITY =
-                    if taken == Priority::Background { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
-                // SAFETY: the pseudo handle of this thread.
-                let _ = unsafe { SetThreadPriority(GetCurrentThread(), level) };
-                priority = Some(taken);
-            }
             self.run(slot);
         }
     }
 
-    fn take(state: &mut State, urgent: bool) -> Option<(usize, Priority)> {
-        let lowest = if urgent { Priority::Batch } else { Priority::Background };
+    fn next(state: &State, urgent: bool) -> Option<(usize, Priority)> {
+        let lowest = if urgent { Priority::Batch } else { Priority::Rest };
         let mut best: Option<(usize, Priority)> = None;
         for (slot, entry) in state.slots.iter().enumerate() {
             if let Slot::Queued(priority) = *entry
@@ -306,9 +384,6 @@ impl Scheduler {
             {
                 best = Some((slot, priority));
             }
-        }
-        if let Some((slot, _)) = best {
-            state.slots[slot] = Slot::Compiling;
         }
         best
     }
@@ -360,10 +435,182 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::thread::spawn_test;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
+    use windows::Win32::System::Threading::GetThreadPriority;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct Started {
+        slot: usize,
+        thread: ThreadId,
+        level: i32,
+        release: mpsc::Sender<()>,
+        after: mpsc::Receiver<i32>,
+    }
+
+    impl Started {
+        fn finish(self) -> i32 {
+            self.release.send(()).unwrap();
+            self.after.recv_timeout(TIMEOUT).unwrap()
+        }
+    }
+
+    fn gated(threads: usize) -> (Arc<Scheduler>, mpsc::Receiver<Started>) {
+        let (tx, rx) = mpsc::channel();
+        let compile = Box::new(move |slot| {
+            // SAFETY: the pseudo handle of the compiling thread.
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let (release, gate) = mpsc::channel();
+            let (done, after) = mpsc::channel();
+            tx.send(Started { slot, thread: std::thread::current().id(), level: priority(), release, after }).unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
+            done.send(priority()).unwrap();
+            Ok(())
+        });
+        (Scheduler::new(6, threads, compile, Box::new(|_| {})), rx)
+    }
+
+    fn until(mut condition: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn raise_in_flight_ends_with_the_state() {
+        let (s, rx) = gated(1);
+        s.queue(&[0, 1], Priority::Batch, None);
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        let worker = first.thread;
+        assert_eq!((first.slot, first.level), (0, THREAD_PRIORITY_LOWEST.0));
+        s.queue(&[0], Priority::Needed, None);
+        assert_eq!(first.finish(), THREAD_PRIORITY_ABOVE_NORMAL.0);
+        let next = rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!((next.thread, next.slot, next.level), (worker, 1, THREAD_PRIORITY_LOWEST.0));
+        next.finish();
+        s.close();
+    }
+
+    #[test]
+    fn needed_helper_runs_above_normal() {
+        let (s, rx) = gated(2);
+        s.queue(&[0], Priority::Needed, None);
+        let state = rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(state.level, THREAD_PRIORITY_ABOVE_NORMAL.0);
+        state.finish();
+        s.close();
+    }
+
+    #[test]
+    fn needed_wait_leaves_unrelated_batch_states_unfinished() {
+        let (s, rx) = gated(1);
+        s.queue(&[0, 1, 2, 3], Priority::Batch, None);
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        let scheduler = s.clone();
+        let waiter = std::thread::spawn(move || scheduler.wait(&[2, 3], None));
+        for slot in [2, 3] {
+            let state = rx.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(state.slot, slot);
+            state.finish();
+        }
+        assert_eq!(waiter.join().unwrap(), 0);
+        assert_eq!(s.unfinished(), 2);
+        first.finish();
+        rx.recv_timeout(TIMEOUT).unwrap().finish();
+        s.close();
+        assert_eq!(s.unfinished(), 0);
+    }
+
+    #[test]
+    fn plain_wait_leaves_the_batch_to_the_worker() {
+        let (s, rx) = gated(1);
+        s.queue(&[0, 1], Priority::Batch, None);
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        let worker = first.thread;
+        let scheduler = s.clone();
+        let waiter = std::thread::spawn(move || scheduler.wait_plain(&[0, 1, 2]));
+        // Slot 2 starts idle. Once queued we know the waiter has examined the whole batch.
+        until(|| lock(&s.state).slots[2] != Slot::Idle);
+        assert_eq!(first.finish(), THREAD_PRIORITY_LOWEST.0);
+        for slot in [1, 2] {
+            let state = rx.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!((state.slot, state.thread, state.level), (slot, worker, THREAD_PRIORITY_LOWEST.0));
+            state.finish();
+        }
+        assert_eq!(waiter.join().unwrap(), 0);
+        s.close();
+    }
+
+    #[test]
+    fn plain_wait_without_workers_compiles_even_idle_states() {
+        for threads in [0, 3] {
+            let f = fixture(3, threads, None, &[1]);
+            spawn_test::FAIL.set(threads != 0);
+            f.scheduler.queue(&[0, 1], Priority::Batch, None);
+            assert_eq!(f.scheduler.wait_plain(&[0, 1, 2]), -5);
+            spawn_test::FAIL.set(false);
+            assert!(f.compiled.iter().all(|n| n.load(Ordering::SeqCst) == 1));
+            f.scheduler.close();
+        }
+    }
+
+    #[test]
+    fn deferred_batch_has_one_worker_and_yields_to_background() {
+        let (s, rx) = gated(2);
+        s.queue(&[0, 1, 2, 3, 4, 5], Priority::Batch, None);
+        let a = rx.recv_timeout(TIMEOUT).unwrap();
+        let b = rx.recv_timeout(TIMEOUT).unwrap();
+        s.defer_batch();
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(first.slot, 2);
+        let worker = first.thread;
+        s.queue(&[5], Priority::Background, None);
+        a.finish();
+        b.finish();
+        until(|| lock(&s.state).urgent_workers == 0);
+        assert_eq!(s.unfinished(), 4);
+        first.finish();
+        for slot in [5, 3, 4] {
+            let next = rx.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!((next.slot, next.thread, next.level), (slot, worker, THREAD_PRIORITY_LOWEST.0));
+            next.finish();
+        }
+        assert_eq!(s.wait_plain(&[0, 1, 2, 3, 4, 5]), 0);
+        s.close();
+    }
+
+    #[test]
+    fn failed_background_spawn_keeps_batch_workers_eligible() {
+        let (s, rx) = gated(1);
+        s.queue(&[0, 1], Priority::Batch, None);
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        spawn_test::FAIL.set(true);
+        s.defer_batch();
+        spawn_test::FAIL.set(false);
+        assert_eq!(lock(&s.state).slots[1], Slot::Queued(Priority::Batch));
+        first.finish();
+        rx.recv_timeout(TIMEOUT).unwrap().finish();
+        assert_eq!(s.wait_plain(&[0, 1]), 0);
+        s.close();
+    }
+
+    #[test]
+    fn close_raises_running_workers() {
+        let (s, rx) = gated(1);
+        s.queue(&[0], Priority::Batch, None);
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        let scheduler = s.clone();
+        let closer = std::thread::spawn(move || scheduler.close());
+        until(|| lock(&s.state).closing);
+        assert_eq!(first.finish(), THREAD_PRIORITY_ABOVE_NORMAL.0);
+        closer.join().unwrap();
+    }
 
     /// A schedule whose compile of a state takes until the test releases it (`gate`), or fails for the
     /// states of `fail`; `compiled` counts the compiles of each state, `reports` the logged requests.

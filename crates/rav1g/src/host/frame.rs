@@ -468,25 +468,23 @@ unsafe fn palette_buffer_for_frame(dec: *mut Av1Core, cm: &AV1_COMMON, td: &mut 
         let size = (*dec).palette_size as u64;
         // The allocator after the creation: the thread that records the frames grows buffers with it.
         let _memory = (*dec).memory_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(available_cb) = (*dec).memory_available_cb {
-            let available = available_cb((*dec).memory_available_priv);
-            if available >= 0 && size + MEMORY_GUARD_MARGIN_BUFFER > available as u64 {
-                log(
-                    true,
-                    &format!(
-                        "MEMORY REFUSED palette buffer of slot {} (frame {} allows screen content tools): {size} \
+        let available = super::create::available_budget(dec);
+        if available >= 0 && size + MEMORY_GUARD_MARGIN_BUFFER > available as u64 {
+            log(
+                true,
+                &format!(
+                    "MEMORY REFUSED palette buffer of slot {} (frame {} allows screen content tools): {size} \
                          bytes ({:.1} MiB) and the margin of {:.1} MiB do not fit the {:.1} MiB the application has \
                          left for the decoder. The frame is a decode error; nothing was allocated and the D3D12 \
                          device is intact",
-                        td.slot_index,
-                        td.frame_number,
-                        to_mib(size),
-                        to_mib(MEMORY_GUARD_MARGIN_BUFFER),
-                        to_mib(available as u64)
-                    ),
-                );
-                return false;
-            }
+                    td.slot_index,
+                    td.frame_number,
+                    to_mib(size),
+                    to_mib(MEMORY_GUARD_MARGIN_BUFFER),
+                    to_mib(available as u64)
+                ),
+            );
+            return false;
         }
         // A failure is logged by the allocator as "MEMORY FAILED buffer palette_buffer of slot n".
         let memory = &mut *(*dec).memory;
