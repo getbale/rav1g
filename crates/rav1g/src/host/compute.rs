@@ -706,6 +706,25 @@ impl ShaderLib {
     }
 }
 
+/// For tests: a library without a device, with `states` queued and no thread to compile them (its wait
+/// does, at once). [`av1_destroy_pipeline_cache_handle`] releases it.
+#[cfg(test)]
+pub(crate) fn library_without_device(states: usize) -> *mut compute_shader_lib {
+    let batch: Vec<usize> = (0..states).collect();
+    let scheduler = Scheduler::new(states, 0, Box::new(|_| Ok(())), Box::new(|_| {}));
+    scheduler.queue(&batch, Priority::Batch, None);
+    Box::into_raw(Box::new(ShaderLib {
+        // SAFETY: as in `create_pipeline_library`.
+        lib: unsafe { std::mem::zeroed() },
+        tasks: Vec::new(),
+        scheduler: Some(scheduler),
+        ready_classes: AtomicU32::new(0),
+        batch,
+        test: 0,
+    }))
+    .cast()
+}
+
 /// Releases the pipelines and layouts of the library.
 ///
 /// # Safety

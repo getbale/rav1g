@@ -322,7 +322,7 @@ impl Scheduler {
                     state.handles.push(handle);
                 }
                 Err(error) => {
-                    // The waiters compile what is left (`wait`), the device's wait among them.
+                    // Whoever waits compiles what is left (`wait`, `wait_plain`).
                     log(true, &format!("MEMORY FAILED pipeline worker thread: {error}"));
                     break;
                 }
@@ -482,19 +482,22 @@ mod tests {
         }
     }
 
+    /// On a helper (Batch) and on the background thread (the lower two).
     #[test]
     fn raise_in_flight_ends_with_the_state() {
-        let (s, rx) = gated(1);
-        s.queue(&[0, 1], Priority::Batch, None);
-        let first = rx.recv_timeout(TIMEOUT).unwrap();
-        let worker = first.thread;
-        assert_eq!((first.slot, first.level), (0, THREAD_PRIORITY_LOWEST.0));
-        s.queue(&[0], Priority::Needed, None);
-        assert_eq!(first.finish(), THREAD_PRIORITY_ABOVE_NORMAL.0);
-        let next = rx.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!((next.thread, next.slot, next.level), (worker, 1, THREAD_PRIORITY_LOWEST.0));
-        next.finish();
-        s.close();
+        for priority in [Priority::Batch, Priority::Background, Priority::Rest] {
+            let (s, rx) = gated(1);
+            s.queue(&[0, 1], priority, None);
+            let first = rx.recv_timeout(TIMEOUT).unwrap();
+            let worker = first.thread;
+            assert_eq!((first.slot, first.level), (0, THREAD_PRIORITY_LOWEST.0));
+            s.queue(&[0], Priority::Needed, None);
+            assert_eq!(first.finish(), THREAD_PRIORITY_ABOVE_NORMAL.0, "{priority:?}");
+            let next = rx.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!((next.thread, next.slot, next.level), (worker, 1, THREAD_PRIORITY_LOWEST.0), "{priority:?}");
+            next.finish();
+            s.close();
+        }
     }
 
     #[test]
@@ -547,12 +550,36 @@ mod tests {
         s.close();
     }
 
+    /// A decoder is created while the application waits for the device's states.
+    #[test]
+    fn plain_wait_follows_the_batch_to_the_background_thread() {
+        let (s, rx) = gated(1);
+        s.queue(&[0, 1], Priority::Batch, None);
+        let first = rx.recv_timeout(TIMEOUT).unwrap();
+        let helper = first.thread;
+        let scheduler = s.clone();
+        let waiter = std::thread::spawn(move || scheduler.wait_plain(&[0, 1, 2]));
+        // Slot 2 starts idle. Once queued we know the waiter has examined the whole batch.
+        until(|| lock(&s.state).slots[2] != Slot::Idle);
+        s.defer_batch();
+        first.finish();
+        until(|| lock(&s.state).urgent_workers == 0);
+        for slot in [1, 2] {
+            let state = rx.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!((state.slot, state.level), (slot, THREAD_PRIORITY_LOWEST.0));
+            assert!(state.thread != helper && state.thread != waiter.thread().id());
+            state.finish();
+        }
+        assert_eq!(waiter.join().unwrap(), 0);
+        s.close();
+    }
+
     #[test]
     fn plain_wait_without_workers_compiles_even_idle_states() {
-        for threads in [0, 3] {
+        for (threads, priority) in [(0, Priority::Batch), (3, Priority::Batch), (3, Priority::Background)] {
             let f = fixture(3, threads, None, &[1]);
             spawn_test::FAIL.set(threads != 0);
-            f.scheduler.queue(&[0, 1], Priority::Batch, None);
+            f.scheduler.queue(&[0, 1], priority, None);
             assert_eq!(f.scheduler.wait_plain(&[0, 1, 2]), -5);
             spawn_test::FAIL.set(false);
             assert!(f.compiled.iter().all(|n| n.load(Ordering::SeqCst) == 1));

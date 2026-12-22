@@ -1699,7 +1699,7 @@ jobs:
             $out = "out/conformance-nopipelinewait/$name"
             $only = '^' + [regex]::Escape($name) + '$'
             python testing/conformance/run.py --tool out/rav1g-dec/rav1g-dec.exe --streams conformance-streams `
-              --out $out --threads 4 --only $only "--tool-args=$flags"
+              --out $out --threads 4 --only $only "--tool-args=$flags" "--title=rav1g-dec $flags, $name"
             if ($LASTEXITCODE -ne 0) { throw "$name with $flags failed with exit code $LASTEXITCODE" }
             $overlap += @(Select-String -Path "$out/lists/*.log" -Pattern '^PIPELINE decoder creation: .*; [1-9][0-9]* states left for the background thread').Count
           }

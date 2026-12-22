@@ -1772,6 +1772,27 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_leaves_room_for_the_unfinished_states_of_the_library() {
+        use super::super::compute::{
+            av1_destroy_pipeline_cache_handle, av1_wait_pipeline_cache_handle, library_without_device,
+        };
+        unsafe extern "C" fn ten_mib(_: *mut c_void) -> i64 {
+            10 << 20
+        }
+        let mut dec = Av1Core::new().unwrap();
+        dec.memory_available_cb = Some(ten_mib);
+        dec.shader_lib = library_without_device(3);
+        // SAFETY: the library is live until its release here, and the callback needs no private data.
+        unsafe {
+            assert_eq!(available_budget(&*dec), 7 << 20);
+            assert_eq!(av1_wait_pipeline_cache_handle(dec.shader_lib.cast()), 0);
+            assert_eq!(available_budget(&*dec), 10 << 20);
+            av1_destroy_pipeline_cache_handle(dec.shader_lib.cast());
+        }
+        dec.shader_lib = std::ptr::null_mut();
+    }
+
+    #[test]
     fn a_bounded_line_cuts_like_snprintf() {
         let mut line = BoundedLine::new(8);
         line.push("abc");

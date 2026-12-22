@@ -3381,8 +3381,8 @@ to prepare ([integration.md](integration.md#preparing-the-pipeline-states-interf
   passes the stream's sequence header (`Rav1gSettings::stream`). The log has `PIPELINE prepare: ...` at
   the launch, `PIPELINE states: ...` when the prepared states are complete (its wall time, threads, the
   sum and the slowest ten), and per decoder `PIPELINE decoder creation: needs N states (...), M were not
-  ready; waited X ms`, with a `PIPELINE on demand ...` line for what it compiled and `PIPELINE in the
-  background ...` for the scaled-reference states compiled behind it.
+  ready; waited X ms; K states left for the background thread`, with a `PIPELINE on demand ...` line for
+  what it compiled and `PIPELINE in the background ...` for the scaled-reference states compiled behind it.
 - `-preparetest 1`: the device prepares nothing, whatever `-prepare` says (every state through a decoder
   creation, a frame setup or the background); `-preparetest 2`: nothing is prepared anywhere (every state
   at its first dispatch, a `PIPELINE at the first dispatch of <name>` line each). The frames must be the
