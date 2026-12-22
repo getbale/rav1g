@@ -1093,10 +1093,10 @@ pub unsafe extern "C" fn rav1g_device_create(
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rav1gDeviceSettings {
-    /// The threads that compile the pipeline states, 6 at most (the console's 4 cores give no gain
-    /// beyond 4): the prepared states while the creation returns (`rav1g_device_wait_pipelines` waits
-    /// for them), and the states a decoder creation needs that are not prepared, next to the creating
-    /// thread. With 0 the creation compiles the prepared states itself, and a decoder creation its own.
+    /// Up to 6 workers prepare states at the lowest priority (the console gains nothing beyond 4).
+    /// A decoder creation helps compile only what its stream needs. Workers run above normal for
+    /// those states. One worker finishes the rest at the lowest priority. With 0 the device and
+    /// decoder creations compile their own states on the calling thread.
     pub pipeline_threads: u32,
     /// Which states are compiled at the creation: `RAV1G_PREPARE_ALL` (0), or `RAV1G_PREPARE_ONLY` with
     /// the `RAV1G_PREPARE_*` bits of the streams the application is going to play, for a shorter
@@ -1146,10 +1146,9 @@ pub unsafe extern "C" fn rav1g_device_create_with_settings(
     }
 }
 
-/// Waits until every pipeline state the device prepared exists (`Rav1gDeviceSettings::prepare`; all of
-/// them for a device of `rav1g_device_create`); the calling thread compiles those no thread has begun.
-/// The first decoder creation waits for the states its stream needs. An error when one could not be
-/// created; the log names it.
+/// Waits for all states in `Rav1gDeviceSettings::prepare` and reports an error if any failed.
+/// Leaves workers at their current priority. The caller compiles only if no worker can take the
+/// work. A decoder can start without this call and waits only for the states its stream needs.
 ///
 /// # Safety
 /// `device` is a device of `rav1g_device_create`.
@@ -1446,8 +1445,8 @@ fn parser_options_invalid(bits: u32) -> Option<String> {
     })
 }
 
-/// Creates a decoder on a device; waits for the pipeline states of the device when they are still being
-/// created. `*decoder` is the decoder, or null with the reason as the result and in `rav1g_last_error`.
+/// Creates a decoder on a device; waits only for the pipeline states its stream needs.
+/// `*decoder` is the decoder, or null with the reason as the result and in `rav1g_last_error`.
 /// The context of the output callbacks and of the budget callback must stay valid until
 /// `rav1g_decoder_destroy` has returned.
 ///

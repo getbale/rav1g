@@ -491,7 +491,7 @@ fn failed(code: sys::aom_codec_err_t, detail: *const std::ffi::c_char) -> Error 
 }
 
 impl Decoder {
-    /// Creates a decoder. Waits for the pipeline states of the device when they are still being created.
+    /// Creates a decoder. Waits only for the pipeline states its stream needs.
     pub fn new(device: &Device, settings: &Settings, output: Arc<dyn Output>) -> Result<Decoder, Error> {
         settings.display.resolve(settings.bit_depth)?;
         if settings.display.is_on() && settings.output_kind != OutputKind::SemiPlanar {

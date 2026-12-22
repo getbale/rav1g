@@ -103,10 +103,10 @@ impl BitOr for Prepare {
 /// What a device is created with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct DeviceSettings {
-    /// The threads that compile the pipeline states (6 at most; the console's 4 cores give no gain
-    /// beyond 4): the prepared states while the creation returns ([`Device::wait_pipelines`] waits for
-    /// them), and a decoder creation's on demand next to the creating thread. With 0 the creation compiles
-    /// the prepared states itself, and a decoder creation its own.
+    /// Up to 6 workers prepare states at the lowest priority (the console gains nothing beyond 4).
+    /// A decoder creation helps compile only what its stream needs. Workers run above normal for
+    /// those states. One worker finishes the rest at the lowest priority. With 0 the device and
+    /// decoder creations compile their own states on the calling thread.
     pub pipeline_threads: u32,
     /// Which states are compiled at the creation.
     pub prepare: Prepare,
@@ -150,7 +150,7 @@ impl Device {
     /// A device of the decoder's own: the first hardware adapter, with a direct queue.
     ///
     /// `pipeline_threads`: the pipeline states are created on that many threads (6 at most) while this
-    /// call returns; [`Device::wait_pipelines`] waits for them, and so does the first decoder creation.
+    /// call returns; [`Device::wait_pipelines`] waits for them. A decoder waits only for its stream.
     /// With 0 they are created by this call. Every state is prepared ([`Prepare::ALL`]).
     pub fn new(pipeline_threads: u32) -> Result<Device, Error> {
         Device::new_with(&DeviceSettings { pipeline_threads, prepare: Prepare::ALL })
@@ -248,9 +248,9 @@ impl Device {
         }
     }
 
-    /// Waits until every pipeline state the device prepared ([`DeviceSettings::prepare`]) exists; the
-    /// calling thread compiles those no thread has begun. An error when one could not be created; the
-    /// decoder's log names it. The other states are compiled when a decoder needs them.
+    /// Waits for all states in [`DeviceSettings::prepare`] and reports an error if any failed.
+    /// Leaves workers at their current priority. The caller compiles only if no worker can take the
+    /// work. A decoder can start without this call and waits only for the states its stream needs.
     pub fn wait_pipelines(&self) -> Result<(), Error> {
         // SAFETY: the handle is valid for as long as `self`.
         let errors = unsafe { crate::host::av1_wait_pipeline_cache_handle(self.inner.pipelines.0.as_ptr()) };

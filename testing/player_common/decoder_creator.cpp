@@ -305,10 +305,8 @@ int Decoders::DecodeLoop() {
     if (display_) display_->AllJobDoneNotify();
     return -1;
   }
-  // The pipeline states are created on threads and the first decoder creation waits for them. Waiting here
-  // puts their memory (about 84 MiB of the app's on the console, once per launch) in front of the first
-  // "MEMORY app before the decoder" line instead of inside that creation. A state that failed is reported
-  // by the decoder creation, as before.
+  // Wait without raising worker priority so the first memory sample includes all prepared states
+  // (about 84 MiB on the console). Decoder creation reports failures only for states it needs.
   rav1g_device_wait_pipelines(dx_resources_.decoder_device);
   AV1Decoder::LogMemory(dx_resources_.dx12_device.Get(), "after the pipeline states");
   decoder_ = std::shared_ptr<AV1Decoder>(new AV1Decoder(dx_resources_, display_, &stop_decode_));

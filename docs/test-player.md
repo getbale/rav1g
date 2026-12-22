@@ -3392,6 +3392,12 @@ Both hold for the whole launch, like `-shaderpick`: the player takes them off th
 last one of the file counts. In `rav1g-dec` they are program flags (`--tool-args` of
 `testing/conformance/run.py`).
 
+`rav1g-dec -nopipelinewait` skips the device wait and the tool's `PIPELINE states created in` line.
+Use it with either interface, including `-capi`, to start the first decoder while preparation runs.
+The decoder waits only for its stream's required states and logs how many remain for the background
+thread. The library logs `PIPELINE states: ...` when preparation finishes. CI starts a fresh process
+for each of five streams and checks the frame MD5s and that at least one creation left work.
+
 ### Shader pick (`-shaderpick`, the DXC package)
 
 The revision 4 package (`rav1g-testplayer-dxc-x64-<run id>`, Cargo feature `shader-pick`)

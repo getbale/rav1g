@@ -240,11 +240,10 @@ A `Rav1gDevice` holds the D3D12 device, the queue and the pipeline states, and n
 Decoders made one after the other on it share nothing: each has its buffers, its threads and its
 output fence. Nothing has to be reset between streams.
 
-- **Create it early, once.** `rav1g_device_create` compiles the pipeline states (on threads, while the
-  call returns); `rav1g_decoder_create` waits for them. Creating the device when the first AV1 stream
-  is opened puts that wait in front of the first frame; at the start of the app it is gone by then.
-  `rav1g_device_create_with_settings` compiles only the states of the streams the application is
-  going to play, and the rest when a decoder needs them ([Preparing the pipeline states](#preparing-the-pipeline-states-interface-version-4)).
+- **Create it early, once.** With `pipeline_threads` set to 4, `rav1g_device_create` starts preparing
+  pipeline states at the lowest priority while the app responds to input. Open a stream as soon as
+  you have one. Decoder creation waits only for states the stream needs. Use
+  `rav1g_device_create_with_settings` to [choose which states to prepare](#preparing-the-pipeline-states-interface-version-4).
 - **Shader Model 6.0 is required.** `rav1g_device_create` asks the D3D12 device for
   `D3D12_FEATURE_SHADER_MODEL` before setting up the queue or compute pipelines. If the device
   reports a lower model or the query fails, the call returns null. Read `rav1g_last_error()` on the
@@ -289,7 +288,7 @@ device_settings.pipeline_threads = 4;
 /* An HDR10 title on an SDR display: the 10-bit states and the PQ display pass. */
 device_settings.prepare = RAV1G_PREPARE_ONLY | RAV1G_PREPARE_BIT_DEPTH_10 | RAV1G_PREPARE_DISPLAY_PQ;
 Rav1gDevice *device = rav1g_device_create_with_settings(d3d12_device, d3d12_queue, &device_settings);
-rav1g_device_wait_pipelines(device); /* the prepared states only */
+rav1g_device_wait_pipelines(device); /* optional, blocks until preparation finishes */
 
 Rav1gSettings settings;
 rav1g_settings_default(&settings);
@@ -307,20 +306,19 @@ rav1g_decoder_create(device, &settings, &decoder);
   states of each bit depth named. `RAV1G_PREPARE_ALL` (0, and what `rav1g_device_create` does) prepares all
   96 as before. A 10-bit PQ prepare is 56 states: on the console about a third less time and memory than
   96 (the owner measures it). On an HDR display (no display pass, passthrough) no display bit is needed.
-- **The decoder creation compiles what its stream needs and the device has not prepared**, and waits
-  for those states only: the core and the stream's bit depth, the display pass of its transfer (when
+- **Decoder creation** waits only for the states the stream needs, whether or not preparation has
+  started. These include the core and the stream's bit depth, the display pass of its transfer (when
   `Rav1gSettings::display` is on; a forced `transform` names it), film grain when
   `film_grain_params_present`, super-resolution when `enable_superres` (both new in `Rav1gStreamInfo`).
   The stream is `Rav1gSettings::stream`, what `rav1g_peek_stream_info` says of the temporal unit with
   the key frame the decoder starts with. With `stream.bit_depth` 0 (`rav1g_settings_default`) the stream
   is not known, and the creation waits for every state the other settings allow: both bit depths when
-  `bit_depth` is above 8, all three display passes, film grain, super-resolution. A decoder whose stream
-  matches what the device prepared waits for nothing more ("PIPELINE decoder creation: needs 56 states
-  (...), 0 were not ready; waited 0 ms").
+  `bit_depth` is above 8, all three display passes, film grain, super-resolution. If all required
+  states are ready, creation continues immediately.
 - **Later states.** The scaled-reference inter states of the stream's depth (a frame size can change at
   any inter frame, AV1 7.11.3.3, with nothing to announce it) are compiled in the background behind the
   decoder creation: one thread at the lowest priority, which takes only what the decoder's threads leave
-  of the cores (the console's 4 are shared with the system and the parse). Everything else a later
+  of the cores (the console's 4 are shared with the system and the parse). Any other missing state a later
   sequence may need (another bit depth, a colour that selects another display pass, film grain or
   super-resolution switched on) is compiled when the first frame that needs it is set up, before its
   tiles are parsed: that frame waits for it once (about 1-2 s for a display pass on the console). The
@@ -330,25 +328,29 @@ rav1g_decoder_create(device, &settings, &decoder);
   exists, which would remove the device. The frame setup has the states of its frame prepared, so the
   accessor waits only for a state the setup did not foresee; a "PIPELINE at the first dispatch of ..."
   line says so.
-- **Threads.** The device's `pipeline_threads` (6 at most; the console's 4 cores give no gain beyond 4)
-  compile the prepared states while the creation returns, as before. A decoder creation or a frame that
-  waits compiles the states it needs itself, with up to `pipeline_threads - 1` helper threads next to it;
-  with 0 it compiles them alone. The background is one thread. Every one of these threads exits when it
-  has nothing left: no thread stays idle while decoders run. The decode thread compiles a state only
-  when its frame needs it right then.
+- **Threads.** Up to 6 workers prepare states at the lowest priority. The console's 4 shared cores
+  give no gain beyond 4 workers. With `pipeline_threads` set to 0, device creation compiles the
+  prepared states itself. `rav1g_device_wait_pipelines` waits for the prepared states without raising
+  priority. It compiles only if no worker can take the work even after retrying thread creation.
+  A decoder creation, frame setup or first dispatch compiles required states on the calling thread
+  with up to `pipeline_threads - 1` helpers. Workers run above normal for these states, including
+  work already in progress. Once a decoder starts, one worker finishes the remaining preparation at
+  the lowest priority, taking the stream's scaled-reference states first. This limits contention
+  with the parser and temporary memory once the other workers finish their current states.
 - **Errors.** A state that cannot be created stays failed: the device creation with 0 threads, or
   `rav1g_device_wait_pipelines`, fails for a prepared one; a decoder creation that needs one fails; a
   frame that needs one fails with a decode error ("A compute pipeline state of the frame could not be
   created"). The log names it ("MEMORY FAILED compute pipeline state ...").
-- **Memory.** A state takes about 0.8 MiB of the app's memory once it exists. The states a decoder
-  creation compiles exist before its buffers, so the budget guard sees them; the background states (8)
-  add about 7 MiB behind it.
+- **Memory.** A state keeps about 0.8–0.9 MiB on the console. At creation and each buffer growth
+  the budget guard subtracts 1 MiB per queued or compiling state from the app's available memory.
+  A `MEMORY pipeline states` line gives the count and reserve at creation when work remains.
 - **Log lines.** `PIPELINE prepare: 56 of 96 states (...)` at the creation of a device that does not
   prepare all; `PIPELINE states: N created in X ms on T threads, Y ms in all; slowest (ms): ...` when the
-  prepared states are complete; one line of the same form for each batch compiled on demand ("PIPELINE
-  on demand for the decoder creation (display PQ): ...", "PIPELINE on demand for frame 120 (film
-  grain): ...", "PIPELINE in the background (scaled references 10-bit): ..."), and "PIPELINE decoder
-  creation: needs N states (...), M were not ready; waited X ms".
+  prepared states are complete, possibly long after the first decoder starts. The library logs each
+  batch compiled on demand in the same form ("PIPELINE on demand for the decoder creation (display PQ): ...",
+  "PIPELINE on demand for frame 120 (film grain): ...",
+  "PIPELINE in the background (scaled references 10-bit): ..."), and "PIPELINE decoder
+  creation: needs N states (...), M were not ready; waited X ms; K states left for the background thread".
 - **The test mode** (`av1_set_pipeline_prepare_test` of `dx/av1_perf.h`, `rav1g-dec -preparetest`, not in
   `rav1g.h`): 1 prepares nothing at the device creation, so every state goes through a decoder creation, a
   frame setup or the background; 2 prepares nothing anywhere, so every state is compiled at the first
