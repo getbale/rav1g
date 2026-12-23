@@ -16,7 +16,7 @@
 //! `crates/rav1g-sys/src/shaders.rs`: the files of the DXC build, embedded as they are.
 //!
 //! The layouts are created with the library. The pipeline states are compiled by the device's driver,
-//! about 31 s of CPU for all 96 on the console (8.5 s on 4 threads): the library compiles the kinds of
+//! about 29 s of CPU for all 92 on the console (7.3 s on 4 threads): the library compiles the kinds of
 //! states the application asked to prepare (`class`, `Rav1gDeviceSettings::prepare`) right away, and
 //! every other state when a decoder creation or a frame needs it, or in the background for a decoder
 //! that may need it later (docs/integration.md, "Preparing the pipeline states"). Every dispatch takes
@@ -278,7 +278,7 @@ unsafe impl Sync for LibPtr {}
 /// The line of a complete request of the schedule: the batch of the device creation ("PIPELINE states:
 /// ..."), an on-demand batch of a decoder creation, a frame or a dispatch, or the background states. The
 /// states compiled, the wall time from the request, the sum of their times and the slowest ten. The
-/// pipeline states are compiled by the device's driver (31 s of CPU for 96 states on the console,
+/// pipeline states are compiled by the device's driver (29 s of CPU for 92 states on the console,
 /// docs/integration.md): this says where that time goes.
 fn log_report(names: &[&'static str], report: &Report) {
     let wall = report.wall_micros as f64 / 1000.0;

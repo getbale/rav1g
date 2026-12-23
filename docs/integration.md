@@ -295,7 +295,7 @@ output fence. Nothing has to be reset between streams.
 ## Preparing the pipeline states (interface version 4)
 
 The decoder has 92 compute pipeline states. The driver compiles each one when it is created: on the
-console all of them take 8.5 s on 4 threads (31 s of CPU, 2026-11-28) and about 80 MiB of app memory,
+console all of them take 7.3 s on 4 threads (29 s of CPU, 2026-12-23) and about 80 MiB of app memory,
 the slowest being the three display passes (2.1, 1.7 and 1.4 s) and the 64-point transforms (about 1.1 s
 each). A pipeline cache on disk would avoid that but removes the device on the console
 ([below](#a-pipeline-cache-on-disk-tried-and-taken-out-2026-11-18)). A stream needs far fewer than 92:
@@ -347,8 +347,8 @@ device_settings.prepare = RAV1G_PREPARE_BIT_DEPTH_8;
   (`Rav1gSettings::display`: SDR is `RAV1G_DISPLAY_TRANSFORM_SCALE` and `_GAMUT`), `RAV1G_PREPARE_FILM_GRAIN`
   3 states, `RAV1G_PREPARE_SUPERRES` 2, `RAV1G_PREPARE_SCALED_REFERENCES` the 8 scaled-reference inter
   states of each bit depth named. `RAV1G_PREPARE_ALL` (0, and what `rav1g_device_create` does) prepares all
-  96 as before. A 10-bit PQ prepare is 56 states: on the console 5.8 s instead of 7.9 s on 4 threads and
-  22 instead of 35 s of CPU. On an HDR display (no display pass, passthrough) no display bit is needed.
+  92 as before. A 10-bit PQ prepare is 54 states: on the console 4.8 s instead of 7.3 s on 4 threads.
+  On an HDR display (no display pass, passthrough) no display bit is needed.
 - **Decoder creation** waits only for the states the stream needs, whether or not preparation has
   started. These include the core and the stream's bit depth, the display pass of its transfer (when
   `Rav1gSettings::display` is on; a forced `transform` names it), film grain when

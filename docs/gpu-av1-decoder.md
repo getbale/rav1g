@@ -2021,18 +2021,21 @@ Paeth. A step took 15 us with the 40 Mbit/s stream, of which the dispatch and it
 
 ### On the console
 
-GPU time of the stage, ms a frame, free running:
+GPU time, ms a frame, free running, with v0.9.0-alpha.9 and with the new shader:
 
-| 3840x2160 | before | now |
-| --- | --- | --- |
-| 10-bit, 60 fps, 40 Mbit/s | 4.42 | 2.64 |
-| film 1, 10-bit | 1.76 | 0.91 |
-| film 2, 10-bit | 1.49 | 0.93 |
-| 10-bit, 50 fps, 46 Mbit/s | 1.07 | 0.48 |
-| 8-bit, 50 fps, 6 Mbit/s | 0.61 | 0.24 |
+| 3840x2160 | the stage before | now | the whole frame before | now |
+| --- | --- | --- | --- | --- |
+| 10-bit, 60 fps, 40 Mbit/s | 4.30 | 2.75 | 8.68 | 7.20 |
+| film 1, 10-bit | 1.35 | 0.73 | 5.27 | 4.72 |
+| film 2, 10-bit | 1.16 | 0.73 | 10.39 | 10.16 |
+| 10-bit, 50 fps, 46 Mbit/s | 1.02 | 0.45 | 4.84 | 4.40 |
+| 8-bit, 50 fps, 6 Mbit/s | 0.58 | 0.21 | 2.96 | 2.59 |
 
 With the old shader, thread groups of one wave took 4 to 13 % off the stage and lists by kind another 1 to 9 %; the rest is the
 new shader's. `gen_pred_blocks` takes 0.02 to 0.03 ms more for the records.
+
+The order in which the shader asks for the kinds does not matter: five of them were within -4 % and +3 % of the
+stage, none the best for every clip.
 
 What is left: a step of the 40 Mbit/s stream takes 9 us, 5 of them the dispatch and its barrier. The large steps are bound by
 the number of instructions, and by the group memory of filter intra (9 KB), with which seven groups fit on a compute unit.
