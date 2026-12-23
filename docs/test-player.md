@@ -3554,6 +3554,7 @@ out (the format is in `testing/common/stage_dump.h`):
 | --- | --- | --- |
 | `mi_grid`, `mi_pool` | the frame's mode info: one record address per 4x4 unit, and the records of the frame's tiles (block size, references, modes, transform sizes, skip, segment, ...) | `gen_pred_blocks`, `gen_lf_blocks_vert/hor` |
 | `pred_blocks`, `pred_blocks_warp` | the prediction block records `gen_pred_blocks` wrote | the prediction and reconstruction stages |
+| `intra_lists` | where each list of intra blocks begins, step by step, and where the last one ends (55 lists a step: `IntraTypeCount`) | the host, for the intra dispatches |
 | `lf_params` | the constants of the loop filter: the frame's levels and deltas, the level per plane, segment, reference and mode, and the three limits of every level | `gen_lf_blocks_vert/hor`, `loopfilter_vert/hor` |
 | `lf_blocks` | the six edge lists of the loop filter (vertical and horizontal edges of Y, U, V): per block sixteen edges, each a level, a filter length and the step to the next edge | `loopfilter_vert/hor` |
 | `cdef_info` | CDEF's strength index per 64x64 block and skip flag per 8x8 block, as `cdef_lists` wrote them (the copy is behind that pass in the command list) or, without `gpucdef`, as the thread that records did | `cdef_filter` |
@@ -3611,16 +3612,22 @@ differs is printed decoded, both sides (`--samples N` lists more than twelve ent
   of their own since 0.9.0-alpha.10. A dump says at which record they begin (`intra=`), and in a comparison with
   the C++ decoder (`--two-parsers`) only their number has to be the same.
 
+- `intra_lists`: not against the other side but against the `pred_blocks` of its own side: every record of a list has
+  the kind of the list (`intra_record.h`). The host counts the blocks into the lists and the shader writes the records:
+  where the two disagreed about a block, a thread group would have blocks of two kinds, with different group syncs.
+
 A buffer that only one side has (dumps of an older package, format 1) is named and left out
-of the result. Two more commands print one side on its own:
+of the result. Three more commands take one side on its own:
 
 ```sh
 python3 testing/stage_dump/stage_dump.py edges dumps/<clip>_f1.stages --dir vert --plane 0 --x 64 --y 41
 python3 testing/stage_dump/stage_dump.py mi dumps/<clip>_f1.stages 16 10
+python3 testing/stage_dump/stage_dump.py lists dumps/
 ```
 
 `edges` prints the edge list of the block that holds a sample of a plane (and the frame's
-levels), `mi` the mode info record of a 4x4 unit (column, row), field by field.
+levels), `mi` the mode info record of a 4x4 unit (column, row), field by field, `lists` checks
+the intra lists as `compare` does.
 
 What a comparison of a wrong frame says about the loop filter: if the first stage that
 differs is `lf_vert` or `lf_horz` and `lf_blocks`, `lf_params` and the frame

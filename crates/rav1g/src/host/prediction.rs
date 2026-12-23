@@ -371,6 +371,18 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
                 );
                 stage_dump_data(dec, stage, &layout, 160, &[region]);
             }
+            // Where each intra list begins, step by step, and where the last one ends: the records of a list are of its
+            // kind (stage_dump.py).
+            let lists = (intra_iters + 1) * IntraTypeCount;
+            let layout =
+                format!("buffer=intra_lists lists={IntraTypeCount} kinds={IntraKinds} filter={IntraFilterList}\n");
+            let region = av1_stage_dump_region {
+                src: maps.dev,
+                offset: (tiles[0].gen_block_map_offset + IntraBlockOffset) as usize * size_of::<c_int>(),
+                size: (lists + 1) as usize * size_of::<c_int>(),
+                uav: 0,
+            };
+            stage_dump_data(dec, c"intra_lists", &layout, 160, &[region]);
         }
     }
 }
