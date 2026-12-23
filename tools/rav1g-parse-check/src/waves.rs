@@ -251,12 +251,7 @@ impl Tile<'_> {
             });
         }
 
-        // A block that starts outside the frame has a place in the lists (of chroma), and is not predicted by the
-        // specification.
         let plane = &self.planes[t.plane];
-        if t.col >= plane.cols || t.row >= plane.rows {
-            return;
-        }
         self.checked += 1;
         let right = t.have_above && self.decoded(t, -1, t.w);
         let below = t.have_left && self.decoded(t, t.h, -1);
@@ -371,12 +366,12 @@ impl Tile<'_> {
                                 have_left: x > 0 || whole.have_left,
                                 have_above: y > 0 || whole.have_above,
                             };
-                            let inside = t.col < self.planes[plane].cols && t.row < self.planes[plane].rows;
-                            if plane == 0 && !inside {
+                            // (transform_block: one that starts outside the frame is not predicted.)
+                            if t.col >= self.planes[plane].cols || t.row >= self.planes[plane].rows {
                                 continue;
                             }
                             let mut luma_under = NO_STEP;
-                            if plane == 1 && !inter && !copy && mode == UV_CFL_PRED && inside {
+                            if plane == 1 && !inter && !copy && mode == UV_CFL_PRED {
                                 for luma_row in 2 * t.row..(2 * (t.row + t.h)).min(max_luma_row) {
                                     for luma_col in 2 * t.col..(2 * (t.col + t.w)).min(max_luma_col) {
                                         luma_under = luma_under.max(self.planes[0].step(luma_col, luma_row));
@@ -384,7 +379,7 @@ impl Tile<'_> {
                                 }
                             }
                             self.transform_block(report, &t, prediction, luma_under);
-                            if inside && !inter {
+                            if !inter {
                                 self.mark(&t);
                             }
                             if plane == 0 {
@@ -463,8 +458,7 @@ pub fn frame(report: &mut Report, number: u64, arena: &Arena) {
             }
         }
         let highest = [tile.planes[0].highest, tile.planes[1].highest];
-        // (The chroma blocks outside the frame may be in a later step than all others.)
-        if tile.counts.len() > map.len() || highest[0] != data.gen_intra_iter_y || highest[1] > data.gen_intra_iter_uv {
+        if tile.counts.len() > map.len() || highest != [data.gen_intra_iter_y, data.gen_intra_iter_uv] {
             report.difference("wavefront step", || {
                 format!(
                     "{}: steps up to {highest:?}, the tile says {} and {}",
