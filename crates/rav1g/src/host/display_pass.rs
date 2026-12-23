@@ -108,6 +108,9 @@ struct ToneMap {
 /// HLG frame ends at 1000.1 nits whatever the tone map's peak.
 const HLG_DISPLAY: f64 = 1000.0;
 
+/// The least light the gain is divided by, nits: the shader's `saturate(peak * 1e6)`.
+const LEAST_LIGHT: f64 = 1e-6;
+
 // ST 2084 (m1 = 2610/16384, m2 = 2523/32, c1 = 3424/4096, c2 = 2413/128, c3 = 2392/128), in float64: the
 // functions the model computes in float32, without its rounding.
 const M1: f64 = 2610.0 / 16384.0;
@@ -155,7 +158,7 @@ impl ToneMap {
 
     /// The gain the model gives a pixel whose largest channel has `nits` (above 1e-6 nits).
     fn gain(self, nits: f64) -> f64 {
-        self.eetf(nits) / nits.max(1e-6)
+        self.eetf(nits) / nits.max(LEAST_LIGHT)
     }
 
     /// The signal from which the gain is not constant (the EETF's knee, or the target when the curve
@@ -213,8 +216,10 @@ fn tables(mode: u32, tone: ToneMap) -> Tables {
     let gain_lines = if mode == 2 {
         // HLG: the peak's log2 nits, one line from the knee's nits to the larger of the tone map's peak and
         // the nominal display's 1000 (the light of HLG ends at 1000.1): that on a node, the table one
-        // interval further (1032 nits with the defaults).
-        let u0 = pq_to_nits(knee).log2();
+        // interval further (1032 nits with the defaults). The knee of a target far below the peak is at black,
+        // which has no logarithm (a white up to 12 nits with the default peak): the line starts at the least
+        // light then.
+        let u0 = pq_to_nits(knee).max(LEAST_LIGHT).log2();
         let step = (tone.peak.max(HLG_DISPLAY).log2() - u0).max(1e-3) / (GAIN_N - 1) as f64;
         fill(gain_words, GAIN_N, &|j| u0 + j as f64 * step, &|u| tone.gain(u.exp2()));
         let s = 1.0 / step;
@@ -514,6 +519,31 @@ mod tests {
                 let want = tone.gain(nits);
                 let got = eval(&t, EOTF_N + 1, (x * s1 + o1).clamp(0.0, GAIN_N as f64));
                 assert!((got - want).abs() <= 2e-6 * want, "{tone:?}: gain at {nits} nits: {got} for {want}");
+            }
+        }
+    }
+
+    /// With a white far below the source peak the knee is at black (for the default peak: a white up to 12 nits).
+    /// The tables are numbers there too, and HLG's gives the light to a quarter of a 10-bit code.
+    #[test]
+    fn tables_for_a_very_low_white() {
+        for peak in [400.0, 1000.0, 4000.0, 10000.0] {
+            for white in [0.1, 1.0, 5.0, 12.0, 30.0] {
+                let tone = ToneMap { peak, white };
+                for mode in [0, 2] {
+                    let t = tables(mode, tone);
+                    let finite = t.words.iter().all(|&word| f32::from_bits(word).is_finite());
+                    assert!(finite && t.gain.iter().all(|v| v.is_finite()), "{tone:?}, mode {mode}: {:?}", t.gain);
+                }
+                let t = tables(2, tone);
+                let [s1, o1, ..] = t.gain.map(f64::from);
+                for n in 0..=10_000 {
+                    // From a millionth of a nit to the end of HLG's light.
+                    let x = -19.9 + (1000.1f64.log2() + 19.9) * f64::from(n) / 10_000.0;
+                    let (nits, position) = (x.exp2(), (x * s1 + o1).clamp(0.0, GAIN_N as f64));
+                    let (want, got) = (tone.gain(nits) * nits, eval(&t, EOTF_N + 1, position) * nits);
+                    assert!((got - want).abs() < 2.5e-4, "{tone:?}: {nits} nits come out as {got} for {want}");
+                }
             }
         }
     }
