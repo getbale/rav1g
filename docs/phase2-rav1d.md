@@ -3710,7 +3710,8 @@ IVF and MKV streams, 53,617 frames):
   instead of a call of the standard library's sort (both stable, same order).
 - In the loop of the 2D tokens the lo context offset and the hi context come from one table entry
   per scan position (`LO_CTX_BY_RC`, 19 KB) instead of two shifts, a mask and a 2D lookup: fewer
-  values live across the calls of the assembly in a loop that spills about ten of them.
+  values live across the calls of the assembly in a loop that spills about ten of them. (That loop is
+  gone since: "The coefficient loops in registers" below.)
 - `rav1g-parse-check -time` clears only what the D3D12 host clears for a frame (the arena's full
   clear was 8 % of a profile of the run, outside the time measured) and takes `-runs <n>`.
 
@@ -3798,3 +3799,68 @@ in parse and with the grid written by the sink. CI run 45263245812 on the branch
 What is left on the entropy thread: rav1d's own loops, flat in the profiles (`decode_b` 10 % of the
 parse's instructions with no line above 0.3 % of them, `rav1d_read_coef_blocks` 5.5 %, refmvs 6 %),
 and the msac assembly, about a third.
+
+### The coefficient loops in registers (2026-12-23)
+
+The tokens of a transform block, their signs and the coefficients (AV1 5.11.39, 8.3.2, 7.12.3) are read by
+two loops of rav1g's now (`third_party/rav1d/src/coef_tokens.rs`) and not by upstream's, which follow dav1d.
+
+**Where the time went.** The first 150 frames of a one-tile 4K 10-bit stream of 40 Mbit/s at 60 fps, one
+thread with the sink, `perf record -e cycles:u` on a laptop (Intel, AVX2): 118 million instructions and 52
+million cycles a frame, of them the msac assembly 30 %, the coefficient code around it 29 %, the sink with
+the block lists 11 %, `decode_b` 10 %, refmvs 8 %, `decode_sb` 2 %. The coefficients were half of the parse.
+
+**What is read.** Counted in the parser:
+
+| A frame of | Transform blocks (without coefficients) | AC tokens | 0 / 1 / 2 / 3 or more | In the horizontal and vertical classes |
+| --- | --- | --- | --- | --- |
+| 4K60, 40 Mbit/s | 20,975 (7,476) | 386,830 | 73.4 / 16.5 / 5.1 / 5.0 % | 57 % |
+| a 4K film | | | 81.3 / 16.3 / 1.4 / 1.1 % | nearly none |
+
+**What was slow.** Upstream calls an assembly function for a token. The state of the symbol decoder (`dif`,
+`rng`, `cnt`) goes through memory for each call, about ten values of the loop are spilled around it (six
+registers are kept across a call), and the context is made from the tokens of five positions before it, for
+each position, though three of four tokens are zero.
+
+**The loops now.**
+
+- The state is three values in registers (`MsacWindow`): `dif`, `rng` in the upper 16 bits as `dif` has it,
+  and the number of bits left. Only the refill of `dif`, every 48 bits or so, is a call.
+- The context is pushed and not pulled: a byte for each position has its kind (which contexts it has at all)
+  and the sum of the tokens around it, and a token that is not zero adds itself to the five positions that
+  have it as a neighbour. The context is then one table entry. Zeros add nothing.
+- Whether a token is zero is a branch, which the processor guesses: the state after a zero follows from one
+  product, and the next token starts without waiting for the comparison. Whether it is 3 or more is a branch
+  too, because what follows is another loop. The choice between 1 and 2 is not. A CDF moves with one
+  subtraction, one shift and one subtraction of four words, whose targets and rate come from a table.
+- The tokens that are not zero are a list (place in the scan, value); the second loop goes through it for the
+  signs, the remainders and the coefficients.
+- Everything the loop of the tokens looks up is behind one address. A tile that keeps its CDFs
+  (`disable_cdf_update`) has a second set of the same tables, in which nothing moves.
+- Both loops are compiled for every x86-64 processor and for AVX2 with BMI1, BMI2 and LZCNT, which the console
+  has: 6 to 10 % fewer cycles.
+
+**Result of the loops alone** (a program with the module, eight recorded frames of the 40 Mbit/s stream and
+one of a film, everything of a block counted to its AC tokens):
+
+| | Before: cycles, instructions, branch misses a token | Now |
+| --- | --- | --- |
+| 4K60, 40 Mbit/s | 59.6, 150, 0.14 | 40.2, 63, 0.33 |
+| a 4K film | 47.9, 136, 0.05 | 24.1, 42, 0.13 |
+
+PARSE_RESULT
+
+**Tried and not kept.** A search without a branch for the contexts in which most tokens are not zero: no
+gain. The choice between 1, 2 and 3 or more without a branch: more cycles, because the branch for the high
+tokens is there anyway. An iterator over the scan instead of the length of what is left: a register more,
+8 instructions a token.
+
+**Checks.**
+
+- `coef_tokens/tests.rs`: a decoder written after the text of the specification reads the same random data with
+  random CDFs, for all 19 sizes and three classes, blocks of every length, with and without a quantizer
+  matrix, to the end of the data and beyond. The tokens, the CDFs, the coefficients and the state of the
+  symbol decoder have to be the same after each block, with AVX2 and without. CI runs it (job `parse-check`,
+  which runs the other unit tests of the parser and the sink too; no job did before).
+- The digests of the 255 streams of the conformance set are those of the parser before, and
+  `rav1g-parse-check` finds every record equal.
