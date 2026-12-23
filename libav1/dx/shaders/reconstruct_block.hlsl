@@ -17,12 +17,9 @@
 #define SubblockW 4
 #define SubblockH 4
 
+// The constants of intra_pred_hbd.hlsl, which begin with the planes.
 cbuffer IntraDataCommon : register(b0) {
   int4 cb_planes[3];
-  int4 cb_flags;
-  int4 cb_filter[5][8][2];
-  int4 cb_mode_params_lut[16][7];
-  int4 cb_sm_weight_arrays[128];
 };
 
 cbuffer PSSLIntraSRT : register(b1) {
@@ -31,7 +28,6 @@ cbuffer PSSLIntraSRT : register(b1) {
   uint cb_width_log2;
   uint cb_height_log2;
   uint cb_fb_base_offset;
-  int r[5];
 };
 
 ByteAddressBuffer pred_blocks : register(t0);

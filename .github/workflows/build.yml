@@ -3783,9 +3783,8 @@ jobs:
           sh testing/tables_check/run.sh --mutate | tee tables-check.log
           { echo '## Tables and inline functions of libaom'; echo '```'; cat tables-check.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-  # The conservative and prefetching wavefront kernels and intra_v2 with its scheduler (test-only
-  # references in testing/intra_check since -intrav2 was retired) must write byte-identical frames on
-  # generated 8-bit and 10-bit block layouts.
+  # The intra prediction shader must write, on generated 8-bit and 10-bit block layouts, the samples that the text of the
+  # specification gives (testing/intra_check/spec_intra.h).
   intra-check:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -3794,7 +3793,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compare the intra wavefront kernels with intra_v2
+      - name: Compare intra prediction with the text of the specification
         run: |
           set -euo pipefail
           sh testing/intra_check/run.sh --mutate --layouts 400 | tee intra-check.log

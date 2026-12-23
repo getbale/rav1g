@@ -96,7 +96,7 @@ int CParameters::Parse(one_task& args, std::string& Err) {
       {"displaybilinearchroma", atSingle, anOptional,
        "A/B: the display pass reads the input chroma bilinearly (before interface 3), not with the Catmull-Rom cubic",
        "", &params_.displaybilinearchroma_},
-      {"intraopt", atSingle, anOptional, "optimized intra_main shaders, the only ones (accepted, changes nothing)", "",
+      {"intraopt", atSingle, anOptional, "optimized intra shaders, the only ones (accepted, changes nothing)", "",
        &params_.intraopt_},
       {"slots", atInt, anOptional,
        "decoder pipeline slots (frames in flight), 2..4. Default: four above 2560x1440, otherwise one "

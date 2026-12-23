@@ -1214,7 +1214,6 @@ pub(crate) unsafe fn setup_tile(
         super::blocks::start_block_map(t, td.tile_block_maps.add(tile_id as usize));
         let map_bytes = size_of::<c_int>() * (*td.tile_block_maps.add(tile_id as usize)).len();
         perf_add_memset(dec, sys::AV1_PERF_CPU_MEMSET_TILE as usize, perf_t, map_bytes);
-        t.intra_single_edge = 0;
         t.gen_intra_iter_y = -1;
         t.gen_intra_iter_uv = -1;
         t.have_inter = 0;

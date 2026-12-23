@@ -31,7 +31,6 @@ cbuffer IntraDataCommon : register(b0) {
   int4 cb_planes[3];
   int4 cb_flags;
   int4 cb_filter[5][8][2];
-  int4 cb_mode_params_lut[16][7];
   int4 cb_sm_weight_arrays[128];
   // The weights of the smooth predictors again, four of a row's to a register (7.11.2.6).
   uint4 cb_smooth_rows[32];

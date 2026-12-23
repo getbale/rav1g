@@ -843,7 +843,7 @@ impl IntraPlane {
     /// Bounds on the edges read from the frame, in 4x4 units. Availability in the block record
     /// still describes the decoded neighbours. The bounds only affect when the block can run.
     #[inline]
-    fn edge_limits(&self, delta: i8, filter: bool, single_edge: &mut c_int) -> IntraEdgeLimits {
+    fn edge_limits(&self, delta: i8, filter: bool) -> IntraEdgeLimits {
         let corner = self.need(NEED_ABOVE_LEFT_LUT) && !self.is_intrabc;
         let mut limits = IntraEdgeLimits { above: c_int::MAX, left: c_int::MAX, corner, clipped_corner: corner };
         if self.is_intrabc || filter {
@@ -862,15 +862,11 @@ impl IntraPlane {
                 limits.left = if vertical { 0 } else { h };
                 limits.corner = false;
             } else {
-                // gen_pred_blocks keeps the availability for the mode family. The main shaders
-                // load the lengths for this angle. Only the single-edge shader can omit the
-                // other side when both exist. dependencies() still keeps a missing edge's fallback.
+                // The shader loads the samples this angle uses (`intra_record()` of intra_record.h), and none of
+                // the other side when both exist. dependencies() still keeps a missing edge's fallback.
                 let flags = INTRA_MODE_SHADER_PARAMS[((self.mode as usize - 1) * 7 + (delta + 3) as usize) * 4 + 2];
                 limits.above = ((flags >> 4) & 1) * w + ((flags >> 5) & 1) * h;
                 limits.left = ((flags >> 6) & 1) * h + ((flags >> 7) & 1) * w;
-                if limits.above == 0 || limits.left == 0 {
-                    *single_edge = 1;
-                }
             }
         }
         limits
@@ -1414,7 +1410,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                     let need_right = plane.need(NEED_RIGHT_LUT);
                     let need_bot = plane.need(NEED_BOT_LUT);
                     let use_filter = mi.flags & MB_MODE_INFO::USE_FILTER_INTRA != 0;
-                    let limits = plane.edge_limits(mi.angle_delta[0], use_filter, &mut tile.intra_single_edge);
+                    let limits = plane.edge_limits(mi.angle_delta[0], use_filter);
 
                     let type_size = txw + txh;
                     let type_idx_base = intra_list(use_filter, type_size, plane.kind(mi.angle_delta[0]));
@@ -1565,7 +1561,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                     let need_left = plane.need(NEED_LEFT_LUT) && !is_intrabc;
                     let need_right = plane.need(NEED_RIGHT_LUT);
                     let need_bot = plane.need(NEED_BOT_LUT);
-                    let limits = plane.edge_limits(mi.angle_delta[1], false, &mut tile.intra_single_edge);
+                    let limits = plane.edge_limits(mi.angle_delta[1], false);
                     let is_cfl = plane.mode == UV_CFL_PRED as u32;
 
                     let cnt_y = 1 << (bh_log_uv - txh - unit_y_log);
@@ -1808,9 +1804,8 @@ const RULE_ABOVE_ALL: u32 = 8;
 const RULE_LEFT_H: u32 = 9;
 const RULE_LEFT_W: u32 = 10;
 const RULE_LEFT_ALL: u32 = 11;
-const RULE_SINGLE_EDGE: u16 = 1 << 12;
 /// [`intra_kind`], three bits.
-const RULE_KIND: u32 = 13;
+const RULE_KIND: u32 = 12;
 /// The row of filter intra, behind the 14 modes.
 const RULE_FILTER_INTRA: usize = 14 * 8;
 
@@ -1852,9 +1847,6 @@ const fn intra_rules() -> [u16; 15 * 8] {
             let flags = INTRA_MODE_SHADER_PARAMS[((mode - 1) * 7 + (delta + 3) as usize) * 4 + 2];
             rule |= ((flags >> 4 & 1) as u16) << RULE_ABOVE_W | ((flags >> 5 & 1) as u16) << RULE_ABOVE_H;
             rule |= ((flags >> 6 & 1) as u16) << RULE_LEFT_H | ((flags >> 7 & 1) as u16) << RULE_LEFT_W;
-            if flags >> 4 & 3 == 0 || flags >> 6 & 3 == 0 {
-                rule |= RULE_SINGLE_EDGE;
-            }
         }
         rules[at] = rule | (intra_kind(mode, delta) as u16) << RULE_KIND;
         at += 1;
@@ -1936,9 +1928,6 @@ unsafe fn intra_plane<const CHROMA: bool>(
         let mut corners = 0;
         if rule & (RULE_NEED_RIGHT | RULE_NEED_BOT) != 0 {
             let bsize = if CHROMA { b.bsize_uv } else { b.bsize };
-            if rule & RULE_SINGLE_EDGE != 0 {
-                tile.intra_single_edge = 1;
-            }
             if rule & RULE_NEED_RIGHT != 0
                 && have_top
                 && mi_col + (w << ss) < xd.tile.mi_col_end
@@ -2056,9 +2045,6 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
         } else {
             INTRA_RULES[mode * 8 + ((delta + 3) as usize & 7)]
         };
-        if rule & RULE_SINGLE_EDGE != 0 {
-            tile.intra_single_edge = 1;
-        }
         let bit = |at: u32| c_int::from(rule >> at & 1);
         let above_limit = (bit(RULE_ABOVE_W) << txw) + (bit(RULE_ABOVE_H) << txh) + (bit(RULE_ABOVE_ALL) << 20);
         let left_limit = (bit(RULE_LEFT_H) << txh) + (bit(RULE_LEFT_W) << txw) + (bit(RULE_LEFT_ALL) << 20);

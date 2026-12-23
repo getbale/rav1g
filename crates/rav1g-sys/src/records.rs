@@ -217,14 +217,12 @@ pub struct av1_tile_data {
     pub perf_inter: *mut c_void,
     pub wave_edges: *mut c_void,
     pub frame_data: *mut c_void,
-    /// The tile schedules a one-edge angle with the single-edge shader.
-    pub intra_single_edge: c_int,
     /// Intra step timing (`av1_set_intra_step_timing`): the tile's counts by step (the host's
     /// `step_time::TileSteps`); null while the switch is off.
     pub perf_steps: *mut c_void,
 }
 const _: () = {
-    assert!(size_of::<av1_tile_data>() == 272);
+    assert!(size_of::<av1_tile_data>() == 264);
     assert!(align_of::<av1_tile_data>() == 8);
     assert!(offset_of!(av1_tile_data, idct_blocks_host) == 0);
     assert!(offset_of!(av1_tile_data, dq_buffer_base) == 8);
@@ -259,8 +257,7 @@ const _: () = {
     assert!(offset_of!(av1_tile_data, perf_inter) == 232);
     assert!(offset_of!(av1_tile_data, wave_edges) == 240);
     assert!(offset_of!(av1_tile_data, frame_data) == 248);
-    assert!(offset_of!(av1_tile_data, intra_single_edge) == 256);
-    assert!(offset_of!(av1_tile_data, perf_steps) == 264);
+    assert!(offset_of!(av1_tile_data, perf_steps) == 256);
 };
 impl Default for av1_tile_data {
     fn default() -> Self {

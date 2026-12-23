@@ -1,8 +1,6 @@
 /*
- * Just enough HLSL for the intra prediction shaders (intra_main, intra_filter,
- * intra_v2 and their _hbd builds) to compile as C++ after run.sh has stripped
- * attributes, semantics and register bindings. Integer maths wraps like on
- * the GPU: build with -fwrapv.
+ * Just enough HLSL for the intra prediction shader (intra_pred_hbd.hlsl) to compile as C++ after run.sh has stripped
+ * attributes, semantics and register bindings. Integer maths wraps like on the GPU: build with -fwrapv.
  */
 #ifndef INTRA_CHECK_HLSL_SHIM_H_
 #define INTRA_CHECK_HLSL_SHIM_H_
@@ -61,15 +59,6 @@ struct int4 {
   int2 xy() const { return int2(x, y); }
   explicit int4(const uint4 &v) : x((int)v.x), y((int)v.y), z((int)v.z), w((int)v.w) {}
   explicit operator uint4() const { return uint4((uint)x, (uint)y, (uint)z, (uint)w); }
-  int3 xyz() const { return int3(x, y, z); }
-  int &operator[](int i) { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; }
-  int4 &operator<<=(int s) {
-    x <<= s;
-    y <<= s;
-    z <<= s;
-    w <<= s;
-    return *this;
-  }
 };
 
 #define SHIM_OPERATOR(op)                                                                           \
@@ -115,28 +104,19 @@ static inline float rcp(float v) {
 extern long g_out_of_bounds;
 
 /*
- * Watches the frame buffer for reads that depend on the order in which the
- * GPU runs things:
- *   - a word read by one thread group that another group wrote since the last
- *     UAV barrier ("unit");
- *   - a word read by one thread that another thread of its group wrote since
- *     the last group sync ("phase"), where the shader relies on syncs.
- * The tags are one per 32-bit word of the buffer.
+ * Watches the frame buffer for what depends on the order in which the GPU runs the thread groups of a step: a word read by
+ * one group that another one wrote since the last UAV barrier, and a word written twice since then. One tag a word.
  */
 struct AccessTracker {
-  uint32_t *w_unit = nullptr;
+  uint32_t *w_unit = nullptr;   // the step that wrote the word last, and the thread group
   uint32_t *w_group = nullptr;
-  uint32_t *w_phase = nullptr;
-  uint32_t *w_thread = nullptr;
-  uint32_t unit = 1, group = 0;  // the phase and the thread are gs_state.epoch and gs_state.thread
-  int track_phase = 0;
-  bool require_unique_stores = false;
+  uint32_t unit = 1, group = 0;
   // Bytes of the buffer that a thread (by its number) may read whatever anyone writes there: those beside a block that has
   // no neighbours, whose shader loads them and uses none of it. Null: none.
   const uint32_t (*unused_reads)[2] = nullptr;
   long duplicate_stores = 0;
-  long races_group = 0, races_thread = 0;
-  uint32_t race_address = 0, race_thread = 0;  // of the last race between groups
+  long races = 0;
+  uint32_t race_address = 0, race_thread = 0;  // of the last race
 };
 extern AccessTracker g_tracker;
 
@@ -172,12 +152,10 @@ struct RWByteAddressBuffer {
     if (g_tracker.w_unit && !(unused && address >= unused[0] && address < unused[1])) {
       const size_t word = address >> 2;
       if (g_tracker.w_unit[word] == g_tracker.unit && g_tracker.w_group[word] != g_tracker.group) {
-        g_tracker.races_group++;
+        g_tracker.races++;
         g_tracker.race_address = address;
         g_tracker.race_thread = gs_state.thread - 1;
-      } else if (g_tracker.track_phase && g_tracker.w_phase[word] == gs_state.epoch &&
-               g_tracker.w_thread[word] != gs_state.thread)
-        g_tracker.races_thread++;
+      }
     }
     memcpy(&v, ptr + address, 4);
     return v;
@@ -194,12 +172,9 @@ struct RWByteAddressBuffer {
     }
     if (g_tracker.w_unit) {
       const size_t word = address >> 2;
-      if (g_tracker.require_unique_stores && g_tracker.w_unit[word] == g_tracker.unit)
-        g_tracker.duplicate_stores++;
+      g_tracker.duplicate_stores += g_tracker.w_unit[word] == g_tracker.unit;
       g_tracker.w_unit[word] = g_tracker.unit;
       g_tracker.w_group[word] = g_tracker.group;
-      g_tracker.w_phase[word] = gs_state.epoch;
-      g_tracker.w_thread[word] = gs_state.thread;
     }
     memcpy(ptr + address, &v, 4);
   }
@@ -216,11 +191,5 @@ struct RWByteAddressBuffer {
  */
 static inline void GroupMemoryBarrier() { gs_state.plain_barriers++; }
 static inline void GroupMemoryBarrierWithGroupSync() { gs_group_sync(); }
-static inline void AllMemoryBarrierWithGroupSync() { gs_group_sync(); }
-
-uint WaveGetLaneCount();
-bool WaveActiveAllEqual(int value);
-uint WaveActiveCountBits(bool value);
-int WaveActiveSum(int value);
 
 #endif /* INTRA_CHECK_HLSL_SHIM_H_ */

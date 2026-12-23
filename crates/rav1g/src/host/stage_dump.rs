@@ -27,8 +27,8 @@ use crate::gpu::{BufferRef, BufferState, Device, Readback};
 use crate::sys;
 use crate::sys::{AV1_COMMON, HwFrameBuffer, HwOutputImage, MB_MODE_INFO};
 
-/// The order tag of the dumps of the block records: the intra lists are in the wavefront of the
-/// single-edge dependencies (`blocks.rs`), the only one there is.
+/// The order tag of the dumps of the block records: the intra lists are in the wavefront in which a block
+/// with a directional mode waits only for the edges its angle uses (`blocks.rs`), the only one there is.
 pub(super) const INTRA_ORDER: &str = " order=angle_wavefront";
 
 /// Frames a dump can be asked for (`StageDumpFramesMax`).
