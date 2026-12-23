@@ -15,7 +15,7 @@
 //! `push` that wakes one waiting thread and never waits itself.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::sys::HwFrameBuffer;
@@ -30,13 +30,20 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Queue<T> {
     items: Mutex<VecDeque<T>>,
     not_empty: Condvar,
+    /// What a thread waits for in this queue never comes ([`Queue::close`]). Written under the lock of
+    /// the items.
+    closed: AtomicBool,
 }
 
 impl<T> Queue<T> {
     /// An empty queue with room for `capacity` items. It never holds more than the pool its items come
     /// from has, so a push allocates nothing.
     pub(crate) fn with_capacity(capacity: usize) -> Queue<T> {
-        Queue { items: Mutex::new(VecDeque::with_capacity(capacity)), not_empty: Condvar::new() }
+        Queue {
+            items: Mutex::new(VecDeque::with_capacity(capacity)),
+            not_empty: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
     }
 
     /// Adds an item behind the others and wakes one waiting thread.
@@ -55,6 +62,28 @@ impl<T> Queue<T> {
             }
             items = self.not_empty.wait(items).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// [`Self::get`] from a queue that may be closed: none once it is.
+    pub(crate) fn get_unless_closed(&self) -> Option<T> {
+        let mut items = lock(&self.items);
+        loop {
+            if self.closed.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(item) = items.pop_front() {
+                return Some(item);
+            }
+            items = self.not_empty.wait(items).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// What holds the items may never give them back: no thread waits in [`Self::get_unless_closed`] any
+    /// more.
+    pub(crate) fn close(&self) {
+        let _items = lock(&self.items);
+        self.closed.store(true, Ordering::Relaxed);
+        self.not_empty.notify_all();
     }
 
     /// Takes the oldest item when there is one.
@@ -77,6 +106,8 @@ pub(crate) struct FramePool {
     returned: Condvar,
     /// The takes that found the pool empty and waited for a frame in flight, for the logs.
     waits: AtomicU64,
+    /// As `Queue::closed`.
+    closed: AtomicBool,
 }
 
 /// The pool with its lock held.
@@ -90,6 +121,7 @@ impl FramePool {
             free: Mutex::new(VecDeque::with_capacity(capacity)),
             returned: Condvar::new(),
             waits: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -103,18 +135,39 @@ impl FramePool {
     }
 
     /// A buffer of the pool, with one reference. Waits until a frame in flight returns one when the pool
-    /// is empty.
+    /// is empty: for the submission thread, whose buffer comes back from the GPU whatever becomes of the
+    /// frames behind it.
     ///
     /// # Safety
     /// The buffers in the pool are valid frame buffers of the decoder.
     pub(crate) unsafe fn get(&self) -> *mut HwFrameBuffer {
+        // SAFETY: the caller's contract.
+        unsafe { self.take(false) }.expect("the wait ends with a buffer")
+    }
+
+    /// [`Self::get`] for the setup of a frame, whose buffer may be held by the frames in parse: none once
+    /// the pool is closed ([`Self::close`]).
+    ///
+    /// # Safety
+    /// As [`Self::get`].
+    pub(crate) unsafe fn get_unless_closed(&self) -> Option<*mut HwFrameBuffer> {
+        // SAFETY: the caller's contract.
+        unsafe { self.take(true) }
+    }
+
+    /// # Safety
+    /// As [`Self::get`].
+    unsafe fn take(&self, unless_closed: bool) -> Option<*mut HwFrameBuffer> {
         let mut free = lock(&self.free);
         let mut waited = false;
         loop {
+            if unless_closed && self.closed.load(Ordering::Relaxed) {
+                return None;
+            }
             if let Some(fb) = free.pop_front() {
                 // SAFETY: the caller's contract; the count is written under the lock.
                 unsafe { (*fb).ref_cnt = 1 };
-                return fb;
+                return Some(fb);
             }
             if !waited {
                 waited = true;
@@ -122,6 +175,14 @@ impl FramePool {
             }
             free = self.returned.wait(free).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// The frames that hold the buffers may never end: no thread waits in [`Self::get_unless_closed`] any
+    /// more.
+    pub(crate) fn close(&self) {
+        let _free = lock(&self.free);
+        self.closed.store(true, Ordering::Relaxed);
+        self.returned.notify_all();
     }
 
     /// The takes that waited since the pool was made.
@@ -249,6 +310,32 @@ mod tests {
         assert!(queue.is_empty());
     }
 
+    /// Runs `wait` on a thread, closes what it waits for, and returns what the thread came back with; none
+    /// when it did not come back within five seconds.
+    fn closed_while_waiting<T: Send + 'static>(
+        wait: impl FnOnce() -> T + Send + 'static,
+        close: impl FnOnce(),
+    ) -> Option<T> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(wait()));
+        assert!(receiver.recv_timeout(std::time::Duration::from_millis(20)).is_err(), "there is nothing to take");
+        close();
+        receiver.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[test]
+    fn a_closed_queue_lets_the_waiting_thread_go() {
+        let queue = std::sync::Arc::new(Queue::with_capacity(2));
+        queue.push(7);
+        assert_eq!(queue.get_unless_closed(), Some(7));
+        let waiting = queue.clone();
+        assert_eq!(closed_while_waiting(move || waiting.get_unless_closed(), || queue.close()), Some(None));
+        // What comes back later goes to nobody who asks this way: the decoder decodes nothing more.
+        queue.push(8);
+        assert_eq!(queue.get_unless_closed(), None);
+        assert_eq!(queue.get(), 8);
+    }
+
     /// The pool as the decoder uses it; its buffers are only pointers here.
     struct Pool(FramePool);
     // SAFETY: the buffers the pool points to live as long as the test, and are used under its lock.
@@ -287,6 +374,29 @@ mod tests {
             assert!(locked.release(first));
             assert!(locked.release(second));
             assert_eq!(locked.free.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_closed_pool_lets_the_setup_of_a_frame_go_and_still_serves_the_submission() {
+        // SAFETY: a frame buffer description is numbers and pointers.
+        let mut buffer: HwFrameBuffer = unsafe { std::mem::zeroed() };
+        let buffer = &raw mut buffer;
+        let pool = std::sync::Arc::new(Pool(FramePool::with_capacity(1)));
+        pool.0.lock().add(buffer);
+        // SAFETY: the buffer above.
+        unsafe {
+            assert_eq!(pool.0.get_unless_closed(), Some(buffer));
+            let waiting = pool.clone();
+            let setup = move || waiting.0.get_unless_closed().map(|buffer| buffer as usize);
+            assert_eq!(closed_while_waiting(setup, || pool.0.close()), Some(None));
+            // The submission thread waits for the GPU, which gives the buffer back all the same.
+            let recording = {
+                let pool = pool.clone();
+                std::thread::spawn(move || pool.0.get() as usize)
+            };
+            pool.0.release(buffer);
+            assert_eq!(recording.join().unwrap(), buffer as usize);
         }
     }
 }

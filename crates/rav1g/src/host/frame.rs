@@ -355,7 +355,8 @@ fn layout_frame_buffer(buf: &mut HwFrameBuffer, width: c_int, height: c_int, hbd
 
 /// `av1_reallocate_frame_buffer` (`dx/av1_core.h`): the frame buffer of the frame whose header is being
 /// read: a buffer of the pool (the call waits for one when the pool is empty) with the layout of a frame
-/// of this size. Returns -1 for a frame the decoder's buffers were not created for.
+/// of this size. Returns -1 for a frame the decoder's buffers were not created for, and in a decoder that
+/// has stopped with a panic.
 ///
 /// # Safety
 /// `private` is null or the decoder; `ybf` is null or the buffer description of the frame.
@@ -376,7 +377,7 @@ pub(crate) unsafe fn av1_reallocate_frame_buffer(
         let ybf = &mut *ybf;
         ybf.hw_show_image = std::ptr::null_mut();
         if ybf.hw_buffer.is_null() {
-            ybf.hw_buffer = (*dec).fb_pool.get();
+            ybf.hw_buffer = (*dec).fb_pool.get_unless_closed().unwrap_or(std::ptr::null_mut());
         }
         if ybf.hw_buffer.is_null() {
             return -1;
@@ -673,9 +674,9 @@ fn describe_like(buf: &mut HwFrameBuffer, fb: &HwFrameBuffer, hbd: c_int) {
 
 /// `av1_setup_frame` (`dx/av1_core.h`), its first part: the frame takes a pipeline slot (the call waits
 /// for one), the slot's grids are cleared, the frame's back buffer and its references are counted, and
-/// the slot gets its palette buffer when the frame can have palette blocks. Returns 1 when that buffer
-/// could not be had: the caller raises the decoder's error. `perf_start` gets the start of the setup's
-/// timer for [`rav1g_setup_frame_end`].
+/// the slot gets its palette buffer when the frame can have palette blocks. Returns 0, or a `SETUP_*`
+/// code: the caller raises the decoder's error. `perf_start` gets the start of the setup's timer for
+/// [`rav1g_setup_frame_end`].
 ///
 /// # Safety
 /// `pbi` is the entropy decoder's state with the header of the frame in `cm`; decode thread.
@@ -684,8 +685,9 @@ pub(crate) unsafe fn rav1g_setup_frame_begin(pbi: *mut AV1Decoder, cm: *mut AV1_
     unsafe { setup_frame_begin(pbi, cm, perf_start, true).1 }
 }
 
-/// [`rav1g_setup_frame_begin`], which is this with `current`. Returns the slot of the frame and whether
-/// the setup failed (1: no palette buffer).
+/// [`rav1g_setup_frame_begin`], which is this with `current`. Returns the slot of the frame, and 0 or
+/// what the setup failed with: [`SETUP_NO_PALETTE`], or [`SETUP_STOPPED`], then maybe without a slot
+/// (null).
 ///
 /// `current`: the frame is the frame of the decoder, as it is with one frame in parse at a time: a
 /// frame that was left in `curr_frame_data` is taken back first, the slot goes there, and the back
@@ -717,7 +719,9 @@ pub(crate) unsafe fn setup_frame_begin(
         }
 
         let mut perf_t = super::perf::av1_perf_ticks();
-        let td_ptr: *mut av1_frame_thread_data = (*dec).frame_data_pool.get();
+        let Some(td_ptr) = (*dec).frame_data_pool.get_unless_closed() else {
+            return (std::ptr::null_mut(), SETUP_STOPPED);
+        };
         perf_add(dec, sys::AV1_PERF_CPU_WAIT_SLOT as usize, perf_t);
         let td = &mut *td_ptr;
         if current {
@@ -888,7 +892,12 @@ pub(crate) unsafe fn setup_frame_begin(
             let mut new_buf = &raw mut (*dec).back_buffer0;
             if (*dec).shared_back_buffer == 0 {
                 perf_t = super::perf::av1_perf_ticks();
-                new_buf = (*dec).fb_pool.get();
+                let Some(taken) = (*dec).fb_pool.get_unless_closed() else {
+                    // Nothing is counted for the frame yet: its slot goes back without a buffer.
+                    td.dst_frame_buffer = std::ptr::null_mut();
+                    return (td_ptr, SETUP_STOPPED);
+                };
+                new_buf = taken;
                 perf_add(dec, sys::AV1_PERF_CPU_WAIT_FB as usize, perf_t);
                 td.back_buffer0 = new_buf;
             }
@@ -931,9 +940,15 @@ pub(crate) unsafe fn setup_frame_begin(
 
         // From here on the slot is in a state the next setup can take back (the frame's buffers and
         // references are counted), so a failure below is reported as a decode error of this frame.
-        (td_ptr, c_int::from(!palette_buffer_for_frame(dec, cm, td)))
+        (td_ptr, if palette_buffer_for_frame(dec, cm, td) { 0 } else { SETUP_NO_PALETTE })
     }
 }
+
+/// [`setup_frame_begin`]: no palette buffer for a frame that allows screen content tools.
+pub(crate) const SETUP_NO_PALETTE: c_int = 1;
+/// [`setup_frame_begin`]: a thread of the decoder has ended with a panic, and the slot or frame buffer the
+/// frame waited for never comes back (`Frames::abandon`).
+pub(crate) const SETUP_STOPPED: c_int = 2;
 
 /// The back buffers the frames share (`back_buffer0` with the shared back buffer, `back_buffer1`) get
 /// the description of the frame on `td`, which is reconstructed into a back buffer.

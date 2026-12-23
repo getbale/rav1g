@@ -24,6 +24,7 @@ use crate::in_range::InRange;
 use crate::internal::Rav1dContext;
 use crate::levels::{Av1Block, BlockSize, TxfmSize, TxfmType};
 use crate::log::Rav1dLogger;
+use crate::thread_task::rav1d_context_broken;
 use crate::{gen_picture, rav1d_close, rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
 pub use crate::error::Rav1dError;
 
@@ -503,6 +504,11 @@ pub trait ParseSink: Send + Sync {
     /// that the sink failed itself at its `frame_end`.
     fn frame_failed(&self, _frame: usize, _failure: &ParseFailure) {}
 
+    /// The parser is broken ([`Parser::broken`]): a frame in parse never ends, and nothing in the sink may
+    /// go on waiting for one, on any thread. On the thread the panic ended, with the lock of the scheduler
+    /// held.
+    fn broken(&self) {}
+
     /// A line of the parser's own log (upstream's `logger`: "Error parsing frame header", ...),
     /// without its line end. Any thread.
     fn log(&self, _line: &str) {}
@@ -691,6 +697,13 @@ impl Parser {
     /// [`Self::send`] fails; the parser can only be dropped.
     pub fn broken(&self) -> bool {
         self.c.broken.load(Ordering::SeqCst)
+    }
+
+    /// For a caller that caught a panic of [`Self::send`]: the parser is as after a panic of one of its
+    /// threads ([`Self::broken`]). The frame the call had begun never ends, and [`Self::wait`] would wait
+    /// for it.
+    pub fn set_broken(&self) {
+        rav1d_context_broken(&self.c, &self.c.task_thread.lock.lock());
     }
 
     /// Forgets the state of the stream for a seek or any other break in the data (AV1 7.5, 7.6: the

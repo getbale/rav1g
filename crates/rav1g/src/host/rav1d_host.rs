@@ -66,11 +66,11 @@ use rav1g_parse::sink::{FrameFailure, FrameMemory, ModeInfoPiece, Sink, SinkHost
 
 use super::completion::{rav1g_decode_sef_begin, rav1g_decode_sef_submit, start_completion_thread};
 use super::frame::{
-    PaletteMap, SETUP_NO_PIPELINE, av1_reallocate_frame_buffer, av1_sequence_fits_decoder,
-    describe_frame_without_buffer, more_coefs, more_mode_info, more_transform_blocks, rav1g_decode_frame_record,
-    rav1g_decode_frame_submit, rav1g_setup_frame_begin, rav1g_setup_frame_end, release_frame,
-    release_unsubmitted_frame, setup_frame_begin, setup_frame_end, setup_tile, superblock_parsed, tile_parsed,
-    write_palette,
+    PaletteMap, SETUP_NO_PALETTE, SETUP_NO_PIPELINE, SETUP_STOPPED, av1_reallocate_frame_buffer,
+    av1_sequence_fits_decoder, describe_frame_without_buffer, more_coefs, more_mode_info, more_transform_blocks,
+    rav1g_decode_frame_record, rav1g_decode_frame_submit, rav1g_setup_frame_begin, rav1g_setup_frame_end,
+    release_frame, release_unsubmitted_frame, setup_frame_begin, setup_frame_end, setup_tile, superblock_parsed,
+    tile_parsed, write_palette,
 };
 use super::log::log;
 use super::parse_failure::{FrameNote, HostRef, SequenceNote};
@@ -519,10 +519,12 @@ unsafe fn host_refs(
     })
 }
 
-/// The error of a frame whose setup's second part (`setup_frame_end`) returned `code`, or none.
+/// The error of a frame whose setup (`setup_frame_begin`, `setup_frame_end`) returned `code`, or none.
 fn setup_failure(code: c_int) -> Option<&'static str> {
     match code {
         0 => None,
+        SETUP_NO_PALETTE => Some("No palette buffer for a frame that allows screen content tools"),
+        SETUP_STOPPED => Some("The decoder has stopped"),
         SETUP_NO_PIPELINE => Some("A compute pipeline state of the frame could not be created"),
         _ => Some("Failed to start GPU completion thread."),
     }
@@ -966,14 +968,12 @@ impl SlotHost {
             let pbi: *mut AV1Decoder = &raw mut *state.pbi;
             let cm = &raw mut (*pbi).common;
             let mut perf_start = 0;
-            let (td, no_palette) = setup_frame_begin(pbi, cm, &mut perf_start, false);
-            let failed = if no_palette != 0 {
-                Some("No palette buffer for a frame that allows screen content tools")
-            } else {
-                setup_failure(setup_frame_end(dec, td, cm, perf_start))
-            };
+            let (td, begun) = setup_frame_begin(pbi, cm, &mut perf_start, false);
+            let failed = setup_failure(begun).or_else(|| setup_failure(setup_frame_end(dec, td, cm, perf_start)));
             if let Some(what) = failed {
-                release_frame(dec, td);
+                if !td.is_null() {
+                    release_frame(dec, td);
+                }
                 (*cm).cur_frame = std::ptr::null_mut();
                 state.unref(dec, cur);
                 frames.abort(index);
@@ -1293,11 +1293,8 @@ impl SinkHost for SlotHost {
             let pbi: *mut AV1Decoder = &raw mut *state.pbi;
             let cm = &raw mut (*pbi).common;
             let mut perf_start = 0;
-            let failed = if rav1g_setup_frame_begin(pbi, cm, &mut perf_start) != 0 {
-                Some("No palette buffer for a frame that allows screen content tools")
-            } else {
-                setup_failure(rav1g_setup_frame_end(pbi, cm, perf_start))
-            };
+            let begun = rav1g_setup_frame_begin(pbi, cm, &mut perf_start);
+            let failed = setup_failure(begun).or_else(|| setup_failure(rav1g_setup_frame_end(pbi, cm, perf_start)));
             if let Some(what) = failed {
                 release_unsubmitted_frame(dec);
                 (*cm).cur_frame = std::ptr::null_mut();
@@ -1431,6 +1428,13 @@ impl SinkHost for SlotHost {
                         Some(super::parse_failure::report(failure, &state.note, number, &refs, pool(td)));
                 }
             }
+        }
+    }
+
+    fn broken(&self) {
+        // With one frame in parse nothing waits for a frame in parse but the parser itself.
+        if let Some(frames) = &self.frames {
+            frames.abandon();
         }
     }
 
@@ -1809,7 +1813,8 @@ pub(crate) unsafe extern "C" fn rav1g_rav1d_flush(
     unsafe {
         let mut parts = Default::default();
         if let Some(host) = (*dec).rav1d.as_mut() {
-            if host.broken || host.parser.broken() {
+            let submission_broken = host.sink.host().frames.as_ref().is_some_and(|frames| frames.broken());
+            if host.broken || host.parser.broken() || submission_broken {
                 *detail = c"The parser stopped with a panic in an earlier call".as_ptr();
                 return sys::AOM_CODEC_ERROR;
             }
@@ -1923,6 +1928,11 @@ pub(crate) unsafe extern "C" fn rav1g_rav1d_decode(
         let unit = std::slice::from_raw_parts(data, size);
         let parser = &host.parser;
         let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.send(unit)));
+        if sent.is_err() {
+            // The frame this thread had begun never ends, and neither do those that wait for it: the drain
+            // and the release must not wait for them (`Rav1dHost::drain`).
+            parser.set_broken();
+        }
         let state = host.sink.host().state();
         state.unit = std::ptr::null();
         state.unit_len = 0;

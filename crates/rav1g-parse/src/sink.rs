@@ -271,6 +271,10 @@ pub trait SinkHost: Send + Sync {
     /// right before its `frame_end` with `ok` false, on the same thread. Called only for such a frame.
     fn frame_failed(&self, _frame: usize, _failure: &FrameFailure<'_>) {}
 
+    /// The parser is broken (`ParseSink::broken`): nothing in the host may go on waiting for a frame in
+    /// parse, on any thread. With the parser's lock held.
+    fn broken(&self) {}
+
     /// A line of the parser's own log (`ParseSink::log`).
     fn log(&self, _line: &str) {}
 }
@@ -562,6 +566,8 @@ pub struct Sink<H: SinkHost> {
     /// The tiles of the frames in parse with records whose lists no thread has taken up to count
     /// ([`TileLists::queued`]).
     queued_tiles: AtomicUsize,
+    /// The parser is broken (`ParseSink::broken`): a thread that held the claim of a tile's lists may be gone.
+    broken: AtomicBool,
 }
 
 // SAFETY: the calls of a `ParseSink` come as its contract says: `frame_begin` and `frame_end` while no
@@ -594,7 +600,14 @@ impl<H: SinkHost> Sink<H> {
                 parse_failure: UnsafeCell::new(None),
             })
             .collect();
-        Self { host, frames, begun: AtomicU64::new(0), options, queued_tiles: AtomicUsize::new(0) }
+        Self {
+            host,
+            frames,
+            begun: AtomicU64::new(0),
+            options,
+            queued_tiles: AtomicUsize::new(0),
+            broken: AtomicBool::new(false),
+        }
     }
 
     /// The frames that may be in parse at once.
@@ -1391,9 +1404,13 @@ impl<H: SinkHost> ParseSink for Sink<H> {
                 return;
             }
             let lists = &*state.lists;
-            // The thread that counts a row of the tile now is through with it in a row's time at most.
+            // The thread that counts a row of the tile now is through with it in a row's time at most, or it
+            // ended there with a panic: then the parser is broken, and the frame never ends.
             let mut spins = 0u32;
             while !lists.try_claim() {
+                if self.broken.load(Ordering::Relaxed) {
+                    return;
+                }
                 spins += 1;
                 if spins < 64 {
                     std::hint::spin_loop();
@@ -1506,6 +1523,11 @@ impl<H: SinkHost> ParseSink for Sink<H> {
         self.host.skip(skip);
     }
 
+    fn broken(&self) {
+        self.broken.store(true, Ordering::Relaxed);
+        self.host.broken();
+    }
+
     fn ticks(&self) -> i64 {
         self.host.ticks()
     }
@@ -1520,6 +1542,7 @@ mod tests {
     use std::cell::UnsafeCell;
     use std::ffi::c_int;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     use rav1d::include::dav1d::headers::{Dav1dSequenceHeader, Rav1dFrameHeader, Rav1dSequenceHeader};
     use rav1d::parse::{ParseFrame, ParseHdrMetadata, ParsePalette, ParseSink, ParseSlot, ParseSuperblock, ParseTile};
@@ -1621,6 +1644,33 @@ mod tests {
     /// The frame's lists of a tile are claimed: a thread counts them, or the tile is through.
     fn claimed(sink: &Sink<EmptyHost>, frame: usize, tile: usize) -> bool {
         sink.frames[frame].lists.read().unwrap()[tile].claim.load(Ordering::Relaxed)
+    }
+
+    /// A thread that panics while it counts a tile's lists keeps their claim. The thread that ends the tile
+    /// does not wait for it once the parser has said that it is broken.
+    #[test]
+    fn the_end_of_a_tile_does_not_wait_for_a_thread_that_panicked() {
+        let options = SinkOptions { gpu_grid: true, pipe_lists: true, ..SinkOptions::default() };
+        let sink = Sink::with_options(EmptyHost::new(1), options);
+        let frame = begin(&sink, 1);
+        begin_tile(&sink, frame, 0);
+        sink.tile_end(frame, 0);
+        assert!(sink.frames[frame].lists.read().unwrap()[0].try_claim(), "the claim of the thread that panics");
+        let left = std::thread::scope(|scope| {
+            let end = scope.spawn(|| sink.tile_finish(frame, 0));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!end.is_finished(), "another thread counts the lists");
+            sink.broken();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !end.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let left = end.is_finished();
+            // The thread has to end for the test to end.
+            sink.frames[frame].lists.read().unwrap()[0].release();
+            left
+        });
+        assert!(left, "the thread that ends the tile waits for a thread that is gone");
     }
 
     /// A flush drops a frame whose tile has begun: the frame ends without the tile's `tile_finish`. When a

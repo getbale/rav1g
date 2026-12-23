@@ -2053,13 +2053,28 @@ more:
   one that do not depend on it may be out before the error is told.
 - Decoding is right again from the first frame whose references are whole, as before.
 
-*Panics.* A panic on a worker thread of rav1d is caught (`rav1d_worker_task`): the context is marked
-broken, the thread that waits for the frame is woken and gets an error, the other workers take no
-more tasks. The decode call returns `Error` ("The parser stopped with a panic") and the decoder
-decodes nothing more, as after a panic on the thread of the call. A panic of the submission thread
-does the same. The drain then ends the submission thread before the completion thread is joined:
-nothing may go to the GPU behind a completion thread that has ended. `-parseopt testpanic`
-(`RAV1G_PARSER_OPTION_TEST_PANIC`) makes the sink panic in the third frame, for the test.
+*Panics.* A panic is a bug of the decoder, not a damaged stream. The decode call, or the next one or
+the drain, returns `Error` ("... stopped with a panic"), and the decoder decodes nothing more. Three
+places catch one: `rav1d_worker_task` (a worker thread of rav1d: the parse, the block lists and, with
+one frame in parse, the recording of the frame), `rav1g_rav1d_decode` (the thread of the call: the
+headers and the setup of a frame) and `Frames::run` (the submission thread). The frame the thread
+worked on never ends, so no thread may go on waiting for it or for what it holds. The context of the
+parser is marked broken (`rav1d_context_broken`): the thread that waits for a frame is woken and gets
+an error, the other workers take no more tasks, and the sink is told (`ParseSink::broken`). The host
+closes everything a thread waits in for a frame in parse (`Frames::abandon`): the queue, the pipeline
+slots, the frame buffers for the setup of a frame, and the pools. The drain then ends the submission
+thread before the completion thread is joined: nothing may go to the GPU behind a completion thread
+that has ended.
+
+Two limits. A panic that would pass a function with the C ABI ends the process, so a function between
+the place and the catch is a Rust function or `extern "C-unwind"`. And a panic of the completion thread
+is not caught: it waits for the GPU and gives back what a frame held, and little of that can fail.
+
+The tests (`frames_check.py`): `-parseopt testpanic` (`RAV1G_PARSER_OPTION_TEST_PANIC`) makes the sink
+panic in the third frame; `rav1g-dec -panictest` makes the setup, the parse or the recording of one
+frame panic, the recording while the frames behind it hold every pipeline slot. Up to `v0.9.0-alpha.4`
+a panic of the recording or of the setup left the decode call or the release waiting for ever with more
+than one frame in parse, and ended the process with one.
 
 *The operating point.* A change (`set_operating_point`) goes to the parser with the next decode call
 (`Parser::set_operating_point`) and holds from the next sequence header on, which is where libaom and
@@ -2076,7 +2091,7 @@ for a slot that a frame in parse gives back, whose thread needs that lock); a `s
 takes no frame context (upstream queues its picture behind the frame that had the context, so a
 stream like `d2`, which shows a hidden frame in every other temporal unit, would never have two
 frames in parse); `Parser::send` parses the data to its end without taking pictures; the panic of a
-worker; the operating point. `tilethread` with more than one frame in parse keeps upstream's signal,
+thread; the operating point. `tilethread` with more than one frame in parse keeps upstream's signal,
 as the switch was written.
 
 **Memory.** Device buffers of a decoder, MiB (`CONFIGURATION` lines; computed from the allocation

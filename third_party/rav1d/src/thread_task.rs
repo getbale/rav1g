@@ -708,9 +708,8 @@ fn abort_frame(c: &Rav1dContext, fc: &Rav1dFrameContext, error: Rav1dResult) {
 
 /// rav1g: the worker thread of upstream ([`worker_task`]), with its panics caught. A panic is a bug
 /// of the parser or of the sink, not a damaged stream; upstream lets the thread end, and whoever
-/// waits for the frame it worked on waits for ever. Here the context is marked broken: the thread
-/// that sends data stops waiting and gets an error, the other workers take no more tasks, and
-/// `rav1d_close` finds this thread as one that is parked.
+/// waits for the frame it worked on waits for ever. Here the context is marked broken
+/// ([`rav1d_context_broken`]), and `rav1d_close` finds this thread as one that is parked.
 pub fn rav1d_worker_task(task_thread: Arc<Rav1dTaskContextTaskThread>) {
     // The main thread will unpark us once `task_thread.c` is set.
     thread::park();
@@ -722,17 +721,24 @@ pub fn rav1d_worker_task(task_thread: Arc<Rav1dTaskContextTaskThread>) {
         return;
     }
     // The lock of the scheduler was released when the panic unwound the thread.
-    let ttd = &*task_thread.ttd;
-    let _task_thread_lock = ttd.lock.lock();
-    c.broken.store(true, Ordering::SeqCst);
+    let task_thread_lock = task_thread.ttd.lock.lock();
+    rav1d_context_broken(c, &task_thread_lock);
     // `rav1d_flush` waits for every worker to say that it is parked.
     task_thread.flushed.set(true);
     task_thread.cond.notify_one();
-    // The thread that waits for a frame, and the workers, which park.
+}
+
+/// rav1g: a panic has ended a worker thread or the call that sends the data, and a frame it worked on
+/// never ends. The context is good for `rav1d_close` only: the thread that sends data stops waiting
+/// for a frame and gets an error, the workers take no more tasks and park, and the sink is told, whose
+/// own waits may be for that frame. With the lock of the scheduler.
+pub(crate) fn rav1d_context_broken(c: &Rav1dContext, _task_thread_lock: &MutexGuard<'_, ()>) {
+    c.broken.store(true, Ordering::SeqCst);
     for fc in c.fc.iter() {
         fc.task_thread.cond.notify_one();
     }
-    ttd.cond.notify_all();
+    c.task_thread.cond.notify_all();
+    c.sink.broken();
 }
 
 fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {

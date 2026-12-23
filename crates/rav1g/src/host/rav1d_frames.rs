@@ -286,8 +286,8 @@ struct Shared {
     /// What failed since the last decode call took one: an error of a frame's parse or of its
     /// submission, which the next decode call (or the drain) returns.
     failures: VecDeque<Failure>,
-    /// The queue is closed: the decoder is released, or the submission thread ended with a panic.
-    /// Nothing waits any more.
+    /// The queue is closed: the decoder is released, or a thread of it ended with a panic. Nothing waits
+    /// any more.
     stop: bool,
     /// The submission thread ended with a panic.
     broken: bool,
@@ -481,6 +481,23 @@ impl Frames {
         self.changed.notify_all();
     }
 
+    /// A thread of the decoder has ended with a panic, and the decoder decodes nothing more. The frames of
+    /// the queue may never end, so no thread waits any more for what they hold: the queue is closed
+    /// ([`Self::stop`]), a frame that begins gets no pipeline slot and no frame buffer, and a tile no piece
+    /// of the pools. Any thread.
+    pub(super) fn abandon(&self) {
+        self.stop();
+        // SAFETY: the decoder outlives its queue. The pools are made for calls of any thread, and the
+        // decoder has them from its creation to its release.
+        unsafe {
+            (*self.dec).frame_data_pool.close();
+            (*self.dec).fb_pool.close();
+            if let Some(pools) = (*self.dec).pools.as_deref() {
+                pools.stop();
+            }
+        }
+    }
+
     /// The submission thread: takes the entries in decode order as their parse ends, until the queue is
     /// closed.
     ///
@@ -508,7 +525,7 @@ impl Frames {
             let mut shared = self.shared();
             if finished.is_err() {
                 // A bug. The frame is in a state nothing is known about; the decoder decodes nothing
-                // more, and nothing waits for this thread.
+                // more, and nothing waits for this thread or for what the frames of the queue hold.
                 log(
                     true,
                     "PARSER the submission thread of the decoder stopped with a panic; the decoder decodes nothing more",
@@ -517,19 +534,17 @@ impl Frames {
                     code: sys::AOM_CODEC_ERROR,
                     detail: String::from("The submission of a frame stopped with a panic"),
                 });
-                shared.stop = true;
+                // Before anything is let go: the decode call that comes back asks for it.
                 shared.broken = true;
-            } else {
-                shared.order.pop_front();
-                shared.taken[index] = false;
-                shared.parsed[index] = None;
-            }
-            let stop = shared.stop;
-            drop(shared);
-            self.changed.notify_all();
-            if stop {
+                drop(shared);
+                self.abandon();
                 return;
             }
+            shared.order.pop_front();
+            shared.taken[index] = false;
+            shared.parsed[index] = None;
+            drop(shared);
+            self.changed.notify_all();
         }
     }
 
