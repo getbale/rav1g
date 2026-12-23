@@ -1047,7 +1047,7 @@ impl SlotHost {
                 // A key frame that is shown is the reference in every slot from here on; one that
                 // failed leaves every slot empty (`lost`), as it does when it fails only behind this
                 // header.
-                state.fail(sys::AOM_CODEC_UNSUP_BITSTREAM, "Buffer does not contain a decoded frame");
+                state.fail(sys::AOM_CODEC_CORRUPT_FRAME, "Buffer does not contain a decoded frame");
                 return Err(());
             }
             let shown = state.map[slot];
@@ -1159,7 +1159,7 @@ impl SinkHost for SlotHost {
             let slot = usize::from(show.frame_hdr.existing_frame_idx) & 7;
             let shown = state.map[slot];
             if shown.is_null() || (*shown).buf.hw_buffer.is_null() {
-                state.fail(sys::AOM_CODEC_UNSUP_BITSTREAM, "Buffer does not contain a decoded frame");
+                state.fail(sys::AOM_CODEC_CORRUPT_FRAME, "Buffer does not contain a decoded frame");
                 return Err(());
             }
             state.set_next_obu(show.data_left);

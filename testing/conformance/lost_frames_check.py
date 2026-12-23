@@ -21,6 +21,8 @@ temporal unit). Damaged copies of a stream follow each other in one task: each s
 header and a key frame, and is right again from there. Checked, each task with -continue_on_error:
 
 - the frames out are exactly the frames worked out here, in order, with their md5;
+- every error is that of a damaged frame (RAV1G_STATUS_CORRUPT_FRAME), none says that the decoder cannot
+  decode the stream, which an application may take as a reason to go on with another decoder;
 - with one frame in parse, the decode calls that return an error are as many as the temporal units that
   lost something (with more, a failed parse is told by a later call);
 - no task loses the D3D12 device, and the program ends as it should.
@@ -71,6 +73,8 @@ CASES = [
 ]
 WORK = 'lost'
 DEVICE_REMOVED = 'the D3D12 device was removed'
+# The text of RAV1G_STATUS_CORRUPT_FRAME.
+CORRUPT_FRAME = 'Corrupt frame detected'
 
 OBU_METADATA = 5
 FRAME_OBUS = (rac.OBU_FRAME_HEADER, rac.OBU_FRAME)
@@ -283,6 +287,12 @@ def run_tool(args, cases, problems):
             problems.append('%s: %s: %d frames out, %d expected, %d of them are in no whole stream; the first that '
                             'differs is output frame %d' % (label, name, len(got), len(expected),
                                                             len([md5 for md5 in got if md5 not in expected]), first))
+            continue
+        other = [line for line in re.findall(r'^CONTINUE %s: (decode error .*)$' % re.escape(name), text, re.M)
+                 if CORRUPT_FRAME not in line]
+        if other:
+            problems.append('%s: %s: %d errors are not that of a damaged frame; the first: %s' % (
+                label, name, len(other), other[0]))
             continue
         errors = int(counted.group(1))
         if not several and errors != case['errors']:
