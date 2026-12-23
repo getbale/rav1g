@@ -242,6 +242,8 @@ int CParameters::Parse(one_task& args, std::string& Err) {
     const std::string word = params_.parseopt_.substr(at, end - at);
     if (word == "time") {
       params_.parser_options_ |= PLAYER_PARSEOPT_TIME_CALLS;
+    } else if (word == "ownlists") {  // THROWAWAY
+      params_.parser_options_ |= 8192;
     } else if (word == "gpugrid") {
       params_.parser_options_ |= PLAYER_PARSEOPT_GPU_GRID;
       ways_named = true;

@@ -36,6 +36,8 @@ pub struct ParseOptions {
     /// frame of every stream waits in the middle of its parse, as a frame does that finds the pool
     /// exhausted. Off, and no way of doing a parse.
     pub test_pool_wait: bool,
+    /// THROWAWAY: the block lists on the tile's own thread, superblock by superblock.
+    pub own_lists: bool,
     /// The two lists CDEF reads (the strength index of every 64x64 block and the skip flag of every 8x8
     /// block) are written by a pass of the GPU in front of CDEF (`cdef_lists.hlsl`) and not by the
     /// thread that records the frame. Not a switch of the parse: the D3D12 host reads it when the decoder
@@ -70,6 +72,7 @@ impl ParseOptions {
     pub const TEST_POOL_WAIT: u32 = 128;
     pub const GPU_CDEF_LISTS: u32 = 512;
     pub const GPU_GRID: u32 = 2048;
+    pub const OWN_LISTS: u32 = 8192;
     /// The bits of the switches retired with interface version 3: 16 `latelists` (the block lists of a
     /// tile counted at its end), 32 `cleargrid` (the mode info grid cleared for every frame), 1024
     /// `gridcheck` (a second grid by the GPU, held against the sink's) and 4096 `gpublists` (the inter,
@@ -89,10 +92,11 @@ impl ParseOptions {
         test_pool_wait: false,
         gpu_cdef_lists: false,
         gpu_grid: false,
+        own_lists: false,
     };
 
     /// The words of the tools (`-parseopt <word>[,<word>...]`).
-    pub const WORDS: [(&'static str, u32); 7] = [
+    pub const WORDS: [(&'static str, u32); 8] = [
         ("nolfmask", Self::NO_LF_MASKS),
         ("tilethread", Self::TILE_KEEPS_THREAD),
         ("time", Self::TIME_CALLS),
@@ -100,6 +104,7 @@ impl ParseOptions {
         ("poolwait", Self::TEST_POOL_WAIT),
         ("gpucdef", Self::GPU_CDEF_LISTS),
         ("gpugrid", Self::GPU_GRID),
+        ("ownlists", Self::OWN_LISTS),
     ];
 
     pub const fn from_bits(bits: u32) -> Self {
@@ -111,6 +116,7 @@ impl ParseOptions {
             test_pool_wait: bits & Self::TEST_POOL_WAIT != 0,
             gpu_cdef_lists: bits & Self::GPU_CDEF_LISTS != 0,
             gpu_grid: bits & Self::GPU_GRID != 0,
+            own_lists: bits & Self::OWN_LISTS != 0,
         }
     }
 
@@ -122,6 +128,7 @@ impl ParseOptions {
             | (u32::from(self.test_pool_wait) * Self::TEST_POOL_WAIT)
             | (u32::from(self.gpu_cdef_lists) * Self::GPU_CDEF_LISTS)
             | (u32::from(self.gpu_grid) * Self::GPU_GRID)
+            | (u32::from(self.own_lists) * Self::OWN_LISTS)
     }
 
     /// A list of words, separated by commas. Naming any default switch (`nolfmask`, `tilethread`,
@@ -166,7 +173,7 @@ impl ParseOptions {
             gpu_grid: self.gpu_grid,
             // Not a switch of these (they are bits of `rav1g.h`): rav1g-parse-check turns it off for its
             // -listslegacy.
-            pipe_lists: true,
+            pipe_lists: !self.own_lists,
         }
     }
 
