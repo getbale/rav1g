@@ -134,6 +134,8 @@ mod obu;
 /// rav1g: the parse pass behind a sink.
 pub mod parse;
 pub mod parse_stats;
+#[allow(warnings, clippy::all)]
+pub mod probe;
 mod picture;
 mod pool;
 mod qm;

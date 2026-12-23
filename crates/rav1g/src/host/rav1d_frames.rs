@@ -506,7 +506,9 @@ impl Frames {
     pub(super) unsafe fn run(&self) {
         // Whether the pools count this thread as one that waits for a parse.
         let mut told = false;
+        rav1g_parse::rav1d::probe::start(17);
         loop {
+            rav1g_parse::rav1d::probe::enter(17);
             let (index, ok, dropped) = {
                 let mut shared = self.shared();
                 loop {
@@ -518,10 +520,13 @@ impl Frames {
                         break (index, ok, shared.dropping);
                     }
                     self.waits_for_parse(head.is_some(), &mut told);
+                    rav1g_parse::rav1d::probe::enter(16);
                     shared = self.wait(shared);
+                    rav1g_parse::rav1d::probe::enter(17);
                 }
             };
             self.waits_for_parse(false, &mut told);
+            rav1g_parse::rav1d::probe::enter(18);
             // SAFETY: the entry at the head of the queue, whose parse has ended: it is this thread's.
             let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 if dropped { self.drop_entry(index) } else { self.finish(index, ok) }
@@ -641,7 +646,9 @@ impl Frames {
                         "Failed to decode tile data: the frame a show_existing_frame names failed, so it is not shown",
                     );
                 } else {
+                    rav1g_parse::rav1d::probe::enter(19);
                     let rec = self.load(entry);
+                    rav1g_parse::rav1d::probe::enter(34);
                     let mut fb: av1_decoded_frame_buffer_t = std::mem::zeroed();
                     let image_state = decode_sef_begin(rec, &mut fb, Some(entry.is_output));
                     if image_state == 2 {
@@ -698,8 +705,10 @@ impl Frames {
             } else {
                 // In a decoder whose frames take their frame buffer here, this waits while the pool is
                 // empty, for a frame on the GPU (`frame::take_frame_buffers`).
+                rav1g_parse::rav1d::probe::enter(20);
                 bind_frame_for_record(dec, entry.td, entry.cur, &entry.refs);
                 self.wait_for_panic_test(sys::AV1_PANIC_RECORD, (*entry.td).frame_number);
+                rav1g_parse::rav1d::probe::enter(19);
                 let rec = self.load(entry);
                 let mut fb: av1_decoded_frame_buffer_t = std::mem::zeroed();
                 let mut lap_start = 0;
@@ -711,6 +720,7 @@ impl Frames {
                     image_state = 0;
                 }
                 rav1g_decode_frame_submit(rec, image_state, &fb, lap_start);
+                rav1g_parse::rav1d::probe::enter(33);
                 (*rec).common.cur_frame = std::ptr::null_mut();
             }
             entry.td = std::ptr::null_mut();

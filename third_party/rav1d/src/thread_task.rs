@@ -251,7 +251,7 @@ impl Rav1dTasks {
         self.index(last).set_next(b);
         reset_task_cur(c, ttd, self.index(first).frame_idx);
         if cond_signal != 0 && ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0 {
-            ttd.cond.notify_one();
+            probe_notify(ttd);
         }
     }
 
@@ -564,7 +564,7 @@ fn ensure_progress<'l, 'ttd: 'l>(
             ..t.without_next()
         };
         f.task_thread.tasks.add_pending(t);
-        *task_thread_lock = Some(ttd.lock.lock());
+        *task_thread_lock = Some(probe_lock(ttd));
         return 1 as c_int;
     }
     return 0 as c_int;
@@ -701,7 +701,7 @@ fn abort_frame(c: &Rav1dContext, fc: &Rav1dFrameContext, error: Rav1dResult) {
         progress[0].store(FRAME_ERROR, Ordering::SeqCst);
         progress[1].store(FRAME_ERROR, Ordering::SeqCst);
     }
-    let _ = rav1d_decode_frame_exit(c, fc, error);
+    let _ = probe_exit(c, fc, error);
     fc.task_thread.cond.notify_one();
 }
 
@@ -741,7 +741,29 @@ pub(crate) fn rav1d_context_broken(c: &Rav1dContext, _task_thread_lock: &MutexGu
     c.sink.broken();
 }
 
+fn probe_lock(ttd: &TaskThreadData) -> MutexGuard<'_, ()> {
+    if let Some(lock) = ttd.lock.try_lock() {
+        return lock;
+    }
+    let old = crate::probe::enter(2);
+    let lock = ttd.lock.lock();
+    crate::probe::back(old);
+    lock
+}
+fn probe_notify(ttd: &TaskThreadData) {
+    let old = crate::probe::enter(3);
+    ttd.cond.notify_one();
+    crate::probe::back(old);
+}
+fn probe_exit(c: &Rav1dContext, fc: &Rav1dFrameContext, retval: Rav1dResult) -> Rav1dResult {
+    let old = crate::probe::enter(10);
+    let r = rav1d_decode_frame_exit(c, fc, retval);
+    crate::probe::back(old);
+    r
+}
+
 fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
+    crate::probe::start(1);
     let mut tc = Rav1dTaskContext::new(task_thread);
 
     // We clone the Arc here for the lifetime of this function to avoid an
@@ -759,13 +781,16 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
         tc.task_thread.cond.notify_one();
         // we want to be woken up next time progress is signaled
         ttd.cond_signaled.store(0, Ordering::SeqCst);
+        crate::probe::enter(0);
         ttd.cond.wait(task_thread_lock);
+        crate::probe::enter(1);
         tc.task_thread.flushed.set(false);
         reset_task_cur(c, ttd, u32::MAX);
     }
 
-    let mut task_thread_lock = Some(ttd.lock.lock());
+    let mut task_thread_lock = Some(probe_lock(ttd));
     'outer: while !tc.task_thread.die.get() {
+        crate::probe::enter(1);
         // rav1g: no task is taken in a context that is broken (a worker ended with a panic).
         if c.flush.load(Ordering::SeqCst) || c.broken.load(Ordering::SeqCst) {
             park(c, &mut tc, ttd, task_thread_lock.as_mut().unwrap());
@@ -941,8 +966,10 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
             ttd.cond_signaled.store(0, Ordering::SeqCst);
             if c.sink.idle_work_pending() {
                 drop(task_thread_lock.take());
-                let worked = c.sink.idle_work();
-                task_thread_lock = Some(ttd.lock.lock());
+                crate::probe::enter(11);
+ let worked = c.sink.idle_work();
+ crate::probe::enter(12);
+                task_thread_lock = Some(probe_lock(ttd));
                 if worked {
                     continue 'outer;
                 }
@@ -966,10 +993,16 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
         // after the last signal so we want to re-signal the next waiting thread
         // and again won't need to signal after that
         ttd.cond_signaled.store(1, Ordering::SeqCst);
-        ttd.cond.notify_one();
+        probe_notify(ttd);
         drop(task_thread_lock.take().expect("thread lock was not held"));
 
         'found_unlocked: loop {
+            crate::probe::enter(match t.type_0 {
+                TaskType::Init => 4,
+                TaskType::InitCdf => 5,
+                TaskType::TileEntropy => 7,
+                _ => 9,
+            });
             let flush = c.flush.load(Ordering::SeqCst) as i32;
             let mut error_0 = fc.task_thread.error.fetch_or(flush, Ordering::SeqCst) | flush;
 
@@ -1001,7 +1034,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                 None,
                             );
                             assert!(task_thread_lock.is_none(), "thread lock should not be held");
-                            task_thread_lock = Some(ttd.lock.lock());
+                            task_thread_lock = Some(probe_lock(ttd));
                             abort_frame(c, fc, res.and_then(|_| Err(Rav1dError::InvalidArgument)));
                             reset_task_cur(c, ttd, t.frame_idx);
                         } else {
@@ -1011,7 +1044,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             }
                             fc.task_thread.tasks.add_pending(t);
                             assert!(task_thread_lock.is_none(), "thread lock should not be held");
-                            task_thread_lock = Some(ttd.lock.lock());
+                            task_thread_lock = Some(probe_lock(ttd));
                         }
                         continue 'outer;
                     }
@@ -1053,7 +1086,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                         task_thread_lock.is_none(),
                                         "thread lock should not be held"
                                     );
-                                    task_thread_lock = Some(ttd.lock.lock());
+                                    task_thread_lock = Some(probe_lock(ttd));
                                     // memory allocation failed
                                     fc.task_thread.done[(2 - p_0) as usize]
                                         .store(1 as c_int, Ordering::SeqCst);
@@ -1077,7 +1110,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                             unreachable!();
                                         }
                                         drop(f);
-                                        let _ = rav1d_decode_frame_exit(
+                                        let _ = probe_exit(
                                             c,
                                             fc,
                                             Err(Rav1dError::OutOfMemory),
@@ -1094,10 +1127,10 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                 p_0 += 1;
                             }
                             assert!(task_thread_lock.is_none(), "thread lock should not be held");
-                            task_thread_lock = Some(ttd.lock.lock());
+                            task_thread_lock = Some(probe_lock(ttd));
                         } else {
                             assert!(task_thread_lock.is_none(), "thread lock should not be held");
-                            task_thread_lock = Some(ttd.lock.lock());
+                            task_thread_lock = Some(probe_lock(ttd));
                             abort_frame(c, fc, res_0);
                             reset_task_cur(c, ttd, t.frame_idx);
                             fc.task_thread.init_done.store(1, Ordering::SeqCst);
@@ -1121,10 +1154,12 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             // rav1g: the time of the parse, for the sink.
                             let start = c.sink.ticks();
                             let stats_start = if p_1 { fc.task_thread.stats.tile_start() } else { 0 };
-                            error_0 = match rav1d_decode_tile_sbrow(c, &mut tc, &f) {
+                            let probe_old = if p_1 { crate::probe::enter(6) } else { usize::MAX };
+ error_0 = match rav1d_decode_tile_sbrow(c, &mut tc, &f) {
                                 Ok(()) => 0,
                                 Err(()) => 1,
                             };
+ crate::probe::back(probe_old);
                             fc.task_thread.stats.tile_end(stats_start);
                             c.sink.tile_time(f.sink_frame, start);
                             // rav1g: work the sink has now for a worker without a task (the block
@@ -1133,8 +1168,8 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             if c.sink.idle_work_pending()
                                 && ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0
                             {
-                                let _lock = ttd.lock.lock();
-                                ttd.cond.notify_one();
+                                let _lock = probe_lock(ttd);
+                                probe_notify(ttd);
                             }
                         }
                         let progress = if error_0 != 0 { TILE_ERROR } else { 1 + sby };
@@ -1158,21 +1193,21 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                     if uses_2pass != 0
                                         && ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0
                                     {
-                                        ttd.cond.notify_one();
+                                        probe_notify(ttd);
                                     }
                                     continue 'found_unlocked;
                                 }
                                 fc.task_thread.tasks.add_pending(t);
                                 assert!(task_thread_lock.is_none(), "thread lock should not be held");
                                 drop(f);
-                                task_thread_lock = Some(ttd.lock.lock());
+                                task_thread_lock = Some(probe_lock(ttd));
                                 continue 'outer;
                             }
                             if check_tile(&f, &fc.task_thread, &t, uses_2pass) == 0 {
                                 ts.progress[p_1 as usize].store(progress, Ordering::SeqCst);
                                 reset_task_cur_async(ttd, t.frame_idx, c.fc.len() as u32);
                                 if ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0 {
-                                    ttd.cond.notify_one();
+                                    probe_notify(ttd);
                                 }
                                 continue 'found_unlocked;
                             }
@@ -1180,10 +1215,10 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             fc.task_thread.tasks.add_pending(t);
                             assert!(task_thread_lock.is_none(), "thread lock should not be held");
                             drop(f);
-                            task_thread_lock = Some(ttd.lock.lock());
+                            task_thread_lock = Some(probe_lock(ttd));
                         } else {
                             assert!(task_thread_lock.is_none(), "thread lock should not be held");
-                            task_thread_lock = Some(ttd.lock.lock());
+                            task_thread_lock = Some(probe_lock(ttd));
                             ts.progress[p_1 as usize].store(progress, Ordering::SeqCst);
                             reset_task_cur(c, ttd, t.frame_idx);
                             error_0 = fc.task_thread.error.load(Ordering::SeqCst);
@@ -1219,11 +1254,13 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             // nothing); the frame ends behind it.
                             if tc.frame_thread.pass <= 1 {
                                 if ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0 {
-                                    ttd.cond.notify_one();
+                                    probe_notify(ttd);
                                 }
                                 drop(task_thread_lock.take());
-                                c.sink.tile_finish(f.sink_frame, tile_idx);
-                                task_thread_lock = Some(ttd.lock.lock());
+                                let probe_old = crate::probe::enter(8);
+ c.sink.tile_finish(f.sink_frame, tile_idx);
+ crate::probe::back(probe_old);
+                                task_thread_lock = Some(probe_lock(ttd));
                             }
                             if fc.task_thread.task_counter.fetch_sub(1, Ordering::SeqCst) - 1 == 0
                                 && fc.task_thread.done[0].load(Ordering::SeqCst) != 0
@@ -1232,7 +1269,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             {
                                 error_0 = fc.task_thread.error.load(Ordering::SeqCst);
                                 drop(f);
-                                let _ = rav1d_decode_frame_exit(
+                                let _ = probe_exit(
                                     c,
                                     fc,
                                     if error_0 == 1 {
@@ -1249,7 +1286,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                 unreachable!();
                             }
                             if ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0 {
-                                ttd.cond.notify_one();
+                                probe_notify(ttd);
                             }
                         }
                         continue 'outer;
@@ -1284,7 +1321,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             );
                             reset_task_cur_async(ttd, t.frame_idx, c.fc.len() as u32);
                             if ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0 {
-                                ttd.cond.notify_one();
+                                probe_notify(ttd);
                             }
                         } else if seq_hdr.cdef != 0 || !f.lf.restore_planes.is_empty() {
                             drop(f);
@@ -1305,7 +1342,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                                         task_thread_lock.is_none(),
                                         "thread lock should not be held"
                                     );
-                                    task_thread_lock = Some(ttd.lock.lock());
+                                    task_thread_lock = Some(probe_lock(ttd));
                                     continue 'outer;
                                 }
                             }
@@ -1320,7 +1357,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                             drop(f);
                             reset_task_cur_async(ttd, t.frame_idx, c.fc.len() as u32);
                             if ttd.cond_signaled.fetch_or(1, Ordering::SeqCst) == 0 {
-                                ttd.cond.notify_one();
+                                probe_notify(ttd);
                             }
                         }
                         task_type = TaskType::SuperResolution;
@@ -1372,7 +1409,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                     fc.task_thread.done[1].store(1, Ordering::SeqCst);
                 }
                 assert!(task_thread_lock.is_none(), "thread lock should not be held");
-                task_thread_lock = Some(ttd.lock.lock());
+                task_thread_lock = Some(probe_lock(ttd));
                 let num_tasks = fc.task_thread.task_counter.fetch_sub(1, Ordering::SeqCst) - 1;
                 if (sby + 1) < sbh && num_tasks != 0 {
                     reset_task_cur(c, ttd, t.frame_idx);
@@ -1383,7 +1420,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                     && fc.task_thread.done[1].load(Ordering::SeqCst) != 0
                 {
                     error_0 = fc.task_thread.error.load(Ordering::SeqCst);
-                    let _ = rav1d_decode_frame_exit(
+                    let _ = probe_exit(
                         c,
                         fc,
                         if error_0 == 1 {
@@ -1427,7 +1464,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                 fc.task_thread.done[0].store(1, Ordering::SeqCst);
             }
             assert!(task_thread_lock.is_none(), "thread lock should not be held");
-            task_thread_lock = Some(ttd.lock.lock());
+            task_thread_lock = Some(probe_lock(ttd));
             let num_tasks_0 = fc.task_thread.task_counter.fetch_sub(1, Ordering::SeqCst) - 1;
             if (sby + 1) < sbh && num_tasks_0 != 0 {
                 reset_task_cur(c, ttd, t.frame_idx);
@@ -1438,7 +1475,7 @@ fn worker_task(c: &Rav1dContext, task_thread: Arc<Rav1dTaskContextTaskThread>) {
                 && (uses_2pass_0 == 0 || fc.task_thread.done[1].load(Ordering::SeqCst) != 0)
             {
                 error_0 = fc.task_thread.error.load(Ordering::SeqCst);
-                let _ = rav1d_decode_frame_exit(
+                let _ = probe_exit(
                     c,
                     fc,
                     if error_0 == 1 {

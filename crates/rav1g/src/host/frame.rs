@@ -1669,15 +1669,20 @@ pub(crate) unsafe fn decode_frame_record(
         (*td).perf.output_path = sys::AV1_PERF_OUTPUT_NONE;
         (*cm).mi = (*(*td).parse_buffers[Kind::ModeInfo as usize]).host_ptr.cast();
         let mut perf_t = super::perf::av1_perf_ticks();
+        rav1g_parse::rav1d::probe::enter(21);
         prepare_command_buffer(dec);
         super::panic_test::at(sys::AV1_PANIC_RECORD, (*td).frame_number);
         stage_dump_frame_info(dec, cm);
+        rav1g_parse::rav1d::probe::enter(22);
         let lf_lists = record_front(pbi, dec);
         perf_t = perf_lap(dec, sys::AV1_PERF_CPU_REC_GEN_BLOCKS as usize, perf_t);
+        rav1g_parse::rav1d::probe::enter(23);
         idct_run(dec);
         perf_t = perf_lap(dec, sys::AV1_PERF_CPU_REC_IDCT as usize, perf_t);
+        rav1g_parse::rav1d::probe::enter(24);
         prediction_run_all(dec, cm);
         perf_t = perf_lap(dec, sys::AV1_PERF_CPU_REC_PRED as usize, perf_t);
+        rav1g_parse::rav1d::probe::enter(25);
         loopfilter_gpu(dec, cm, lf_lists);
         perf_t = perf_lap(dec, sys::AV1_PERF_CPU_REC_LOOPFILTER as usize, perf_t);
 
@@ -1685,12 +1690,16 @@ pub(crate) unsafe fn decode_frame_record(
         // the last postfilter stage (CDEF v3, superres, or loop restoration).
         let is_output = (*cm).show_frame != 0 && output.unwrap_or_else(|| super::obu::frame_is_output(pbi));
         (*(*dec).curr_frame_data).output_frame = c_int::from(is_output);
+        rav1g_parse::rav1d::probe::enter(26);
         let image_state = output_image(dec, cm, fb);
+        rav1g_parse::rav1d::probe::enter(27);
         let fused = if image_state == 1 { prepare_fused_output(dec, cm, fb) } else { None };
         perf_t = perf_lap(dec, sys::AV1_PERF_CPU_REC_COPY as usize, perf_t);
 
+        rav1g_parse::rav1d::probe::enter(28);
         cdef_looprestoration(dec, cm, (&raw mut (*pbi).lr_ctxt).cast(), fused);
         perf_t = perf_lap(dec, sys::AV1_PERF_CPU_REC_CDEF_LR as usize, perf_t);
+        rav1g_parse::rav1d::probe::enter(29);
         // The borders are for inter prediction of later frames: none reads those of a frame that no slot of
         // the reference map takes (AV1 7.20).
         if !frame_unreferenced(dec, cm) {
@@ -1717,6 +1726,7 @@ pub(crate) unsafe fn rav1g_decode_frame_submit(
     unsafe {
         let dec = (*pbi).gpu_decoder.cast::<Av1Core>();
         let cm = &raw mut (*pbi).common;
+        rav1g_parse::rav1d::probe::enter(30);
         if image_state != 0 {
             copy_output(dec, cm, fb);
         }
@@ -1734,8 +1744,10 @@ pub(crate) unsafe fn rav1g_decode_frame_submit(
             acc.intra_stats = td.intra_stats;
             acc.tile_count = td.tile_count;
         }
+        rav1g_parse::rav1d::probe::enter(31);
         commit_command_buffer(dec);
         perf_t = super::perf::av1_perf_ticks();
+        rav1g_parse::rav1d::probe::enter(32);
         let item: *mut GpuWorkItem = (*dec).gpu_item_pool.get();
         perf_add(dec, sys::AV1_PERF_CPU_WAIT_ITEM as usize, perf_t);
         (*item).data = (*dec).curr_frame_data;

@@ -113,8 +113,11 @@ unsafe fn completion_thread(dec: *mut Av1Core) {
     // SAFETY: the caller's contract, for all of this function.
     unsafe {
         let notify = (*dec).cb_notify_frame_ready.filter(|_| !(*dec).image_alloc_priv.is_null());
+        rav1g_parse::rav1d::probe::start(36);
         loop {
+            rav1g_parse::rav1d::probe::enter(36);
             let item: *mut GpuWorkItem = (*dec).gpu_waiting_queue.get();
+            rav1g_parse::rav1d::probe::enter(42);
             if item.is_null() {
                 if let Some(notify) = notify {
                     notify((*dec).image_alloc_priv, std::ptr::null_mut());
@@ -133,7 +136,9 @@ unsafe fn completion_thread(dec: *mut Av1Core) {
                 }
                 // Waits for the frame's fence.
                 let perf_wait_start = if td.perf.collect != 0 { perf_now() } else { 0 };
+                rav1g_parse::rav1d::probe::enter(37);
                 Event::borrowed(&td.command_buffer.event).wait();
+                rav1g_parse::rav1d::probe::enter(38);
                 // -dumpstages: the copies of the frame's stages, while the slot is still this frame's.
                 if td.dump_count != 0 {
                     stage_dump_deliver(td);
@@ -146,6 +151,7 @@ unsafe fn completion_thread(dec: *mut Av1Core) {
                     perf_collect(dec, td, perf_wait_start, &mut perf_rec);
                     perf_have_rec = true;
                 }
+                rav1g_parse::rav1d::probe::enter(39);
                 {
                     // The frame's buffers and its second slot go back under the lock of the buffer pool.
                     let mut pool = (*dec).fb_pool.lock();
@@ -191,7 +197,9 @@ unsafe fn completion_thread(dec: *mut Av1Core) {
                     (*dec).image_pool.push(std::ptr::from_mut(hw_img));
                     let perf_notify_start = if perf_have_rec { perf_now() } else { 0 };
                     FRAME_FENCE.set(fence);
+                    rav1g_parse::rav1d::probe::enter(40);
                     notify((*dec).image_alloc_priv, (&raw mut img).cast());
+                    rav1g_parse::rav1d::probe::enter(42);
                     FRAME_FENCE.set((std::ptr::null_mut(), 0));
                     if perf_notify_start != 0 {
                         perf_rec.cpu_ms[sys::AV1_PERF_CPU_NOTIFY as usize] =
@@ -202,7 +210,9 @@ unsafe fn completion_thread(dec: *mut Av1Core) {
                 }
             }
             if perf_have_rec && let Some((callback, context)) = perf_callback() {
+                rav1g_parse::rav1d::probe::enter(41);
                 callback(context, &perf_rec);
+                rav1g_parse::rav1d::probe::enter(42);
             }
             (*dec).gpu_item_pool.push(item);
         }
@@ -259,6 +269,9 @@ pub(crate) unsafe extern "C" fn av1_drain_gpu_decoder(dec: *mut Av1Core) {
         };
         (*dec).gpu_waiting_queue.push(std::ptr::null_mut());
         let _ = thread.join();
+        for line in rav1g_parse::rav1d::probe::text() {
+            log(false, &line);
+        }
     }
 }
 
