@@ -9,6 +9,9 @@ use assert_matches::debug_assert_matches;
 use libc::intptr_t;
 use to_method::To as _;
 
+use crate::coef_tokens::{
+    block_signs, block_tokens, read_golomb, AcQuantizer, TokenCdfs, TokenScratch,
+};
 use crate::ctx::CaseSet;
 use crate::env::get_uv_inter_txtp;
 use crate::in_range::InRange;
@@ -21,7 +24,7 @@ use crate::include::dav1d::headers::{
 };
 use crate::include::dav1d::picture::{Rav1dPictureDataComponent, Rav1dPictureDataComponentOffset};
 use crate::internal::{
-    Bxy, Cf, CodedBlockInfo, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext,
+    Bxy, CodedBlockInfo, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext,
     ScratchEmuEdge, TaskContextScratch, TileStateRef,
 };
 use crate::intra_edge::EdgeFlags;
@@ -42,9 +45,8 @@ use crate::parse::{ParseError, ParseTxb};
 use crate::scan::DAV1D_SCANS;
 use crate::strided::Strided as _;
 use crate::tables::{
-    TxfmInfo, DAV1D_FILTER_2D, DAV1D_FILTER_MODE_TO_Y_MODE, LO_CTX_BY_RC,
-    DAV1D_SKIP_CTX, DAV1D_TXFM_DIMENSIONS, DAV1D_TXTP_FROM_UVMODE, DAV1D_TX_TYPES_PER_SET,
-    DAV1D_TX_TYPE_CLASS,
+    TxfmInfo, DAV1D_FILTER_2D, DAV1D_FILTER_MODE_TO_Y_MODE, DAV1D_SKIP_CTX, DAV1D_TXFM_DIMENSIONS,
+    DAV1D_TXTP_FROM_UVMODE, DAV1D_TX_TYPES_PER_SET, DAV1D_TX_TYPE_CLASS,
 };
 use crate::with_offset::WithOffset;
 
@@ -113,21 +115,6 @@ pub(crate) type ReadPalUVFn = fn(
     bx4: usize,
     by4: usize,
 ) -> u8; // `pal_sz[1]`
-
-#[inline]
-fn read_golomb(msac: &mut MsacContext) -> u32 {
-    let mut len = 0;
-    let mut val = 1;
-
-    while !rav1d_msac_decode_bool_equi(msac) && len < 32 {
-        len += 1;
-    }
-    for _ in 0..len {
-        val = (val << 1) + rav1d_msac_decode_bool_equi(msac) as u32;
-    }
-
-    val - 1
-}
 
 trait ReadInt {
     /// (Try to or panic) read [`Self`] from the front of `bytes` in native endianness.
@@ -404,127 +391,6 @@ fn get_dc_sign_ctx(tx: TxfmSize, a: &[u8], l: &[u8]) -> c_uint {
     (s != 0) as c_uint + (s > 0) as c_uint
 }
 
-/// This is used for `lo_ctx`, which is used for a lookup into `lo_cdf`.
-/// `lo_cdf` corresponds roughly to `Coeff_Base_Cdf` in the spec.
-/// `rav1d`/`dav1d` use a maximum value of 40 (for an array size of 41),
-/// whereas the spec has the array being 42 elements.
-type LoCdfIndex = InRange<usize, 0, 40>;
-
-#[inline]
-fn get_lo_ctx(
-    levels: &[u8],
-    tx_class: TxClass,
-    hi_mag: &mut u32,
-    two_d_offset: Option<u8>,
-    y: u8,
-    stride: u8,
-) -> LoCdfIndex {
-    let stride = stride as usize;
-    let level = |y, x| levels[y * stride + x] as u32;
-
-    // Stride:
-    //  - In the `H | V` cases, `stride = 16`.
-    //  - In the `TwoD` case, `stride = 4 << slh`.
-    //    Max `slh` is `TxfmSize::S32x32 as u8`, which is 3.
-    //    Max `stride` is `4 << 3 = 32`.
-    //
-    // We access level pairs (0, 1), (0, 2), (0, 3), (0, 4), (1, 0), (1, 1), and (2, 0),
-    // which means the maximum index we access is:
-    //  - `2 * 16 + 0 = 32` in the `H | V` cases
-    //  - `2 * 32 + 0 = 64` in the `TwoD` case
-    // Therefore, the caller must ensure that `levels` has at least 33 or 65 elements.
-
-    let mut mag = level(0, 1) + level(1, 0);
-    let offset;
-    match two_d_offset {
-        Some(two_d_offset) => {
-            debug_assert_matches!(tx_class, TxClass::TwoD);
-            mag += level(1, 1);
-            *hi_mag = mag;
-            mag += level(0, 2) + level(2, 0);
-            // rav1g: the offset of `DAV1D_LO_CTX_OFFSETS` at the position, from `LO_CTX_BY_RC`
-            // (bits 0-4, at most 21).
-            offset = two_d_offset & 0x1f;
-            debug_assert!(offset <= 21);
-        }
-        None => {
-            debug_assert_matches!(tx_class, TxClass::H | TxClass::V);
-            mag += level(0, 2);
-            *hi_mag = mag;
-            mag += level(0, 3) + level(0, 4);
-            offset = 26 + if y > 1 { 10 } else { y * 5 };
-            // This follows from the definition of offset.
-            assert!(offset <= 36); // Elided
-        }
-    }
-
-    // What is the maxiumum value of `lo_ctx`, the result?
-    // The callers are using it as a lookup into `lo_cdf`, which has size 41.
-    // Can we statically prove the our return value is less than 41?
-    //
-    // In the `H | V` cases, the maximum value of `offset` is `26 + 10 = 36`.
-    // In the `TwoD` case, `offset` takes a value from `ctx_offsets`.
-    // The highest value in the underlying table is 21, and we guarantee that with types.
-    //
-    // So at this point, `offset <= 36`. However, it seems the compiler needs
-    // some help to unify the offset maxima from the branches.
-    assert!(offset <= 36); // Elided
-
-    let lo_ctx = offset as usize
-        + if mag > 512 {
-            4
-        } else {
-            // `mag <= 512` in this branch, so the maximum value is `576 >> 7 == 4`
-            ((mag + 64) >> 7) as u8 as usize
-        } as usize;
-
-    // `36 + 4 == 40`.
-    LoCdfIndex::new(lo_ctx).unwrap() // Elided
-}
-
-/// The position a quantization matrix uses for a coefficient in scan order.
-fn quant_matrix_index(tx: TxfmSize, tx_class: TxClass, index: u16) -> usize {
-    match tx_class {
-        TxClass::TwoD => DAV1D_SCANS[tx as usize][index as usize].get() as usize,
-        TxClass::H => index as usize,
-        TxClass::V => {
-            let dim = &DAV1D_TXFM_DIMENSIONS[tx as usize];
-            let sx = cmp::min(dim.lw, TxfmSize::S32x32 as u8) + 2;
-            let sy = cmp::min(dim.lh, TxfmSize::S32x32 as u8) + 2;
-            let x = index & ((1 << sx) - 1);
-            let y = index >> sx;
-            (x as usize) << sy | y as usize
-        }
-    }
-}
-
-/// Packed AC magnitudes and scan indices, appended in reverse scan order. The signs and Golomb
-/// remainders visit the tokens in forward scan order.
-struct AcTokens<'a> {
-    scratch: &'a mut Cf,
-}
-
-impl AcTokens<'_> {
-    #[inline(always)]
-    fn push(&mut self, cursor: usize, scan: u16, level: u8) -> usize {
-        // The largest coded transform has 1024 positions. AC excludes DC, so
-        // the scan index and the list cursor both fit in 10 bits. A zero level
-        // leaves the cursor where it is so the next push overwrites that entry.
-        let token = (u16::from(level) << 10) | scan;
-        self.scratch.select_mut::<BitDepth8>()[cursor & 0x3ff] = token as i16;
-        cursor + usize::from(level != 0)
-    }
-
-    #[inline(always)]
-    fn for_each(&self, cursor: usize, mut consume: impl FnMut(u16, c_uint)) {
-        let tokens = self.scratch.select::<BitDepth8>();
-        for &token in tokens[..cursor].iter().rev() {
-            let token = token as u16;
-            consume(token & 0x3ff, c_uint::from(token >> 10));
-        }
-    }
-}
-
 /// Parse the coefficients and write dequantized values into the sink's scan-ordered 32-bit buffer.
 /// `pos` is in 4x4 units of its plane. Returns the last scan index or -1 for a block without
 /// coefficients, and `Err` when the sink has no room.
@@ -535,8 +401,7 @@ fn decode_coefs<BD: BitDepth>(
     ts: usize,
     ts_c: &mut Rav1dTileStateContext,
     dbg_block_info: bool,
-    scratch: &mut TaskContextScratch,
-    t_cf: &mut Cf,
+    tokens: &mut TokenScratch,
     a: &mut [u8],
     l: &mut [u8],
     tx: TxfmSize,
@@ -770,334 +635,17 @@ fn decode_coefs<BD: BitDepth>(
     };
 
     // base tokens
-    let mut tokens = AcTokens { scratch: t_cf };
     let cursor;
     let mut dc_tok;
-
-    #[inline]
-    fn decode_coefs_class<const TX_CLASS: usize>(
-        ts_c: &mut Rav1dTileStateContext,
-        t_dim: &TxfmInfo,
-        chroma: usize,
-        scratch: &mut TaskContextScratch,
-        eob: u16,
-        tx: TxfmSize,
-        dbg: bool,
-        tokens: &mut AcTokens,
-    ) -> (usize, u32) {
-        let tx_class = const { TxClass::from_repr(TX_CLASS) }.unwrap();
-
-        let eob_cdf = &mut ts_c.cdf.coef.eob_base_tok[t_dim.ctx as usize][chroma];
-        let hi_cdf = &mut ts_c.cdf.coef.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma];
-
-        let lo_cdf = &mut ts_c.cdf.coef.base_tok[t_dim.ctx as usize][chroma];
-        let levels = scratch.inter_intra_mut().levels_pal.levels_mut();
-
-        let slw = cmp::min(t_dim.lw, TxfmSize::S32x32 as u8);
-        let slh = cmp::min(t_dim.lh, TxfmSize::S32x32 as u8);
-        let tx2dszctx = slw + slh;
-
-        // eob
-        let mut ctx =
-            1 + (eob > (2 << tx2dszctx) as u16) as u8 + (eob > (4 << tx2dszctx) as u16) as u8;
-        let eob_tok =
-            rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut eob_cdf[ctx as usize], 2);
-        let mut tok = eob_tok + 1;
-        let mut level_tok = tok * 0x41;
-        let mut mag = 0;
-
-        let lo_ctx_offsets;
-        let scan;
-        let stride;
-        match tx_class {
-            TxClass::TwoD => {
-                lo_ctx_offsets = Some(&LO_CTX_BY_RC[tx as usize]);
-                scan = DAV1D_SCANS[tx as usize];
-                stride = 4 << slh;
-            }
-            TxClass::H | TxClass::V => {
-                lo_ctx_offsets = None;
-                scan = &[];
-                stride = 16;
-            }
-        }
-
-        let shift;
-        let shift2;
-        let mask;
-        let end: usize;
-        match tx_class {
-            TxClass::TwoD => {
-                shift = slh + 2;
-                shift2 = 0;
-                mask = (4 << slh) - 1;
-                // We need to zero part of `levels`. We want to calulate the end
-                // of the slice to zero in a way that rust can elide the bounds
-                // check. The size of the `levels` array is 1088 bytes.
-                //
-                // The original calculation here:
-                // `end = stride as usize * ((4 << slw) as usize + 2)`
-                //
-                // We know:
-                //  - `stride = 4 << slh`, where `slh <= 3`.
-                //    Therefore, `stride <= 32`.
-                //
-                //  - `slw <= 3`. Therefore, `4 << slw <= 32`
-                //
-                // Therefore, we have the maximum `end` value as
-                //  `32 * (32 + 2) = 1088`
-                // Therefore, no bounds check should be required to slice `levels`.
-                //
-                // However, as of nightly 2025-05-01, rustc had a lot of trouble
-                // proving that to itself. Here we give it a hand. First, we
-                // rearrange:
-                //    `stride * ((4 << slw) + 2)`
-                //  `= (4 << slh) * ((4 << slw) + 2)`
-                // This gets a lot easier if we shift from << to *2^x
-                //  `= (4 * 2^slh) * (4 * 2^slw + 2)`
-                //  `= (2^(slh+2)) * (2^(slw+2) + 2)`
-                //  `= 2^(slh+2) * 2(slw + 2) + 2^(slh+2)*2`
-                //  `= 2^(slh+slw+4) + 2^(slh+3)`
-                //  `= 16 * 2^(slh+slw) + 8*2^slh`
-                //  `= 16 << (slh + slw) + 8 << slh`
-                //
-                // With suitable asserts, rustc can handle this.
-                //
-                // Interestingly, regardless of `slw`, these two terms don't have overlapping bits,
-                // so we can replace the + with a bitwise or
-                //  `= 16 << (slh + slw) | 8 << slh`
-                // However, this confuses rustc again! So we just use an add!
-                let term1: usize = 16 << (slw + slh);
-                assert!(term1 <= 1024); // Elided
-                let term2: usize = 8 << slh;
-                assert!(term2 <= 64); // Elided
-                end = term1 + term2;
-            }
-            TxClass::H => {
-                shift = slh + 2;
-                shift2 = 0;
-                mask = (4 << slh) - 1;
-                end = stride as usize * ((4 << slh) as usize + 2);
-            }
-            TxClass::V => {
-                shift = slw + 2;
-                shift2 = slh + 2;
-                mask = (4 << slw) - 1;
-                end = stride as usize * ((4 << slw) as usize + 2);
-            }
-        }
-
-        // `.fill(0)` will become a call the the platform C library's `bzero` or `memset` function.
-        // That is likely to be a version optimised for the specific CPU with appropriate vectoring.
-        //
-        // The value of `end` is known statically to not exceed the size of `levels`,
-        // so there's also no bounds check.
-        levels[..end].fill(0);
-
-        let rc;
-        let mut x;
-        let mut y;
-        match tx_class {
-            TxClass::TwoD => {
-                rc = scan[eob as usize].get();
-                x = (rc >> shift) as u8;
-                y = rc as u8 & mask;
-            }
-            TxClass::H => {
-                // Transposing reduces the stride and padding requirements.
-                x = eob as u8 & mask;
-                y = (eob >> shift) as u8;
-                rc = eob as u16;
-            }
-            TxClass::V => {
-                x = eob as u8 & mask;
-                y = (eob >> shift) as u8;
-                rc = (x as u16) << shift2 | y as u16;
-            }
-        }
-        if dbg {
-            println!(
-                "Post-lo_tok[{}][{}][{}][{}={}={}]: r={}",
-                t_dim.ctx, chroma, ctx, eob, rc, tok, ts_c.msac.rng,
-            );
-        }
-        if eob_tok == 2 {
-            ctx = if if tx_class == TxClass::TwoD {
-                (x | y) > 1
-            } else {
-                y != 0
-            } {
-                14
-            } else {
-                7
-            };
-            tok = rav1d_msac_decode_hi_tok(&mut ts_c.msac, &mut hi_cdf[ctx as usize]);
-            level_tok = tok + (3 << 6);
-            if dbg {
-                println!(
-                    "Post-hi_tok[{}][{}][{}][{}={}={}]: r={}",
-                    cmp::min(t_dim.ctx, 3),
-                    chroma,
-                    ctx,
-                    eob,
-                    rc,
-                    tok,
-                    ts_c.msac.rng,
-                );
-            }
-        }
-        let mut cursor = tokens.push(0, eob, tok);
-        let level_off = if tx_class == TxClass::TwoD {
-            rc as usize
-        } else {
-            x as usize * stride as usize + y as usize
-        };
-        levels[level_off] = level_tok as u8;
-
-        for i in (1..eob).rev() {
-            // ac
-            let rc_i;
-            // rav1g: in 2D the position's lo context offset and hi context come from one entry of
-            // `LO_CTX_BY_RC`, without `x` and `y` (they are read for nothing else in the loop).
-            let mut rc_ctx = 0;
-            match tx_class {
-                TxClass::TwoD => {
-                    rc_i = scan[i as usize].get();
-                    if let Some(by_rc) = lo_ctx_offsets {
-                        rc_ctx = by_rc[rc_i as usize & 1023];
-                    }
-                }
-                TxClass::H => {
-                    x = i as u8 & mask;
-                    y = (i >> shift) as u8;
-                    rc_i = i as u16;
-                }
-                TxClass::V => {
-                    x = i as u8 & mask;
-                    y = (i >> shift) as u8;
-                    rc_i = (x as u16) << shift2 | y as u16;
-                }
-            }
-            debug_assert!(x < 32 && y < 32);
-            x %= 32;
-            y %= 32;
-            // The caller of `get_lo_ctx` must ensure that there are at least
-            // 65 elements in `level` in the `TwoD` case, and 33 elements for `H | V`.
-            // The size of `levels` is `32 * 34`, so `level_off` must be such that
-            // - `H | V`: `32 * 34 - level_off >= 33` => `level_off <= 1055`
-            // - `TwoD`: `32 * 34 - level_off >= 65` => `level_off <= 1023`
-            let level_off = match tx_class {
-                // `rc_i` is from `scan[i]`, which has type `Scan`,
-                // which has a max of 1023 by virtue of the type definition.
-                // That's the max from the calculation above.
-                // Therefore, we are okay.
-                TxClass::TwoD => rc_i as usize,
-
-                // Max `x` and `y` are 31 and `stride = 16`.
-                // Therefore, max `level_off` is 527, which is okay.
-                TxClass::H | TxClass::V => x as usize * stride as usize + y as usize,
-            };
-            // At this point, we know that `get_lo_ctx` can elide the bounds check on `level`
-            // because it is statically known that `level` has at least 65 elements.
-            let level = &mut levels[level_off..];
-            let lo_ctx = get_lo_ctx(
-                level,
-                tx_class,
-                &mut mag,
-                (tx_class == TxClass::TwoD).then_some(rc_ctx),
-                y,
-                stride,
-            );
-            tok = rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut lo_cdf[lo_ctx.get()], 3);
-            if dbg {
-                println!(
-                    "Post-lo_tok[{}][{}][{}][{}={}={}]: r={}",
-                    t_dim.ctx, chroma, ctx, i, rc_i, tok, ts_c.msac.rng,
-                );
-            }
-            if tok == 3 {
-                let mag = mag as u8 & 63;
-                let far = match tx_class {
-                    TxClass::TwoD => rc_ctx & 0x80 != 0,
-                    TxClass::H | TxClass::V => y > 0,
-                };
-                ctx = if far {
-                    14
-                } else {
-                    7
-                } + if mag > 12 { 6 } else { (mag + 1) >> 1 };
-                tok = rav1d_msac_decode_hi_tok(&mut ts_c.msac, &mut hi_cdf[ctx as usize]);
-                if dbg {
-                    println!(
-                        "Post-hi_tok[{}][{}][{}][{}={}={}]: r={}",
-                        cmp::min(t_dim.ctx, 3),
-                        chroma,
-                        ctx,
-                        i,
-                        rc_i,
-                        tok,
-                        ts_c.msac.rng,
-                    );
-                }
-                level[0] = (tok + (3 << 6)) as u8;
-            } else {
-                level[0] = tok * 0x41;
-            }
-            cursor = tokens.push(cursor, i, tok);
-        }
-        // dc
-        let lo_ctx = if tx_class == TxClass::TwoD {
-            0
-        } else {
-            // The caller of `get_lo_ctx` must ensure that there are at least
-            // 65 elements in level in the `TwoD` case, and 33 elements for `H | V`.
-            // The size of `levels` is 32 * 34, and we are not offsetting into it,
-            // so this is trivially true.
-            get_lo_ctx(levels, tx_class, &mut mag, None, 0, stride).get()
-        };
-        let mut dc_tok =
-            rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut lo_cdf[lo_ctx], 3) as c_uint;
-        if dbg {
-            println!(
-                "Post-dc_lo_tok[{}][{}][{}][{}]: r={}",
-                t_dim.ctx, chroma, ctx, dc_tok, ts_c.msac.rng,
-            );
-        }
-        if dc_tok == 3 {
-            if tx_class == TxClass::TwoD {
-                mag = levels[0 * stride as usize + 1] as c_uint
-                    + levels[1 * stride as usize + 0] as c_uint
-                    + levels[1 * stride as usize + 1] as c_uint;
-            }
-            let mag = mag as u8 & 63;
-            ctx = if mag > 12 { 6 } else { (mag + 1) >> 1 };
-            dc_tok = rav1d_msac_decode_hi_tok(&mut ts_c.msac, &mut hi_cdf[ctx as usize]) as c_uint;
-            if dbg {
-                println!(
-                    "Post-dc_hi_tok[{}][{}][0][{}]: r={}",
-                    cmp::min(t_dim.ctx, 3),
-                    chroma,
-                    dc_tok,
-                    ts_c.msac.rng,
-                );
-            }
-        }
-
-        (cursor, dc_tok)
-    }
-
     if eob != 0 {
-        (cursor, dc_tok) = match tx_class {
-            TxClass::TwoD => decode_coefs_class::<{ TxClass::TwoD as _ }>(
-                ts_c, t_dim, chroma, scratch, eob, tx, dbg, &mut tokens,
-            ),
-            TxClass::H => decode_coefs_class::<{ TxClass::H as _ }>(
-                ts_c, t_dim, chroma, scratch, eob, tx, dbg, &mut tokens,
-            ),
-            TxClass::V => decode_coefs_class::<{ TxClass::V as _ }>(
-                ts_c, t_dim, chroma, scratch, eob, tx, dbg, &mut tokens,
-            ),
+        // rav1g: the tokens up to `eob`, the DC one too (`coef_tokens.rs`).
+        let coef = &mut ts_c.cdf.coef;
+        let cdfs = TokenCdfs {
+            eob_base: &mut coef.eob_base_tok[t_dim.ctx as usize][chroma],
+            base: &mut coef.base_tok[t_dim.ctx as usize][chroma],
+            br: &mut coef.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma],
         };
+        (cursor, dc_tok) = block_tokens(&mut ts_c.msac, cdfs, tokens, tx, tx_class, eob);
     } else {
         let eob_cdf = &mut ts_c.cdf.coef.eob_base_tok[t_dim.ctx as usize][chroma];
         let hi_cdf = &mut ts_c.cdf.coef.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma];
@@ -1146,19 +694,9 @@ fn decode_coefs<BD: BitDepth>(
     let mut cul_level: c_uint;
     let dc_sign_level: c_uint;
 
-    enum Ac<'a> {
-        Qm(&'a [u8]),
-        NoQm,
-    }
-
-    let ac;
     if dc_tok == 0 {
         cul_level = 0;
         dc_sign_level = 1 << 6;
-        ac = Some(match qm_tbl {
-            Some(qm_tbl) => Ac::Qm(qm_tbl),
-            None => Ac::NoQm,
-        });
     } else {
         dc_sign_ctx = get_dc_sign_ctx(tx, a, l) as c_int;
         let dc_sign_cdf = &mut ts_c.cdf.coef.dc_sign[chroma][dc_sign_ctx as usize];
@@ -1191,13 +729,11 @@ fn decode_coefs<BD: BitDepth>(
                 dc_dq = ((dc_dq as c_uint).wrapping_mul(dc_tok as c_uint) & 0xffffff) as c_int;
             } else {
                 dc_dq = (dc_dq as c_uint).wrapping_mul(dc_tok as c_uint) as c_int;
-                debug_assert!(dc_dq <= 0xffffff); // rav1g: as in dav1d (see the AC tokens).
+                debug_assert!(dc_dq <= 0xffffff); // rav1g: as in dav1d (see `coef_tokens.rs`).
             }
             cul_level = dc_tok;
             dc_dq >>= dq_shift;
             put(0, if dc_sign != 0 { -dc_dq } else { dc_dq });
-
-            ac = if cursor != 0 { Some(Ac::Qm(qm_tbl)) } else { None };
         } else {
             // non-qmatrix is the common case and allows for additional optimizations
             if dc_tok == 15 {
@@ -1217,98 +753,22 @@ fn decode_coefs<BD: BitDepth>(
                     >> dq_shift) as c_int;
             } else {
                 dc_dq = ((dc_dq as c_uint).wrapping_mul(dc_tok as c_uint) >> dq_shift) as c_int;
-                debug_assert!(dc_dq <= cf_max); // rav1g: as in dav1d (see the AC tokens).
+                debug_assert!(dc_dq <= cf_max); // rav1g: as in dav1d (see `coef_tokens.rs`).
             }
             cul_level = dc_tok;
             put(0, if dc_sign != 0 { -dc_dq } else { dc_dq });
-
-            ac = if cursor != 0 { Some(Ac::NoQm) } else { None };
         }
     }
-    match ac {
-        Some(Ac::Qm(qm_tbl)) => {
-            let ac_dq: c_uint = dq_tbl[1].get() as c_uint;
-            tokens.for_each(cursor, |rc, base| {
-                let sign = rav1d_msac_decode_bool_equi(&mut ts_c.msac);
-                if dbg {
-                    println!("Post-sign[{}={}]: r={}", rc, sign, ts_c.msac.rng);
-                }
-                let mut tok;
-                let qm_index = quant_matrix_index(tx, tx_class, rc);
-                let mut dq: c_uint = ac_dq
-                    .wrapping_mul(qm_tbl[qm_index] as c_uint)
-                    .wrapping_add(16)
-                    >> 5;
-                let dq_sat;
-
-                if base == 15 {
-                    tok = (read_golomb(&mut ts_c.msac)).wrapping_add(15);
-                    if dbg {
-                        println!(
-                            "Post-residual[{}={}->{}]: r={}",
-                            rc,
-                            tok.wrapping_sub(15),
-                            tok,
-                            ts_c.msac.rng,
-                        );
-                    }
-
-                    tok &= 0xfffff;
-                    dq = dq.wrapping_mul(tok) & 0xffffff;
-                } else {
-                    tok = base;
-                    dq = dq.wrapping_mul(tok);
-                    // rav1g: a debug assert, as in dav1d: 29247 * 255 / 32 * 14 is below it.
-                    debug_assert!(dq <= 0xffffff);
-                }
-                cul_level = cul_level.wrapping_add(tok);
-                dq >>= dq_shift;
-                dq_sat = dq as c_int;
-                put(rc, if sign { -dq_sat } else { dq_sat });
-            });
-        }
-        Some(Ac::NoQm) => {
-            let ac_dq: c_uint = dq_tbl[1].get() as c_uint;
-            tokens.for_each(cursor, |rc, base| {
-                let sign = rav1d_msac_decode_bool_equi(&mut ts_c.msac) as c_int;
-                if dbg {
-                    println!("Post-sign[{}={}]: r={}", rc, sign, ts_c.msac.rng);
-                }
-                let mut tok: c_uint;
-                let mut dq;
-
-                // residual
-                if base == 15 {
-                    tok = (read_golomb(&mut ts_c.msac)).wrapping_add(15);
-                    if dbg {
-                        println!(
-                            "Post-residual[{}={}->{}]: r={}",
-                            rc,
-                            tok.wrapping_sub(15),
-                            tok,
-                            ts_c.msac.rng,
-                        );
-                    }
-
-                    // coefficient parsing, see 5.11.39
-                    tok &= 0xfffff;
-
-                    // dequant, see 7.12.3
-                    dq = ((ac_dq.wrapping_mul(tok) & 0xffffff) >> dq_shift) as c_int;
-                } else {
-                    // cannot exceed `cf_max`, so we can avoid the clipping
-                    tok = base;
-                    dq = (ac_dq.wrapping_mul(tok) >> dq_shift) as c_int;
-                    // rav1g: a debug assert, as in dav1d: a token below 15 times the largest dequantiser
-                    // of the bit depth stays below `cf_max` (8 bits 1828 * 14, 10 bits 7312 * 14, 12 bits
-                    // 29247 * 14), and the check stayed in the loop of every coefficient.
-                    debug_assert!(dq <= cf_max);
-                }
-                cul_level = cul_level.wrapping_add(tok);
-                put(rc, if sign != 0 { -dq } else { dq });
-            });
-        }
-        None => {}
+    if cursor != 0 {
+        let quantizer = AcQuantizer {
+            dq: dq_tbl[1].get().into(),
+            shift: dq_shift as u8,
+            matrix: qm_tbl,
+        };
+        // SAFETY: the sink's buffer has room for the coefficients up to `eob` (`ParseSink::txb`).
+        cul_level = cul_level.wrapping_add(unsafe {
+            block_signs(&mut ts_c.msac, tokens, cursor, tx, &quantizer, dst)
+        });
     }
 
     // context
@@ -1421,8 +881,7 @@ fn read_coef_tree<BD: BitDepth>(
             t.ts,
             ts_c,
             debug_block_info!(f, t.b),
-            &mut t.scratch,
-            &mut t.cf,
+            &mut t.tokens,
             &mut f.a[t.a].lcoef.index_mut(bx4..bx4 + txw as usize),
             &mut t.l.lcoef.index_mut(by4..by4 + txh as usize),
             ytx,
@@ -1566,8 +1025,7 @@ pub(crate) fn rav1d_read_coef_blocks<BD: BitDepth>(
                                 t.ts,
                                 ts_c,
                                 debug_block_info!(f, t.b),
-                                &mut t.scratch,
-                                &mut t.cf,
+                                &mut t.tokens,
                                 &mut f.a[t.a].lcoef.index_mut((a_start.., ..a_len)),
                                 &mut t.l.lcoef.index_mut((l_start.., ..l_len)),
                                 intra.tx,
@@ -1645,8 +1103,7 @@ pub(crate) fn rav1d_read_coef_blocks<BD: BitDepth>(
                             t.ts,
                             ts_c,
                             debug_block_info!(f, t.b),
-                            &mut t.scratch,
-                            &mut t.cf,
+                            &mut t.tokens,
                             &mut a_ccoef.index_mut((a_start.., ..a_len)),
                             &mut l_ccoef.index_mut((l_start.., ..l_len)),
                             b.uvtx,
