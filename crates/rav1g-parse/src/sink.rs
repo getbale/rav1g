@@ -1154,6 +1154,13 @@ impl<H: SinkHost> ParseSink for Sink<H> {
                     state.pieces.clear();
                     state.failed = false;
                     state.shortage = None;
+                    // Nothing of the frame before is left to finish. A frame that a flush dropped may have
+                    // ended without the `tile_finish` of a tile that had begun, and a tile of this frame
+                    // that fails before its begin has a `tile_finish` all the same: it must not go to the
+                    // lists of the dropped frame, which are gone when the vector below grows.
+                    state.ended = false;
+                    state.finished = true;
+                    state.lists = std::ptr::null();
                 }
             }
             while states.len() < tiles {
@@ -1503,5 +1510,148 @@ impl<H: SinkHost> ParseSink for Sink<H> {
 
     fn tile_time(&self, frame: usize, start: i64) {
         self.host.tile_time(frame, start);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::UnsafeCell;
+    use std::ffi::c_int;
+    use std::sync::atomic::Ordering;
+
+    use rav1d::include::dav1d::headers::{Dav1dSequenceHeader, Rav1dFrameHeader, Rav1dSequenceHeader};
+    use rav1d::parse::{ParseFrame, ParseHdrMetadata, ParsePalette, ParseSink, ParseSlot, ParseSuperblock, ParseTile};
+    use rav1g_sys::{AV1_COMMON, AV1Decoder, MACROBLOCKD, av1_tile_data};
+
+    use super::{FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkOptions, TileMemory};
+
+    // What the sink calls of the library: no tile of these tests has a block.
+    #[unsafe(no_mangle)]
+    extern "C" fn av1_mi_push_block(_pbi: *mut AV1Decoder, _cm: *mut AV1_COMMON, _xd: *mut MACROBLOCKD) {
+        unreachable!("the tiles have no blocks");
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn rav1g_intra_list_stamps(_count: bool) -> u64 {
+        0
+    }
+
+    /// A host with a record for every tile and no memory behind it.
+    struct EmptyHost {
+        tiles: Box<[UnsafeCell<av1_tile_data>]>,
+    }
+
+    // SAFETY: the tests call the sink from one thread.
+    unsafe impl Send for EmptyHost {}
+    // SAFETY: as above.
+    unsafe impl Sync for EmptyHost {}
+
+    impl EmptyHost {
+        fn new(tiles: usize) -> Self {
+            // SAFETY: a C struct of numbers and pointers, for which all zero bytes are a value.
+            Self { tiles: (0..tiles).map(|_| UnsafeCell::new(unsafe { std::mem::zeroed() })).collect() }
+        }
+    }
+
+    impl SinkHost for EmptyHost {
+        fn frame_begin(&self, _frame: usize, _header: &ParseFrame<'_>) -> Result<FrameMemory, ()> {
+            Ok(FrameMemory { mi_grid: std::ptr::null_mut(), mi_stride: 0, mi_chunks: std::ptr::null() })
+        }
+
+        fn tile_begin(&self, _frame: usize, tile: &ParseTile) -> TileMemory {
+            let tile_data = self.tiles[tile.index].get();
+            TileMemory { tile_data, mi_pool: std::ptr::null_mut(), mi_count_max: 0, txb_room: 0 }
+        }
+
+        fn more_mode_info(&self, _: usize, _: usize, _: *mut av1_tile_data) -> Option<ModeInfoPiece> {
+            None
+        }
+
+        fn more_coefs(&self, _: usize, _: usize, _: *mut av1_tile_data) -> bool {
+            false
+        }
+
+        fn more_transform_blocks(&self, _: usize, _: usize, _: *mut av1_tile_data) -> c_int {
+            0
+        }
+
+        fn palette(&self, _: usize, _: usize, _: &ParsePalette<'_>) {}
+
+        fn superblock(&self, _: usize, _: usize, _: &ParseSuperblock<'_>) {}
+
+        fn tile_end(&self, _: usize, _: usize) {}
+
+        fn frame_end(&self, _: usize, ok: bool) -> bool {
+            ok
+        }
+    }
+
+    /// A frame of `rows` tiles, one superblock each, whose tiles the worker threads parse.
+    fn begin(sink: &Sink<EmptyHost>, rows: u8) -> usize {
+        // SAFETY: a C struct of numbers, for which all zero bytes are a value.
+        let mut seq_hdr: Dav1dSequenceHeader = unsafe { std::mem::zeroed() };
+        // "Unspecified": 0 is no value of the two.
+        (seq_hdr.pri, seq_hdr.trc) = (2, 2);
+        let mut frame_hdr = Rav1dFrameHeader::default();
+        (frame_hdr.tiling.cols, frame_hdr.tiling.rows) = (1, rows);
+        sink.frame_begin(&ParseFrame {
+            seq_hdr: &Rav1dSequenceHeader::from(seq_hdr),
+            frame_hdr: &frame_hdr,
+            bw: 16,
+            bh: 16 * i32::from(rows),
+            bpc: 8,
+            gmv_warp_allowed: [0; 7],
+            ref_scale: [[0; 2]; 7],
+            ref_step: [[0; 2]; 7],
+            data_left: 0,
+            hdr: ParseHdrMetadata::default(),
+            tile_tasks: true,
+            slots: [ParseSlot::default(); 8],
+        })
+        .expect("the host takes every frame")
+    }
+
+    fn begin_tile(sink: &Sink<EmptyHost>, frame: usize, index: usize) {
+        let row = 16 * index as i32;
+        sink.tile_begin(frame, &ParseTile { index, col_start: 0, col_end: 16, row_start: row, row_end: row + 16 });
+    }
+
+    /// The frame's lists of a tile are claimed: a thread counts them, or the tile is through.
+    fn claimed(sink: &Sink<EmptyHost>, frame: usize, tile: usize) -> bool {
+        sink.frames[frame].lists.read().unwrap()[tile].claim.load(Ordering::Relaxed)
+    }
+
+    /// A flush drops a frame whose tile has begun: the frame ends without the tile's `tile_finish`. When a
+    /// tile of the next frame in its place fails before its begin, its `tile_finish` must not take the
+    /// dropped frame's tile for its own.
+    #[test]
+    fn a_dropped_frames_tile_is_not_finished_by_the_next_frame() {
+        let options = SinkOptions { gpu_grid: true, pipe_lists: true, ..SinkOptions::default() };
+        // As many tiles in the next frame, so that the lists stay where they are, and more, so that the
+        // vector grows and the dropped frame's lists are gone.
+        for tiles in [2, 64] {
+            let sink = Sink::with_options(EmptyHost::new(64), options);
+            let dropped = begin(&sink, 2);
+            begin_tile(&sink, dropped, 0);
+            assert!(!sink.frame_end(dropped, false));
+
+            let next = begin(&sink, tiles);
+            assert_eq!(next, dropped, "the only place");
+            // SAFETY: the frame is in parse and the tile this thread's.
+            let kept = unsafe { sink.tile(next, 0) }.as_ref().expect("the state stays with the place");
+            assert!(
+                kept.finished && kept.lists.is_null(),
+                "{tiles} tiles: the dropped frame's tile is kept unfinished"
+            );
+            sink.tile_finish(next, 0);
+            assert!(!claimed(&sink, next, 0), "{tiles} tiles: the lists of a tile that did not begin are taken");
+
+            // The tiles that do begin end as ever.
+            begin_tile(&sink, next, 1);
+            sink.tile_end(next, 1);
+            sink.tile_finish(next, 1);
+            assert!(claimed(&sink, next, 1));
+            assert!(!sink.frame_end(next, false));
+        }
     }
 }
