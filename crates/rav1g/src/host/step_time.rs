@@ -56,6 +56,9 @@ struct Config {
 static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
 static ON: AtomicBool = AtomicBool::new(false);
 
+/// Experiment: the part of an intra step that is left out: -intrastepmin <10000 * part + min_steps>.
+pub(crate) static KNOCK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 fn config() -> std::sync::RwLockReadGuard<'static, Option<Config>> {
     CONFIG.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -79,6 +82,8 @@ pub unsafe extern "C" fn av1_set_intra_step_timing(
         // SAFETY: the caller's contract.
         unsafe { std::slice::from_raw_parts(frames, count as usize) }.to_vec()
     };
+    KNOCK.store(min_steps.max(0) / 10000, Ordering::SeqCst);
+    let min_steps = if min_steps >= 10000 { min_steps % 10000 } else { min_steps };
     let config = cb.map(|callback| Config { callback, context: private as usize, min_steps, frames });
     ON.store(config.is_some(), Ordering::SeqCst);
     *CONFIG.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = config;

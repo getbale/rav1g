@@ -893,7 +893,8 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             };
 
             (*data).flags[0] = c_int::from((*cm).seq_params.enable_intra_edge_filter);
-            (*data).flags[1] = 0;
+            let knock = super::step_time::KNOCK.load(std::sync::atomic::Ordering::Relaxed);
+            (*data).flags[1] = knock;
             (*data).flags[2] = 0;
             (*data).flags[3] = 0;
             (*data).planes = plane_words(&*td.frame_buffer);
@@ -987,7 +988,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     let wi_count = (0..8).map(|size| srt[size] << (10 - size)).sum::<c_int>() + (counts8 << 2);
                     srt[8] = wi_count;
                     srt[9] = offset;
-                    if wi_count != 0 {
+                    if wi_count != 0 && knock != 8 {
                         if shader != intra_main {
                             shader = intra_main;
                             commands.set_pipeline(pipeline(shader));
@@ -1000,7 +1001,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     }
 
                     let (offset, count) = list_range(offsets, base + IntraSizes as usize);
-                    if count != 0 {
+                    if count != 0 && knock != 8 {
                         if shader != intra_filter {
                             shader = intra_filter;
                             commands.set_pipeline(pipeline(shader));
@@ -1015,7 +1016,9 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     }
 
                     assert!(count != 0 || wi_count != 0, "a wavefront iteration has blocks");
-                    commands.write_barrier(frame_buffers);
+                    if knock != 7 || it == td.intra_iters {
+                        commands.write_barrier(frame_buffers);
+                    }
                     td.intra_stats[1] += 1;
                     // Behind the step's barrier: its timestamp, and what it dispatched.
                     let lists = [srt[0], srt[1], srt[2], srt[3], srt[4], srt[5], srt[6], srt[7], counts8, count];

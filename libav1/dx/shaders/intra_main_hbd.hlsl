@@ -410,6 +410,7 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
 
 [numthreads(WG_SIZE, 1, 1)] void main(uint3 thread
                                       : SV_DispatchThreadID) {
+  if (cb_flags.y == 1 || cb_flags.y == 10) return;
   int4 counts0 = cb_counts0;
   int4 counts1 = cb_counts1;
   int bsize_log = 10;
@@ -467,6 +468,10 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
     wi_count = min(WG_SIZE, 1 << bsize_log);
     wi = block_lane & (WG_SIZE - 1);
   }
+  if (cb_flags.y == 2) {
+    if (block.x == 0xffffffff) dst_frame.Store(0, block.y);
+    return;
+  }
   const int bw_log = block.y & 7;  // 0..4
   const int bw = 4 << bw_log;
   const int bh = 1 << (bsize_log - bw_log);
@@ -478,7 +483,7 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
   const int above_available = ((block.y >> 10) & 63) << 1;
   const int left_available = ((block.y >> 16) & 63) << 2;
 
-  const int mode = (block.y >> 6) & 15;
+  const int mode = cb_flags.y == 6 ? MODE_DC : (int)((block.y >> 6) & 15);
 #ifdef INTRA_PREFETCH
   // A zero CfL alpha adds zero to the DC prediction. The sibling chroma
   // plane keeps its own alpha, and the scheduler still accounts for luma.
@@ -708,6 +713,14 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
     }
   }
 
+#ifdef INTRA_PREFETCH
+  if (cb_flags.y == 3) {
+    const uint keep = (uint)(res.x ^ res.y ^ luma.x ^ luma.y ^ luma.z ^ luma.w) ^ wedge ^ inter.x ^ inter.y ^ early_pixels.x ^
+                      early_pixels.y ^ (uint)(smooth_v_weight ^ smooth_h_weights.x ^ smooth_h_weights.w) ^ (uint)params.w;
+    if (keep == 0x9e3779b9) dst_frame.Store(0, keep);
+    return;
+  }
+#endif
   GroupMemoryBarrierWithGroupSync();
 
 #ifndef INTRA_PREFETCH
@@ -765,6 +778,14 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
 
   GroupMemoryBarrierWithGroupSync();
   if (thread.x >= cb_wi_count) return;
+#ifdef INTRA_PREFETCH
+  if (cb_flags.y == 4) {
+    const uint keep = (uint)(res.x ^ res.y ^ luma.x ^ luma.y ^ luma.z ^ luma.w) ^ wedge ^ inter.x ^ inter.y ^ early_pixels.x ^
+                      early_pixels.y ^ (uint)EDGE(0, raw_above + wi);
+    if (keep == 0x9e3779b9) dst_frame.Store(0, keep);
+    return;
+  }
+#endif
 
   uint2 pixels = uint2(0, 0);
 #ifdef INTRA_PREFETCH
@@ -940,6 +961,10 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
                (clamp((int)((pixels.y >> 16) & 1023) + (int)(res.y >> 16), 0, PIXEL_MAX) << 16);
   }
 
+  if (cb_flags.y == 5) {
+    if (pixels.x + pixels.y == 0x3ff03ff) dst_frame.Store(0, pixels.x);
+    return;
+  }
 #ifdef INTRA_8BIT
   dst_frame.Store(addr, pack_samples(pixels));
 #else
