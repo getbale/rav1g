@@ -317,11 +317,11 @@ void av1_set_display_bilinear_chroma(int enable);
  * timing"). Nothing here changes what is decoded.
  *
  * The intra stage of a frame is a row of wavefront steps: per step a dispatch of the main shader and one
- * of filter intra (each when it has blocks), then a UAV barrier. For a frame that is timed, the host puts
- * a GPU timestamp in front of the first step and one behind the barrier of every step, in the frame's own
- * command list, and resolves them behind the last step; they are read back on the completion thread after
- * the frame's fence. A step's time is its timestamp minus the one before it: its dispatches and its
- * barrier, as the steps run one after the other.
+ * of filter intra (each when it has blocks; more than one of filter intra above 65,535 blocks), then a UAV
+ * barrier. For a frame that is timed, the host puts a GPU timestamp in front of the first step and one
+ * behind the barrier of every step, in the frame's own command list, and resolves them behind the last
+ * step; they are read back on the completion thread after the frame's fence. A step's time is its
+ * timestamp minus the one before it: its dispatches and its barrier, as the steps run one after the other.
  *
  * What a step holds comes from the host's schedule, not from the GPU: the records of its lists (what the
  * dispatches get) and the transform blocks the tile threads put into it, by kind and plane. The kinds are
@@ -352,7 +352,7 @@ enum { AV1_INTRA_STEP_LISTS = 10 };
 typedef struct av1_intra_step {
   double gpu_ms;     /* GPU time of the step: its timestamp minus the one before it */
   int groups;        /* thread groups of its dispatches */
-  int dispatches;    /* 1 or 2 */
+  int dispatches;    /* 1 or 2, more in a step with more than 65,535 filter intra blocks */
   int lists[AV1_INTRA_STEP_LISTS];
   int blocks[2][AV1_INTRA_KIND_COUNT]; /* transform blocks by plane (luma, chroma: U and V are one) and kind */
   int filter_diagonals; /* the longest serial chain of filter intra in the step: columns + rows - 1 of its

@@ -974,6 +974,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     c_int::from(frame_type == 0 || frame_type == 2), // frame_is_intra_only()
                 );
                 for it in 0..=td.intra_iters {
+                    let dispatched = td.intra_stats[0];
                     let base = (it * IntraTypeCount) as usize;
                     let offset = *offsets.add(base);
                     // counts0[8], wi_count, pass_offset
@@ -1019,8 +1020,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     // Behind the step's barrier: its timestamp, and what it dispatched.
                     let lists = [srt[0], srt[1], srt[2], srt[3], srt[4], srt[5], srt[6], srt[7], counts8, count];
                     let groups = ((wi_count + 255) >> 8) + count;
-                    let dispatches = c_int::from(wi_count != 0) + c_int::from(count != 0);
-                    super::step_time::step(dec, it, &lists, groups, dispatches);
+                    super::step_time::step(dec, it, &lists, groups, td.intra_stats[0] - dispatched);
                 }
                 super::step_time::end(dec);
                 td.intra_stats[3] = td.intra_stats[2]; // one pass per thread group

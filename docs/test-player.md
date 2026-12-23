@@ -884,7 +884,7 @@ STEPTIME 30 frames timed, 8309 steps
 | `no`, `show`, `intra`, `bd`, `tiles` | the decoder's frame number, shown now, key or intra-only, bit depth of the frame buffers (8 or 10), tiles |
 | `steps`, `gpu_ms` | the frame's steps, and its first to last timestamp: the whole wavefront |
 | `i`, `us` | the step and its GPU time in microseconds |
-| `groups`, `disp` | thread groups of its dispatches, and 1 or 2 dispatches |
+| `groups`, `disp` | thread groups of its dispatches, and the dispatches: 1 or 2, more in a step with more than 65,535 filter intra blocks |
 | `lists` | records of the main shader's lists by block area (64x64, 32x64/64x32, 32x32, 16x32/32x16, 16x16, 8x16/16x8, 8x8, 4x8/8x4, 4x4), then of filter intra; a chroma block is two records (U, V) |
 | `y`, `c` | transform blocks of luma and chroma by kind: DC, V/H (angle 90 or 180), zone 1 (< 90 degrees), zone 2 (90 to 180), zone 3 (> 180), smooth (all three), Paeth, CfL, filter intra, intra block copy, inter-intra (`AV1_INTRA_KIND_*`) |
 | `fdiag` | the longest serial chain of filter intra in the step: columns + rows - 1 of its largest block in 4x2 units (23 for 32x32), 0 without |
