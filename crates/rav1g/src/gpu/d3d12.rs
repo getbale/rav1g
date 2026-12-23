@@ -759,6 +759,9 @@ fn resource_state(state: super::BufferState) -> D3D12_RESOURCE_STATES {
     }
 }
 
+/// The most thread groups of a dispatch in one direction ([`Commands::dispatch`]).
+pub const MAX_GROUPS: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+
 impl<'a> Commands<'a> {
     pub fn new(list: &'a ID3D12GraphicsCommandList) -> Commands<'a> {
         Commands { list }
@@ -808,8 +811,10 @@ impl<'a> Commands<'a> {
         }
     }
 
+    /// At most [`MAX_GROUPS`] thread groups in each direction.
     #[inline]
     pub fn dispatch(&self, x: u32, y: u32, z: u32) {
+        debug_assert!(x.max(y).max(z) <= MAX_GROUPS, "a dispatch of {x} x {y} x {z} thread groups");
         // SAFETY: a live list.
         unsafe { self.list.Dispatch(x, y, z) };
     }

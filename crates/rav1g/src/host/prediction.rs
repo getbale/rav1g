@@ -31,7 +31,7 @@ use super::types::{
     ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data, av1_perf_inter_tile,
     av1_stage_dump_region,
 };
-use crate::gpu::{BufferRef, Commands};
+use crate::gpu::{BufferRef, Commands, MAX_GROUPS};
 use crate::sys::{
     ALTREF_FRAME, AV1_COMMON, AV1_PERF_GPU_EXT_BORDERS, AV1_PERF_GPU_GEN_BLOCKS, AV1_PERF_GPU_INTER,
     AV1_PERF_GPU_INTRA, AV1_PERF_GPU_RECON, AV1_PERF_INTER_CHROMA_2X2, AV1_PERF_INTER_COMP_AVG,
@@ -655,6 +655,13 @@ unsafe fn list_range(offsets: *const c_int, i: usize) -> (c_int, c_int) {
     }
 }
 
+/// The dispatches for a list of `count` blocks from `first` on whose shader has a thread group a block: where each
+/// starts and its blocks. A dispatch has room for [`MAX_GROUPS`] of them.
+fn block_dispatches(first: c_int, count: c_int) -> impl Iterator<Item = (c_int, c_int)> {
+    let most = MAX_GROUPS as c_int;
+    (0..count).step_by(MAX_GROUPS as usize).map(move |at| (first + at, (count - at).min(most)))
+}
+
 /// `av1_prediction_run_all` of the C++: records inter prediction, reconstruction and intra prediction
 /// for the frame of the current command list.
 ///
@@ -1001,9 +1008,11 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             shader = intra_filter;
                             commands.set_pipeline(pipeline(shader));
                         }
-                        commands.set_inline_constants(5, &[count << 3, offset], 0);
-                        commands.dispatch(count as u32, 1, 1);
-                        td.intra_stats[0] += 1;
+                        for (offset, count) in block_dispatches(offset, count) {
+                            commands.set_inline_constants(5, &[count << 3, offset], 0);
+                            commands.dispatch(count as u32, 1, 1);
+                            td.intra_stats[0] += 1;
+                        }
                         td.intra_stats[2] += count;
                     }
 
@@ -1103,6 +1112,26 @@ mod tests {
             bck_offset = quant_dist_lookup_table(i, 1 - order);
         }
         fwd_offset | (bck_offset << 4)
+    }
+
+    #[test]
+    fn a_long_list_of_blocks_takes_more_than_one_dispatch() {
+        let max = MAX_GROUPS as c_int;
+        assert_eq!(max, 65535);
+        // The most filter intra blocks a step of a 3840x2160 frame can have: a 4x4 block in every 8x8, between inter
+        // blocks.
+        let most = 3840 / 8 * (2160 / 8);
+        for count in [0, 1, max - 1, max, max + 1, 2 * max, most, 2 * max + 1] {
+            let parts: Vec<(c_int, c_int)> = block_dispatches(100, count).collect();
+            assert_eq!(parts.len() as c_int, (count + max - 1) / max);
+            let mut next = 100;
+            for (first, blocks) in parts {
+                assert_eq!(first, next);
+                assert!((1..=max).contains(&blocks));
+                next += blocks;
+            }
+            assert_eq!(next, 100 + count);
+        }
     }
 
     #[test]

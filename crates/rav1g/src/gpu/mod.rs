@@ -39,7 +39,7 @@ pub(crate) mod d3d12;
 
 pub use d3d12::{
     BufferLocation, BufferRef, CommandAllocator, CommandList, Commands, Device, Event, Fence, Layout, LayoutRef,
-    OwnedDevice, PipelineRef, PlaneViews, Queue, Readback, TextureRef, TimestampQueries, Upload,
+    MAX_GROUPS, OwnedDevice, PipelineRef, PlaneViews, Queue, Readback, TextureRef, TimestampQueries, Upload,
     create_hardware_device,
 };
 
