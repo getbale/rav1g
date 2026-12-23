@@ -52,6 +52,13 @@ static inline int4 operator+(int a, const int4 &b) { return int4(a + b.x, a + b.
 static inline int4 operator*(int a, const int4 &b) { return int4(a * b.x, a * b.y, a * b.z, a * b.w); }
 static inline int3 operator+(int a, const int3 &b) { return int3(a + b.x, a + b.y, a + b.z); }
 static inline int3 operator*(int a, const int3 &b) { return int3(a * b.x, a * b.y, a * b.z); }
+// The shifts that say that a value fits 24 bits.
+static inline int2 operator<<(const int2 &a, int n) { return int2(a.x << n, a.y << n); }
+static inline int2 operator>>(const int2 &a, int n) { return int2(a.x >> n, a.y >> n); }
+static inline int3 operator<<(const int3 &a, int n) { return int3(a.x << n, a.y << n, a.z << n); }
+static inline int3 operator>>(const int3 &a, int n) { return int3(a.x >> n, a.y >> n, a.z >> n); }
+static inline int4 operator<<(const int4 &a, int n) { return int4(a.x << n, a.y << n, a.z << n, a.w << n); }
+static inline int4 operator>>(const int4 &a, int n) { return int4(a.x >> n, a.y >> n, a.z >> n, a.w >> n); }
 
 static inline int min(int a, int b) { return a < b ? a : b; }
 static inline int max(int a, int b) { return a > b ? a : b; }

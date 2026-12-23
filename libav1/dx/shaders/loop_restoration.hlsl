@@ -122,9 +122,9 @@ groupshared int output[WG_HEIGHT][WG_WIDTH];
 // leave no instruction of their own.
 int bits24(int value) { return (value << 8) >> 8; }
 int4 bits24(int4 value) { return (value << 8) >> 8; }
-uint low24(uint value) { return value & 0xffffff; }
-uint2 low24(uint2 value) { return value & 0xffffff; }
-uint3 low24(uint3 value) { return value & 0xffffff; }
+uint low24(uint value) { return value & 0xffffffu; }
+uint2 low24(uint2 value) { return value & 0xffffffu; }
+uint3 low24(uint3 value) { return value & 0xffffffu; }
 
 int input_sample(uint x, uint y) {
   return int(work[y * INPUT_WIDTH + x]);
