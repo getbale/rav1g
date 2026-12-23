@@ -3343,6 +3343,12 @@ jobs:
       - name: Build rav1g-parse-check
         run: cargo build --release --locked -p rav1g-parse-check
 
+      # The unit tests of the crates that `cargo test` in the job `rust` leaves out (it runs those of the
+      # default members, the library and rav1g-dec): the token loops against the text of the specification,
+      # the assembly of the motion vector lists against its Rust version, lost frames.
+      - name: Unit tests of the parser and the sink
+        run: cargo test --release --locked -p rav1d -p rav1g-parse -p rav1g-parse-check
+
       # Without a flag both runs are the same parse: it gives the counts and the coverage of the set, and
       # says that two parses of a stream write the same. Every run of the tool also holds the intra lists
       # against the specification (tools/rav1g-parse-check/src/waves.rs): each transform block has to be in a
