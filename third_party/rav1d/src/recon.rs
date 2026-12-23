@@ -498,6 +498,12 @@ fn quant_matrix_index(tx: TxfmSize, tx_class: TxClass, index: u16) -> usize {
     }
 }
 
+pub static STATS: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+#[inline(always)]
+fn count(i: usize, n: u64) {
+    STATS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Packed AC magnitudes and scan indices, appended in reverse scan order. The signs and Golomb
 /// remainders visit the tokens in forward scan order.
 struct AcTokens<'a> {
@@ -574,7 +580,9 @@ fn decode_coefs<BD: BitDepth>(
             t_dim.ctx, sctx, all_skip, ts_c.msac.rng,
         );
     }
+    count(0, 1);
     if all_skip {
+        count(1, 1);
         *res_ctx = 0x40;
         *txtp = if lossless { WHT_WHT } else { DCT_DCT };
         return Ok(-1);
@@ -733,6 +741,11 @@ fn decode_coefs<BD: BitDepth>(
         eob_bin as u16
     };
 
+    count(2 + if eob == 0 { 0 } else { eob.ilog2() as usize + 1 }, 1);
+    count(16 + tx as usize, 1);
+    count(48 + tx as usize, eob as u64);
+    count(80 + tx_class as usize, eob as u64);
+    count(84 + tx_class as usize, 1);
     // rav1g: the transform block goes to the sink, which says where its coefficients go.
     let dst = c.sink.txb(
         f.sink_frame,
@@ -947,6 +960,8 @@ fn decode_coefs<BD: BitDepth>(
             }
         }
         let mut cursor = tokens.push(0, eob, tok);
+        let mut last_ctx = 99usize;
+        let mut last_hi = 99usize;
         let level_off = if tx_class == TxClass::TwoD {
             rc as usize
         } else {
@@ -1009,6 +1024,10 @@ fn decode_coefs<BD: BitDepth>(
                 stride,
             );
             tok = rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut lo_cdf[lo_ctx.get()], 3);
+            count(90 + tok as usize, 1);
+            count(94 + (lo_ctx.get() == last_ctx) as usize, 1);
+            last_ctx = lo_ctx.get();
+            if i <= 9 { count(130 + i as usize, 1); }
             if dbg {
                 println!(
                     "Post-lo_tok[{}][{}][{}][{}={}={}]: r={}",
@@ -1027,6 +1046,9 @@ fn decode_coefs<BD: BitDepth>(
                     7
                 } + if mag > 12 { 6 } else { (mag + 1) >> 1 };
                 tok = rav1d_msac_decode_hi_tok(&mut ts_c.msac, &mut hi_cdf[ctx as usize]);
+                count(100 + tok as usize, 1);
+                count(96 + (ctx as usize == last_hi) as usize, 1);
+                last_hi = ctx as usize;
                 if dbg {
                     println!(
                         "Post-hi_tok[{}][{}][{}][{}={}={}]: r={}",
@@ -1311,6 +1333,8 @@ fn decode_coefs<BD: BitDepth>(
         None => {}
     }
 
+    count(120, cursor as u64);
+    count(121, (dc_tok != 0) as u64);
     // context
     *res_ctx = (cmp::min(cul_level, 63) | dc_sign_level) as u8;
 

@@ -387,7 +387,7 @@ fn main() -> ExitCode {
         return code;
     }
     if options.time {
-        return timing::run(
+        let code = timing::run(
             &options.streams[0].1,
             options.threads,
             options.frames,
@@ -397,6 +397,13 @@ fn main() -> ExitCode {
             options.runs,
             options.time_kind,
         );
+        for (i, n) in rav1g_parse::rav1d::recon::STATS.iter().enumerate() {
+            let n = n.load(std::sync::atomic::Ordering::Relaxed);
+            if n != 0 {
+                eprintln!("STAT {i} {n}");
+            }
+        }
+        return code;
     }
     if options.digest {
         return digest(&options);

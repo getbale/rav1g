@@ -136,7 +136,7 @@ pub mod parse_stats;
 mod picture;
 mod pool;
 mod qm;
-mod recon;
+pub mod recon;
 mod refmvs;
 mod scan;
 mod tables;
