@@ -835,10 +835,11 @@ what a frame writes, and its constants had 1 MiB in a decoder of any size. With 
   `rav1g-parse-check`); it fails with the old layout.
 - *The skip flags of CDEF* are read by nothing but the stage dump `cdef_info`: the filter reads the masks
   (`cdef_masks`).
-- *The constants of a frame.* It takes about 36 KiB of blocks of fixed size and 80 bytes for every tile (where its
-  transform blocks start in the sorted list). A slot has 128 KiB and 80 bytes for each tile its frames may have:
-  287 KiB at 4K. The scan orders of the transforms, up to 158 KB, were written into the constants of every frame;
-  they are uploaded once now, with the other tables (`idct_scans`, 0.16 MiB).
+- *The constants of a frame.* It takes about 36 KiB of blocks of fixed size, 80 bytes for every tile (where its
+  transform blocks start in the sorted list) and 4 bytes for every 64x64 area whose residuals are cleared. A slot
+  has 120 KiB, and 84 bytes for each 64x64 area of its frames, which is as small as a tile gets: 287 KiB at 4K.
+  The scan orders of the transforms, up to 158 KB, were written into the constants of every frame; they are
+  uploaded once now, with the other tables (`idct_scans`, 0.16 MiB).
 - *A load behind the list.* The step that comes out of the index list says where the shader loads the start of
   a list. The compiler makes that load unconditional, so a thread that has no such block would load at a place
   that any other word names. The shader holds it to the last counter in use (`cb_block_map_last`).

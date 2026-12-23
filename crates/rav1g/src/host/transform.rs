@@ -28,6 +28,8 @@ const TX_TYPES: usize = TX_SIZES_ALL as usize + 1;
 type SortStarts = [c_int; TX_TYPES];
 /// What a tile takes of the constants of its frame.
 pub(crate) const TILE_CONSTANT_BYTES: usize = size_of::<SortStarts>();
+/// What a 64x64 area whose residuals are cleared takes of them.
+pub(crate) const AREA_CONSTANT_BYTES: usize = size_of::<u32>();
 
 /// The constants of the transform shaders for the frame.
 #[repr(C)]
@@ -104,10 +106,7 @@ pub(crate) unsafe fn idct_front(dec: *mut Av1Core) {
         let blocks = buffer((*dec).idct_blocks);
         let frame_buffer = &*td.frame_buffer;
 
-        let shader = pipeline(&raw const (*lib).shader_fill_buffer);
-        commands.set_layout(shader.layout());
-        commands.set_pipeline(shader);
-        commands.bind_write(0, residuals.location());
+        commands.set_layout(layout(&raw const (*lib).sig_idct_front));
         // The transforms write the blocks that have coefficients, and the predictions read the residuals of
         // every block without `skip`. So the 64x64 areas with such a block are cleared, with their chroma
         // (a stage dump of the residuals shows the planes, so it gets all of them cleared).
@@ -115,19 +114,18 @@ pub(crate) unsafe fn idct_front(dec: *mut Av1Core) {
         let areas = || super::residual::clear_list(&td.residual_areas, td.residual_cols, all);
         let count = areas().count();
         if count != 0 {
-            let clear = alloc_constant_bytes(&mut td.command_buffer, (4 + count) * size_of::<u32>());
-            let words = std::slice::from_raw_parts_mut(clear.data.cast::<u32>(), 4 + count);
-            let planes = &frame_buffer.planes;
-            let layout = [planes[0].res_stride, planes[1].res_stride, planes[1].res_offset, planes[2].res_offset];
-            words[..4].copy_from_slice(&layout.map(|value| value as u32));
-            words[4..].iter_mut().zip(areas()).for_each(|(word, area)| *word = area);
-            commands.bind_constants(1, clear.location);
+            let list = alloc_constant_bytes(&mut td.command_buffer, AREA_CONSTANT_BYTES * count);
+            let words = std::slice::from_raw_parts_mut(list.data.cast::<u32>(), count);
+            words.iter_mut().zip(areas()).for_each(|(word, area)| *word = area);
+            commands.set_pipeline(pipeline(&raw const (*lib).shader_fill_buffer));
+            commands.bind_read(1, list.location);
+            commands.bind_write(2, residuals.location());
+            let [y, u, v] = &frame_buffer.planes;
+            commands.set_inline_constants(3, &[y.res_stride, u.res_stride, u.res_offset, v.res_offset], 0);
             commands.dispatch(count as u32, 1, 1);
         }
 
-        let shader = pipeline(&raw const (*lib).shader_idct_sort);
-        commands.set_layout(shader.layout());
-        commands.set_pipeline(shader);
+        commands.set_pipeline(pipeline(&raw const (*lib).shader_idct_sort));
         // The records of the tiles: the pool of all frames, where a tile's records are in pieces: a
         // dispatch for each run of pieces that follow each other.
         commands.bind_read(0, buffer(td.parse_buffers[super::pool::Kind::Txb as usize]).location());

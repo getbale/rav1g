@@ -589,9 +589,10 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     let grain_offsets = super::film_grain::GRAIN_BUFFER_TEMPLATE_BYTES
         + size_of::<i32>() * ((target_width / 32 + 4) * (target_height / 32 + 1)) as usize;
     // The constants of a frame (`core::alloc_constants`): a block or two of fixed size for each of its stages, about
-    // 36 KiB together, the list of the areas whose residuals are cleared (8 KiB at 3840x2160, 64 KiB at the most the
-    // shader takes), and the starts of the transform block lists of every tile.
-    let constant_bytes = 128 * 1024 + super::transform::TILE_CONSTANT_BYTES * max_tiles as usize;
+    // 36 KiB together, and for every 64x64 area what a tile takes, which can be as small, and a place in the list of
+    // the areas whose residuals are cleared.
+    let area_bytes = super::transform::TILE_CONSTANT_BYTES + super::transform::AREA_CONSTANT_BYTES;
+    let constant_bytes = 120 * 1024 + area_bytes * max_tiles as usize;
     for i in 0..cfg.gpu_pipeline_depth {
         let td = &mut dec.frame_thread_data[i as usize];
         td.slot_index = i;

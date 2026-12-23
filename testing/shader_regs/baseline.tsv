@@ -19,8 +19,8 @@ idct64x16	64	64	95	44	16384	0	2	lds
 idct64x32	64	64	92	34	16384	0	2	lds
 idct64x64	64	64	93	26	16384	0	2	lds
 idct_lossless	64	64	13	23	1024	0	16	waves
-idct_sort_blocks	64	64	6	16	0	0	16	waves
-fill_buffer	64	64	5	10	0	0	16	waves
+idct_sort_blocks	64	64	6	22	0	0	16	waves
+fill_buffer	64	64	16	18	0	0	16	waves
 loop_restoration	64	64	24	57	3072	0	10.5	lds
 loop_restoration_wiener	64	64	21	49	2048	0	16	waves
 loop_restoration_sp_tex	64	64	26	76	3072	0	10.5	lds

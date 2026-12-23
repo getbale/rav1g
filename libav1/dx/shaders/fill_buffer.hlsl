@@ -17,15 +17,15 @@
 // Clears the residuals of the 64x64 luma areas of a list, with their two 32x32 chroma areas: a group an area,
 // a lane a row of luma and a row of one chroma plane. The list has the areas with a block that has residuals
 // (`transform::idct_front`).
+ByteAddressBuffer areas : register(t1);  // column | row << 16 of each area
 RWByteAddressBuffer dst : register(u0);
 
 cbuffer cb_clear_data : register(b0) {
-  uint4 cb_planes;       // the strides of luma and chroma, the offsets of U and V (luma starts at 0)
-  uint4 cb_areas[4095];  // column | row << 16 of each area, four in a vector
+  uint4 cb_planes;  // the strides of luma and chroma, the offsets of U and V (luma starts at 0)
 };
 
 [numthreads(64, 1, 1)] void main(uint group : SV_GroupID, uint lane : SV_GroupIndex) {
-  const uint area = cb_areas[group >> 2][group & 3];
+  const uint area = areas.Load(group * 4);
   const uint col = area & 0xffff;
   const uint row = area >> 16;
   const uint luma = col * 128 + (row * 64 + lane) * cb_planes.x;
