@@ -187,6 +187,10 @@ static PREPARE_TEST: AtomicI32 = AtomicI32::new(0);
 /// `av1_set_pipeline_prepare_test` (`dx/av1_perf.h`).
 #[unsafe(no_mangle)]
 pub extern "C" fn av1_set_pipeline_prepare_test(mode: c_int) {
+    if mode == 3 {
+        crate::gpu::use_compute_queue();
+        return;
+    }
     PREPARE_TEST.store(mode.clamp(0, 2), Ordering::Relaxed);
 }
 

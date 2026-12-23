@@ -367,25 +367,18 @@ impl<'a> Device<'a> {
         unsafe {
             let allocator = self
                 .device
-                .CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .CreateCommandAllocator::<ID3D12CommandAllocator>(list_type())
                 .map_err(failed("CreateCommandAllocator"))?;
             let list = self
                 .device
-                .CreateCommandList::<_, _, ID3D12GraphicsCommandList>(
-                    0,
-                    D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    &allocator,
-                    None,
-                )
+                .CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, list_type(), &allocator, None)
                 .map_err(failed("CreateCommandList"))?;
             for (upload, resource) in uploads.iter().zip(&staging) {
                 list.CopyResource(upload.dst.resource, resource);
             }
             let barriers: Vec<D3D12_RESOURCE_BARRIER> = uploads
                 .iter()
-                .map(|upload| {
-                    transition(upload.dst.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)
-                })
+                .map(|upload| transition(upload.dst.resource, D3D12_RESOURCE_STATE_COPY_DEST, read_state()))
                 .collect();
             list.ResourceBarrier(&barriers);
             let _ = list.Close();
@@ -755,7 +748,29 @@ fn resource_state(state: super::BufferState) -> D3D12_RESOURCE_STATES {
     match state {
         super::BufferState::ReadWrite => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         super::BufferState::CopySource => D3D12_RESOURCE_STATE_COPY_SOURCE,
-        super::BufferState::Read => D3D12_RESOURCE_STATE_GENERIC_READ,
+        super::BufferState::Read => read_state(),
+    }
+}
+
+/// Experiment: the decoder's own queue and its lists are of the compute type (-preparetest 3).
+pub static COMPUTE_QUEUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn list_type() -> D3D12_COMMAND_LIST_TYPE {
+    if COMPUTE_QUEUE.load(std::sync::atomic::Ordering::Relaxed) {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// Every state a shader or a copy reads a buffer in, of those the type of the lists knows.
+fn read_state() -> D3D12_RESOURCE_STATES {
+    if COMPUTE_QUEUE.load(std::sync::atomic::Ordering::Relaxed) {
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+            | D3D12_RESOURCE_STATE_COPY_SOURCE
+    } else {
+        D3D12_RESOURCE_STATE_GENERIC_READ
     }
 }
 
@@ -824,6 +839,19 @@ impl<'a> Commands<'a> {
     pub fn write_barrier(&self, buffer: BufferRef<'_>) {
         // SAFETY: the barrier is used during the call, while the buffer is borrowed.
         unsafe { self.list.ResourceBarrier(&[write_barrier(buffer)]) };
+    }
+
+    /// Experiment: a barrier for every buffer.
+    pub fn write_barrier_all(&self) {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: a barrier without a resource.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
 
     /// The same for two buffers, as one command.
@@ -1021,11 +1049,8 @@ impl OwnedDevice {
 impl Device<'_> {
     /// A direct queue: the queue of a decoder that is given none.
     pub fn create_queue(&self) -> Result<CommandQueue, Error> {
-        let desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-            ..Default::default()
-        };
+        let desc =
+            D3D12_COMMAND_QUEUE_DESC { Type: list_type(), Flags: D3D12_COMMAND_QUEUE_FLAG_NONE, ..Default::default() };
         // SAFETY: a valid description.
         let queue = unsafe { self.device.CreateCommandQueue::<ID3D12CommandQueue>(&desc) };
         Ok(CommandQueue { queue: queue.map_err(failed("CreateCommandQueue"))? })
@@ -1034,8 +1059,7 @@ impl Device<'_> {
     /// The memory of the commands of one frame in flight.
     pub fn create_command_allocator(&self) -> Result<CommandAllocator, Error> {
         // SAFETY: a plain call on a live device.
-        let allocator =
-            unsafe { self.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        let allocator = unsafe { self.device.CreateCommandAllocator::<ID3D12CommandAllocator>(list_type()) };
         Ok(CommandAllocator { allocator: allocator.map_err(failed("CreateCommandAllocator"))? })
     }
 
@@ -1051,12 +1075,7 @@ impl Device<'_> {
     pub fn create_command_list(&self, allocator: &CommandAllocator) -> Result<CommandList, Error> {
         // SAFETY: a plain call on a live device with a live allocator.
         let list = unsafe {
-            self.device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator.allocator,
-                None,
-            )
+            self.device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, list_type(), &allocator.allocator, None)
         };
         Ok(CommandList { list: list.map_err(failed("CreateCommandList"))? })
     }

@@ -894,7 +894,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             (*data).flags[0] = c_int::from((*cm).seq_params.enable_intra_edge_filter);
             let knock = super::step_time::KNOCK.load(std::sync::atomic::Ordering::Relaxed);
-            (*data).flags[1] = knock;
+            (*data).flags[1] = if knock >= 20 { 0 } else { knock };
             (*data).flags[2] = 0;
             (*data).flags[3] = 0;
             (*data).planes = plane_words(&*td.frame_buffer);
@@ -1016,8 +1016,16 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     }
 
                     assert!(count != 0 || wi_count != 0, "a wavefront iteration has blocks");
-                    if knock != 7 || it == td.intra_iters {
-                        commands.write_barrier(frame_buffers);
+                    // 7: no barrier; 20: one for every buffer; 21: two in a row; 22: one for another buffer.
+                    match knock {
+                        7 if it != td.intra_iters => {}
+                        20 => commands.write_barrier_all(),
+                        21 => {
+                            commands.write_barrier(frame_buffers);
+                            commands.write_barrier(frame_buffers);
+                        }
+                        22 if it != td.intra_iters => commands.write_barrier(residuals),
+                        _ => commands.write_barrier(frame_buffers),
                     }
                     td.intra_stats[1] += 1;
                     // Behind the step's barrier: its timestamp, and what it dispatched.

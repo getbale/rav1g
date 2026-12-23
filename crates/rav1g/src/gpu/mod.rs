@@ -43,6 +43,11 @@ pub use d3d12::{
     create_hardware_device,
 };
 
+/// Experiment: the queues and lists made from now on are of the compute type.
+pub(crate) fn use_compute_queue() {
+    d3d12::COMPUTE_QUEUE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Who reads and writes a buffer. The numbers are the `MemoryType` of the C++ host.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]

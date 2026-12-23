@@ -238,7 +238,7 @@ int Decoders::DecodeLoop() {
           arg = task->erase(arg);
         }
         if (test) {
-          prepare_test = value == "1" ? 1 : value == "2" ? 2 : 0;
+          prepare_test = value == "1" ? 1 : value == "2" ? 2 : value == "3" ? 3 : 0;
         } else {
           has_prepare = true;
           prepare_list = value;

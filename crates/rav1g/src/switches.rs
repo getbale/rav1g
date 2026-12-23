@@ -89,7 +89,7 @@ pub fn set_poison_buffers(level: Poison) {
 /// the first dispatch that takes it. The output must be the same: a state used before it exists would
 /// remove the device.
 pub fn set_pipeline_prepare_test(mode: u32) {
-    crate::host::av1_set_pipeline_prepare_test(mode.min(2) as c_int)
+    crate::host::av1_set_pipeline_prepare_test(mode.min(3) as c_int)
 }
 
 /// The test of a bug in the decoder (docs/phase2-rav1d.md, "Panics"; `-panictest`): every decoder panics

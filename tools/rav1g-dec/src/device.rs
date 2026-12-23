@@ -189,8 +189,10 @@ pub fn create(globals: &Globals) -> Option<Device> {
                 "not reported"
             }
         );
+        // Experiment: RAV1G_COMPUTE_QUEUE=1 with -preparetest 3.
+        let compute = std::env::var_os("RAV1G_COMPUTE_QUEUE").is_some();
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Type: if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT },
             Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
             ..Default::default()
         };

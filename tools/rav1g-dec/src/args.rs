@@ -658,7 +658,7 @@ pub fn parse_args(args: &[String], task: &mut Task, mut globals: Option<&mut Glo
                     "-preparetest" => {
                         let mode = value()?;
                         globals.prepare_test = match mode.as_str() {
-                            "0" | "1" | "2" => mode.parse().unwrap_or(0),
+                            "0" | "1" | "2" | "3" => mode.parse().unwrap_or(0),
                             _ => return Err(format!("-preparetest {mode}: 0, 1 or 2")),
                         };
                     }
