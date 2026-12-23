@@ -212,10 +212,16 @@ impl State {
         self.skipped_shown = 0;
     }
 
-    /// Keeps what failed, if nothing has failed before in this decode call. A sequence that needs another
-    /// decoder comes before any other failure: it is the one the caller acts on.
+    /// Keeps the first failure of the decode call. A sequence that needs another decoder, or that no decoder
+    /// of this library decodes, comes before the frames and OBUs that were lost in front of it: it is what
+    /// the caller acts on.
     fn fail(&mut self, code: sys::aom_codec_err_t, detail: impl Into<String>) {
-        if self.failure.is_none() || code == sys::AOM_CODEC_NEEDS_RECONFIGURE {
+        let rank = |code| match code {
+            sys::AOM_CODEC_NEEDS_RECONFIGURE => 2,
+            sys::AOM_CODEC_UNSUP_BITSTREAM => 1,
+            _ => 0,
+        };
+        if self.failure.as_ref().is_none_or(|earlier| rank(code) > rank(earlier.code)) {
             self.failure = Some(Failure { code, detail: detail.into() });
         }
     }
@@ -2056,7 +2062,8 @@ mod tests {
     }
 
     /// A format the stages do not have is refused as that, also when the decoder was created for less: one
-    /// that is created again for the stream would not decode it either.
+    /// that is created again for the stream would not decode it either. And also when an OBU in front of the
+    /// sequence header, in the same call, is lost: the caller acts on the sequence.
     #[test]
     fn a_sequence_the_stages_have_no_format_for_is_refused() {
         // high_bitdepth, twelve_bit with it in profile 2, mono_chrome but in profile 1, no colour
@@ -2080,18 +2087,21 @@ mod tests {
             (dec.max_width, dec.max_height, dec.max_bitdepth) = (128, 128, max_bitdepth);
             let dec = &raw mut *dec;
             for (what, profile, color_config, in_8_bits, decoded) in &cases {
-                let unit = sequence_unit(*profile, color_config);
-                let mut detail = std::ptr::null();
-                // SAFETY: an empty decoder, whose parser meets no frame; the parser is released before it.
-                let status = unsafe {
-                    rav1g_rav1d_decode(dec, unit.as_ptr(), unit.len(), std::ptr::null_mut(), 0, 0, &mut detail)
-                };
-                let expected = match (decoded, *in_8_bits || max_bitdepth > 8) {
-                    (false, _) => sys::AOM_CODEC_UNSUP_BITSTREAM,
-                    (true, false) => sys::AOM_CODEC_NEEDS_RECONFIGURE,
-                    (true, true) => sys::AOM_CODEC_OK,
-                };
-                assert_eq!(status, expected, "{what}, a decoder for {max_bitdepth} bits");
+                // Metadata of the content light level (AV1 5.8.3) that ends behind its type.
+                for (in_front, taken) in [(&[][..], sys::AOM_CODEC_OK), (&[0x2a, 1, 1], sys::AOM_CODEC_CORRUPT_FRAME)] {
+                    let unit = [in_front, &sequence_unit(*profile, color_config)].concat();
+                    let mut detail = std::ptr::null();
+                    // SAFETY: an empty decoder, whose parser meets no frame; the parser is released before it.
+                    let status = unsafe {
+                        rav1g_rav1d_decode(dec, unit.as_ptr(), unit.len(), std::ptr::null_mut(), 0, 0, &mut detail)
+                    };
+                    let expected = match (decoded, *in_8_bits || max_bitdepth > 8) {
+                        (false, _) => sys::AOM_CODEC_UNSUP_BITSTREAM,
+                        (true, false) => sys::AOM_CODEC_NEEDS_RECONFIGURE,
+                        (true, true) => taken,
+                    };
+                    assert_eq!(status, expected, "{what} behind {in_front:x?}, a decoder for {max_bitdepth} bits");
+                }
             }
             // SAFETY: as above.
             unsafe { (*dec).rav1d = None };
