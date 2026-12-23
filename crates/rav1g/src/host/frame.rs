@@ -20,7 +20,7 @@ use std::ffi::{c_int, c_void};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 
-use super::blocks::{WAVE_COLUMN_RESET, WaveColumn, WaveEdges};
+use super::blocks::{WaveColumn, WaveEdges};
 use super::completion::start_completion_thread;
 use super::create::to_mib;
 use super::log::log;
@@ -546,7 +546,7 @@ fn wave_edges_for_frame(cm: &AV1_COMMON, td: &mut av1_frame_thread_data) -> bool
         {
             return false;
         }
-        store.columns.resize(columns, WAVE_COLUMN_RESET);
+        store.columns.resize(columns, WaveColumn::default());
         store.above.resize(columns, -1);
         store.above_end.resize(columns, 0);
     }
@@ -564,9 +564,10 @@ fn wave_edges_for_frame(cm: &AV1_COMMON, td: &mut av1_frame_thread_data) -> bool
     td.wave_columns = store.columns.as_mut_ptr();
     td.wave_above = store.above.as_mut_ptr();
     td.wave_above_end = store.above_end.as_mut_ptr();
-    // -poisonbuf: the edges hold what earlier frames left there, mostly plausible iterations. Filled
-    // again for every frame, an entry that is read without having been written by this frame is "no
-    // iteration" (the byte is negative) where the block there has one, and no decoded unit at all.
+    // -poisonbuf: the edges hold what earlier frames left there, mostly plausible iterations. Filled again for
+    // every frame, an entry that is read without having been written by this frame is one no block near it has:
+    // iteration 23129 for `WavePlane`, "no iteration" (the byte is negative) for the loops' arrays, where the
+    // block there has one, and no decoded unit at all.
     // SAFETY: the four vectors, over the part this frame uses.
     unsafe {
         poison_constants(td.wave_tiles.cast(), size_of::<WaveEdges>() * tiles);
@@ -1253,7 +1254,7 @@ pub(crate) unsafe fn setup_tile(
             // The edges of the tile's wavefront, with the rows above it in the part of its row of tiles:
             // tiles side by side have columns of their own there. Nothing of them is cleared.
             let edges = &mut *td.wave_tiles.add(tile_id as usize);
-            edges.start(tile.mi_col_start, tile.mi_col_end - tile.mi_col_start);
+            edges.start(tile.mi_col_start, tile.mi_col_end - tile.mi_col_start, tile.mi_row_end - tile.mi_row_start);
             let first = td.wave_cols * 3 / 2 * tile.tile_row as usize;
             for (plane, at) in edges.planes.iter_mut().zip([0, td.wave_cols]) {
                 plane.above = td.wave_columns.add(first + at);

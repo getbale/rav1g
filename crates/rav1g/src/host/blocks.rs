@@ -313,60 +313,157 @@ const NO_ITERATION: c_int = -1;
 /// as in a grid that was cleared for the frame), and the blocks of a tile decoded in an order in which a
 /// block comes behind every block above it and every block to its left:
 ///
-/// - `above[c]` has `G` at the lowest decoded unit of column `c`, and the row below that unit
-///   ([`WaveColumn`]);
-/// - `rows[r & 31]` has, for the rows of the superblock row that is being decoded, `G` at the rightmost
-///   decoded unit of row `r`, `G` at the unit above that one (the unit above and to the left of the block
-///   that comes next in row `r`, if `r` is that block's first row), and the column to the right of the
-///   rightmost decoded unit ([`WaveRow`]).
+/// - `columns[c]` has `G` at the lowest decoded unit of column `c`;
+/// - `left[r & 31]` and `corner[r & 31]` have, for the rows of the superblock row that is being decoded, `G`
+///   at the rightmost decoded unit of row `r`, and `G` at the unit above that one: the unit above and to the
+///   left of the block that comes next in row `r`, if `r` is that block's first row.
 ///
 /// Every block of the tile is entered when it is decoded, while the tile is not idle ([`WaveEdges`]): a
-/// transform block with its iteration ([`WavePlane::commit`]), a block without one as "no iteration"
-/// ([`WavePlane::pass`]). The units above a block (over its width), to its left (over its height) and at
-/// its corner are decoded whenever the block may read them, so their entries were written by the blocks
-/// that lie there in this frame. The units further to the right in the row above, and further down in the
-/// column to the left, are read on the word of `has_top_right` and `has_bottom_left`, which for an
-/// inter-intra block are asked with the size of its residual transform and can name units that are not
-/// decoded yet (a cleared grid has "no iteration" there). For those the ends say whether the unit is the
-/// decoded one: an end of an earlier superblock row or of a block further up names another row or column,
-/// and the ends of earlier frames are cleared when the tile wakes ([`WaveEdges::reset`]), before it reads
-/// any. So nothing has to be cleared between frames.
+/// transform block with its iteration, a block without one as "no iteration" ([`WavePlane::commit`],
+/// [`WavePlane::pass`]). A block only asks about units that are decoded: those above it over its width, those
+/// to its left over its height and its corner whenever it may read them, those further to the right in the row
+/// above and further down in the column to the left where `has_top_right` and `has_bottom_left` say so. Each of
+/// them is the lowest decoded unit of its column, or the rightmost one of its row, because no block comes in
+/// front of one above it or to its left. (An inter-intra block is asked with the size of its residual transform,
+/// which can name units that are not decoded. Its modes, DC, vertical, horizontal and smooth, read none of
+/// those.) So the entries that are read were written in this frame, and nothing has to be cleared between
+/// frames: only when the tile wakes ([`WaveEdges::reset`]).
 ///
-/// An entry holds the iteration and the end together, so that a transform block writes one entry per
-/// column and one per row: [`wavefront_iteration_edges`] was half of the CPU time of a heavy key frame's
-/// block lists when they were four arrays, and the ends carried a stamp of the frame in place of the
-/// clear (docs/phase2-rav1d.md, "The block lists on the CPU").
+/// Sized for the CPU's cache and for eight entries in a register: a transform block takes the highest iteration
+/// of up to 32 units around it, which was half of the CPU time of a heavy key frame's block lists when the units
+/// were read one by one (docs/phase2-rav1d.md, "The block lists on the CPU" and "Eight units at a time").
 #[repr(C)]
 pub struct WavePlane {
-    /// By the column of the plane in the frame; valid for the columns of the tile, and for those of a
-    /// block that reaches past the right edge of the frame.
+    /// The memory of the row above, as the host hands it out: by the column of the plane in the frame.
     pub above: *mut WaveColumn,
-    pub rows: [WaveRow; WAVE_ROWS],
+    /// The entry of column `c` is `columns + c`, two bytes. The tile's entries begin at the 8 bytes of its first
+    /// column: a load or store of eight entries at any column of the tile ends in front of the next tile's (a tile
+    /// that is not the last of its row has 8 columns of chroma at least), and behind the last one there are the
+    /// columns of a block that reaches past the edge of the frame.
+    pub columns: *mut u16,
+    /// By row of the superblock row, with room for a load of eight entries at the last one: the entry of the
+    /// rightmost decoded unit, and the one of the unit above that.
+    pub left: [u16; WAVE_ROWS + 8],
+    pub corner: [u16; WAVE_ROWS + 8],
 }
 
-/// A column of [`WavePlane::above`]: the iteration at its lowest decoded unit, and the row below that unit.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WaveColumn {
-    pub iter: c_int,
-    pub end: c_int,
+/// The memory of a column in [`WavePlane::above`]: four entries, so that a tile's entries, two bytes a column from
+/// the memory of its first column on, leave room for a load of eight behind them ([`WavePlane::columns`]).
+pub type WaveColumn = [u16; 4];
+
+/// An entry of the edges is 0xFFFE less the iteration, so that "no iteration" (-1) is 0xFFFF, the highest iteration
+/// is the lowest entry, and `phminposuw` finds it among eight. A tile whose chains may be longer than that
+/// ([`longest_chain`]) takes the loops of [`push_block`].
+const NO_ENTRY: u16 = u16::MAX;
+
+#[inline(always)]
+fn wave_entry(iter: c_int) -> u16 {
+    (0xFFFE - iter) as u16
 }
 
-/// A row of [`WavePlane::rows`]: the iteration at its rightmost decoded unit (`left`), the iteration at the
-/// unit above that one (`corner`), and the column to the right of the rightmost decoded unit.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WaveRow {
-    pub left: c_int,
-    pub corner: c_int,
-    pub end: c_int,
-    pub unused: c_int,
+#[inline(always)]
+fn wave_iteration(entry: u16) -> c_int {
+    0xFFFE - c_int::from(entry)
 }
 
-/// What [`WaveEdges::reset`] makes of an entry, and what a host may fill a new one with: no iteration,
-/// and an end no unit has.
-pub const WAVE_COLUMN_RESET: WaveColumn = WaveColumn { iter: NO_ITERATION, end: -1 };
-pub const WAVE_ROW_RESET: WaveRow = WaveRow { left: NO_ITERATION, corner: NO_ITERATION, end: -1, unused: 0 };
+/// At most this many blocks of a tile of `cols` x `rows` units of luma wait for one another in a row.
+///
+/// A block waits for blocks to its left (and below that, as far as they are decoded) and above it, as far to the right
+/// as it is wide. So a chain goes from superblock to superblock to the right, down, or down and one to the left: through
+/// `columns + 2 * (rows - 1)` of them at most. In a square of the partition tree it passes the quarters in their
+/// order, each at most once, and of the lower left one only what comes behind its top right corner: nothing else there
+/// reads the upper right quarter. With A(n) for the longest chain in a square of 2^n units and B(n) for the longest
+/// that starts at its top right corner that is A(n) <= 3 A(n - 1) + B(n - 1) and B(n) <= 2 B(n - 1) + A(n - 1), from
+/// A(0) = B(0) = 1: 725 in a superblock of 128x128. (One of 64x64 has 200, which is less for the same tile. Transform
+/// blocks in raster order inside a block, 4x4 of them at most, stay below both.) Chroma waits for its neighbours and for
+/// the luma under it: one superblock more. Random partitions reach a quarter of this.
+///
+/// 45675 for 3840x2160 and 48575 for 4096x2304, the largest tile the specification allows (AV1 5.9.15).
+const fn longest_chain(cols: c_int, rows: c_int) -> c_int {
+    let (cols, rows) = ((cols + 31) >> 5, (rows + 31) >> 5);
+    (cols + 2 * rows - 1).saturating_mul(725)
+}
+
+/// Load at `8 - n`: 0 for the first `n` entries, all ones for the others.
+static ENTRY_MASK: [u16; 16] = [0, 0, 0, 0, 0, 0, 0, 0, !0, !0, !0, !0, !0, !0, !0, !0];
+
+/// Eight entries whose lowest is the lowest of the `count` entries from `first` on.
+///
+/// # Safety
+/// `first` is valid for reading `count` entries rounded up to eight, and eight at least.
+#[inline(always)]
+unsafe fn lowest(first: *const u16, count: c_int) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller's contract; SSE2.
+    unsafe {
+        let count = count as usize;
+        let load = |at: usize, n: usize| {
+            _mm_or_si128(_mm_loadu_si128(first.add(at).cast()), _mm_loadu_si128(ENTRY_MASK.as_ptr().add(8 - n).cast()))
+        };
+        let mut all = load(0, count.min(8));
+        let mut at = 8;
+        while at < count {
+            all = _mm_subs_epu16(all, _mm_subs_epu16(all, load(at, (count - at).min(8))));
+            at += 8;
+        }
+        all
+    }
+}
+
+/// `count` entries from `first` on become `value`.
+///
+/// # Safety
+/// `first` is valid for writing `count` entries. `count` is a block's width or height in units: a power of two, 32 at
+/// most (every other number writes 32 entries).
+#[inline(always)]
+unsafe fn fill_entries(first: *mut u16, count: usize, value: u16) {
+    debug_assert!(count.is_power_of_two() && count <= WAVE_ROWS);
+    // SAFETY: the caller's contract.
+    unsafe {
+        match count {
+            1 => first.write(value),
+            2 => first.cast::<u32>().write_unaligned(u32::from(value) * 0x0001_0001),
+            4 => first.cast::<u64>().write_unaligned(u64::from(value) * 0x0001_0001_0001_0001),
+            8 => first.cast::<[u16; 8]>().write_unaligned([value; 8]),
+            16 => first.cast::<[u16; 16]>().write_unaligned([value; 16]),
+            _ => first.cast::<[u16; 32]>().write_unaligned([value; 32]),
+        }
+    }
+}
+
+impl WavePlane {
+    /// A block of `w` x `h` units at `col`, `row` of the plane is decoded: its entry at the lowest unit of its columns
+    /// and at the rightmost unit of its rows ([`NO_ENTRY`]: it is none of the wavefront).
+    ///
+    /// # Safety
+    /// `columns` is valid for the columns of the block; a block lies at a multiple of its height in its superblock.
+    #[inline(always)]
+    unsafe fn commit(&mut self, col: c_int, row: c_int, w: c_int, h: c_int, entry: u16) {
+        let (first, w, h) = (row as usize & WAVE_ROW_MASK, w as usize, h as usize);
+        debug_assert!(first + h <= WAVE_ROWS);
+        // SAFETY: the caller's contract.
+        unsafe {
+            let above = self.columns.offset(col as isize);
+            // What was above the block's right column is above and to the left of the block that follows
+            // in the block's first row; in its other rows that unit is one of the block's own.
+            let above_right = *above.add(w - 1);
+            fill_entries(above, w, entry);
+            fill_entries(self.left.as_mut_ptr().add(first), h, entry);
+            fill_entries(self.corner.as_mut_ptr().add(first), h, entry);
+            *self.corner.as_mut_ptr().add(first) = above_right;
+        }
+    }
+
+    /// [`Self::commit`] of a block that is none of the wavefront.
+    ///
+    /// # Safety
+    /// As for [`Self::commit`].
+    #[inline(always)]
+    unsafe fn pass(&mut self, col: c_int, row: c_int, w: c_int, h: c_int) {
+        // SAFETY: the caller's contract.
+        unsafe { self.commit(col, row, w, h, NO_ENTRY) };
+    }
+}
 
 /// `count` values from `first` on become `value`. The counts of a block are powers of two; the small ones,
 /// which most blocks have, are a store or two here and not a call.
@@ -387,65 +484,6 @@ unsafe fn fill<T: Copy>(first: *mut T, count: usize, value: T) {
                     first.add(at).write(value);
                 }
             }
-        }
-    }
-}
-
-impl WavePlane {
-    /// A transform block of `w` x `h` units at `col`, `row` of the plane is decoded, with its iteration:
-    /// the iteration at the lowest unit of its columns and at the rightmost unit of its rows, and where the
-    /// decoded units of its columns and rows end now.
-    ///
-    /// # Safety
-    /// `above` is valid for the columns of the block.
-    #[inline(always)]
-    unsafe fn commit(&mut self, col: c_int, row: c_int, w: c_int, h: c_int, iter: c_int) {
-        let (first, w, h) = (row as usize & WAVE_ROW_MASK, w as usize, h as usize);
-        // SAFETY: the caller's contract, and the rows of the block when they do not wrap.
-        unsafe {
-            let above = self.above.offset(col as isize);
-            // What was above the block's right column is above and to the left of the block that follows
-            // in the block's first row; in its other rows that unit is one of the block's own.
-            let above_right = (*above.add(w - 1)).iter;
-            fill(above, w, WaveColumn { iter, end: row + h as c_int });
-            let entry = WaveRow { left: iter, corner: iter, end: col + w as c_int, unused: 0 };
-            if first + h <= WAVE_ROWS {
-                // A block lies at a multiple of its height: its rows do not wrap.
-                fill(self.rows.as_mut_ptr().add(first), h, entry);
-            } else {
-                for it in 0..h {
-                    self.rows[(first + it) & WAVE_ROW_MASK] = entry;
-                }
-            }
-            self.rows[first].corner = above_right;
-        }
-    }
-
-    /// A block of `w` x `h` units at `col`, `row` of the plane that is none of the wavefront is decoded
-    /// (an inter block, a palette block): [`NO_ITERATION`] at the lowest unit of its columns and at the
-    /// rightmost unit of its rows. Where the decoded units end is left as it was: the ends are asked only
-    /// about units that may not be decoded, which read as "no iteration" as well, and an end that an
-    /// earlier transform block left names a unit further up or further left than the one that is asked
-    /// for, or the entry it is asked about holds this block's "no iteration" by now.
-    ///
-    /// # Safety
-    /// `above` is valid for the columns of the block.
-    #[inline(always)]
-    unsafe fn pass(&mut self, col: c_int, row: c_int, w: c_int, h: c_int) {
-        let (first, w, h) = (row as usize & WAVE_ROW_MASK, w as usize, h as usize);
-        // SAFETY: the caller's contract, and the rows of the block when they do not wrap.
-        unsafe {
-            let above = self.above.offset(col as isize);
-            let above_right = (*above.add(w - 1)).iter;
-            for it in 0..w {
-                (*above.add(it)).iter = NO_ITERATION;
-            }
-            for it in 0..h {
-                let entry = &mut self.rows[(first + it) & WAVE_ROW_MASK];
-                entry.left = NO_ITERATION;
-                entry.corner = NO_ITERATION;
-            }
-            self.rows[first].corner = above_right;
         }
     }
 }
@@ -577,8 +615,8 @@ impl LegacyWavePlane {
 #[repr(C)]
 pub struct WaveEdges {
     pub planes: [WavePlane; 2],
-    /// The paths that take the loops of [`push_block`] (the intra step timing, `intra_push_loops`): the
-    /// edges as they were before [`WavePlane`].
+    /// The tiles that take the loops of [`push_block`] (intra block copy, [`WaveEdges::entries_fit`] 0, the
+    /// intra step timing, `intra_push_loops`): the edges as they were before [`WavePlane`].
     pub legacy: [LegacyWavePlane; 2],
     /// Not 0: the edges are not kept (see above); what they hold is not read.
     pub idle: c_int,
@@ -589,11 +627,16 @@ pub struct WaveEdges {
     /// The columns of the tile in luma: the first, and how many.
     pub first_col: c_int,
     pub cols: c_int,
+    /// Not 0: the transform blocks go through [`intra_block_edges`]. The processor has SSE4.1, and no chain of
+    /// blocks of the tile is longer than an entry of [`WavePlane`] can say ([`longest_chain`]).
+    pub entries_fit: c_int,
 }
 
 impl WaveEdges {
-    /// A tile starts: idle. `first_col` and `cols` are its columns in 4x4 units of luma.
-    pub fn start(&mut self, first_col: c_int, cols: c_int) {
+    /// A tile starts: idle. `first_col` and `cols` are its columns in 4x4 units of luma, `rows` its rows.
+    pub fn start(&mut self, first_col: c_int, cols: c_int, rows: c_int) {
+        let fits = longest_chain(cols, rows) < c_int::from(NO_ENTRY - 1);
+        self.entries_fit = c_int::from(fits && std::arch::is_x86_feature_detected!("sse4.1"));
         self.idle = 1;
         self.sb_row = -1;
         self.last_wave_sb_row = -2;
@@ -639,10 +682,12 @@ impl WaveEdges {
             let end = (self.first_col + self.cols + shift) >> shift;
             // SAFETY: the caller's contract.
             unsafe {
-                std::slice::from_raw_parts_mut(plane.above.offset(first as isize), (end - first) as usize)
-                    .fill(WAVE_COLUMN_RESET);
+                let own = plane.above.offset(first as isize).cast::<u16>();
+                std::slice::from_raw_parts_mut(own, (end - first) as usize).fill(NO_ENTRY);
+                plane.columns = own.wrapping_offset(-(first as isize));
             }
-            plane.rows = [WAVE_ROW_RESET; WAVE_ROWS];
+            plane.left = [NO_ENTRY; WAVE_ROWS + 8];
+            plane.corner = [NO_ENTRY; WAVE_ROWS + 8];
         }
         for (plane, shift) in self.legacy.iter_mut().zip([0, 1]) {
             let first = self.first_col >> shift;
@@ -779,7 +824,12 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
         // [`WaveEdges::planes`], unless the tile has the intra step timing or the frame `intra_push_loops`
         // (the reference of rav1g-parse-check): then the loops below and [`WaveEdges::legacy`]. The same for
         // all blocks of a tile.
-        let fast_txbs = tile.perf_steps.is_null() && td.intra_push_loops == 0;
+        // The same for a frame with intra block copy, whose blocks wait for all the tile has decoded: the chain of
+        // such a frame may be longer than an entry of the edges can say.
+        let fast_txbs = tile.perf_steps.is_null()
+            && td.intra_push_loops == 0
+            && (*cm).allow_intrabc == 0
+            && wave.as_ref().is_some_and(|edges| edges.entries_fit != 0);
 
         // The grid has the entries of the records (`mi_grid_record_in_chunks`). A parse without a grid (the GPU
         // builds it, `-parseopt gpugrid`) gives the block's record by itself.
@@ -1163,7 +1213,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                 let (luma, legacy) = (&edges.planes[0], &edges.legacy[0]);
                 let left = |row: c_int| {
                     if fast_txbs {
-                        luma.rows[row as usize & WAVE_ROW_MASK].left
+                        wave_iteration(luma.left[row as usize & WAVE_ROW_MASK])
                     } else {
                         legacy.rows[row as usize & WAVE_ROW_MASK][LEFT]
                     }
@@ -1180,7 +1230,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                 if mi_row > first_row {
                     for col in mi_col..end_col {
                         luma_under = luma_under.max(if fast_txbs {
-                            (*luma.above.offset(col as isize)).iter
+                            wave_iteration(*luma.columns.offset(col as isize))
                         } else {
                             *legacy.above.offset(col as isize)
                         });
@@ -1188,7 +1238,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                 }
                 if mi_col > first_col && mi_row > first_row {
                     luma_under = luma_under.max(if fast_txbs {
-                        luma.rows[mi_row as usize & WAVE_ROW_MASK].corner
+                        wave_iteration(luma.corner[mi_row as usize & WAVE_ROW_MASK])
                     } else {
                         legacy.rows[mi_row as usize & WAVE_ROW_MASK][CORNER]
                     });
@@ -1200,7 +1250,6 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                     bsize_uv,
                     bw_log,
                     bh_log,
-                    is_intrabc,
                     is_inter_intra,
                     interintra_mode,
                     tx_sizes,
@@ -1712,72 +1761,6 @@ unsafe fn wavefront_iteration(
     }
 }
 
-/// [`wavefront_iteration`] with the iterations of the neighbours at the edges of the tile instead of in
-/// the wavefront grid: the transform block of `plane` at `col`, `row` of the plane takes its iteration
-/// from the units the grid version reads (the row above from the unit above and to the left, if
-/// `above_left`, to `above_available` units; `left_available` units of the column to the left; `other`),
-/// and is entered at the edges with it.
-///
-/// # Safety
-/// `edges` are the edges of the block's tile in the plane, with every block the tile has decoded; the
-/// units over the block's width in the row above are decoded if `above_available` is not 0, the ones over
-/// its height in the column to its left if `left_available` is not 0, and the corner if `above_left`.
-#[expect(clippy::too_many_arguments, reason = "the arguments of wavefront_iteration, and where the block is")]
-#[inline(always)]
-unsafe fn wavefront_iteration_edges(
-    plane: &IntraPlane,
-    edges: &mut WavePlane,
-    col: c_int,
-    row: c_int,
-    above_left: c_int,
-    above_available: c_int,
-    left_available: c_int,
-    other: c_int,
-    last_iter: c_int,
-    max_iter: c_int,
-) -> c_int {
-    let (w, h) = (1 << plane.txw, 1 << plane.txh);
-    // SAFETY: the caller's contract: the columns read are columns of the tile.
-    unsafe {
-        let above = edges.above.offset(col as isize);
-        let mut iter = other;
-        // (The grid version reads the row above from the corner to the last unit that counts: for a
-        // chroma block outside the frame, whose count is below 0, not even the corner.)
-        if above_left != 0 && above_available >= 0 {
-            iter = iter.max(edges.rows[row as usize & WAVE_ROW_MASK].corner);
-        }
-        // Over the width of the block the row above is decoded; further to the right a unit counts if it
-        // is the decoded one of its column.
-        for it in 0..above_available.min(w) {
-            iter = iter.max((*above.offset(it as isize)).iter);
-        }
-        for it in w..above_available {
-            let column = *above.offset(it as isize);
-            if column.end == row {
-                iter = iter.max(column.iter);
-            }
-        }
-        // The same for the column to the left, over the height of the block and further down. (The
-        // counts are below 0 for a chroma block outside the frame: nothing is read then.)
-        for it in 0..left_available.min(h) {
-            iter = iter.max(edges.rows[(row + it) as usize & WAVE_ROW_MASK].left);
-        }
-        for it in h..left_available {
-            let entry = edges.rows[(row + it) as usize & WAVE_ROW_MASK];
-            if entry.end == col {
-                iter = iter.max(entry.left);
-            }
-        }
-        iter = iter.max(NO_ITERATION) + 1;
-        if plane.is_intrabc {
-            iter = last_iter + 1;
-        }
-        iter = iter.min(max_iter);
-        edges.commit(col, row, w, h, iter);
-        iter
-    }
-}
-
 /// What [`av1_mi_push_block`] has worked out of an intra block (or the intra part of an inter-intra
 /// block) for [`intra_block_edges`].
 struct IntraBlock {
@@ -1785,7 +1768,6 @@ struct IntraBlock {
     bsize_uv: u8,
     bw_log: c_int,
     bh_log: c_int,
-    is_intrabc: bool,
     is_inter_intra: bool,
     interintra_mode: u32,
     tx_sizes: [u8; 2],
@@ -1813,6 +1795,7 @@ struct IntraBlock {
 /// index list has room for an entry for each transform block.
 #[expect(clippy::too_many_arguments, reason = "what push_block has worked out of the block")]
 #[inline(never)]
+#[target_feature(enable = "sse4.1")]
 unsafe fn intra_block_edges(
     cm: *mut AV1_COMMON,
     xd: &MACROBLOCKD,
@@ -1827,32 +1810,249 @@ unsafe fn intra_block_edges(
     let mi_col = i32::from(mi.mi_col);
     // SAFETY: the caller's contract.
     unsafe {
-        let mut luma_under = b.luma_under;
+        let mut luma_under = wave_entry(b.luma_under);
         if !b.y_use_palette {
-            let highest = intra_plane_edges::<false>(cm, xd, mi, td, tile, &mut edges.planes[0], map, b, NO_ITERATION);
-            luma_under = luma_under.max(highest);
+            let highest = intra_plane::<false>(cm, xd, mi, td, tile, &mut edges.planes[0], map, b, NO_ENTRY);
+            luma_under = luma_under.min(highest);
         } else {
             // The luma of a palette block is not of the wavefront.
             edges.planes[0].pass(mi_col, mi_row, 1 << b.bw_log, 1 << b.bh_log);
         }
-        let bw_log_uv = (b.bw_log - 1).max(0);
-        let bh_log_uv = (b.bh_log - 1).max(0);
-        if !b.uv_use_palette && !b.is_chroma_ref {
-            intra_plane_edges::<true>(cm, xd, mi, td, tile, &mut edges.planes[1], map, b, luma_under);
-        } else if !b.is_chroma_ref {
+        if b.is_chroma_ref {
+            return;
+        }
+        if !b.uv_use_palette {
+            intra_plane::<true>(cm, xd, mi, td, tile, &mut edges.planes[1], map, b, luma_under);
+        } else {
             // The chroma of a palette block.
+            let (bw_log_uv, bh_log_uv) = ((b.bw_log - 1).max(0), (b.bh_log - 1).max(0));
             edges.planes[1].pass(mi_col >> 1, mi_row >> 1, 1 << bw_log_uv, 1 << bh_log_uv);
         }
     }
 }
 
-/// [`intra_block_edges`] for one plane: luma, or the chroma of 4:2:0 (`CHROMA`). `luma_under` is what a CFL
-/// block of chroma waits for besides its neighbours. Returns the highest iteration it gave.
+// What a mode reads of its neighbours (`IntraPlane::need`, `IntraPlane::edge_limits`), a bit each.
+const RULE_NEED_ABOVE: u16 = 1 << 0;
+const RULE_NEED_LEFT: u16 = 1 << 1;
+const RULE_NEED_RIGHT: u16 = 1 << 2;
+const RULE_NEED_BOT: u16 = 1 << 3;
+const RULE_CORNER: u16 = 1 << 4;
+const RULE_CLIPPED_CORNER: u16 = 1 << 5;
+/// The units of the row above it reads: the transform block's width, its height, or all there are.
+const RULE_ABOVE_W: u32 = 6;
+const RULE_ABOVE_H: u32 = 7;
+const RULE_ABOVE_ALL: u32 = 8;
+/// The same of the column to the left: height, width, all.
+const RULE_LEFT_H: u32 = 9;
+const RULE_LEFT_W: u32 = 10;
+const RULE_LEFT_ALL: u32 = 11;
+const RULE_SINGLE_EDGE: u16 = 1 << 12;
+/// The row of filter intra, behind the 14 modes.
+const RULE_FILTER_INTRA: usize = 14 * 8;
+
+/// By mode and `(angle delta + 3) & 7`.
+static INTRA_RULES: [u16; 15 * 8] = intra_rules();
+
+const fn intra_rules() -> [u16; 15 * 8] {
+    let mut rules = [0u16; 15 * 8];
+    let mut at = 0;
+    while at < rules.len() {
+        let filter = at >= RULE_FILTER_INTRA;
+        let mode = if filter { 0 } else { at / 8 };
+        let delta = (at % 8) as i32 - 3;
+        let mut rule = 0;
+        if NEED_ABOVE_LUT >> mode & 1 != 0 {
+            rule |= RULE_NEED_ABOVE;
+        }
+        if NEED_LEFT_LUT >> mode & 1 != 0 {
+            rule |= RULE_NEED_LEFT;
+        }
+        if NEED_RIGHT_LUT >> mode & 1 != 0 {
+            rule |= RULE_NEED_RIGHT;
+        }
+        if NEED_BOT_LUT >> mode & 1 != 0 {
+            rule |= RULE_NEED_BOT;
+        }
+        if NEED_ABOVE_LEFT_LUT >> mode & 1 != 0 {
+            rule |= RULE_CORNER | RULE_CLIPPED_CORNER;
+        }
+        let all = 1 << RULE_ABOVE_ALL | 1 << RULE_LEFT_ALL;
+        if filter || mode > 8 {
+            rule |= all;
+        } else if mode == 0 {
+            rule = rule & !RULE_CORNER | all;
+        } else if mode <= 2 && delta == 0 {
+            rule &= !RULE_CORNER;
+            rule |= if mode == 1 { 1 << RULE_ABOVE_W } else { 1 << RULE_LEFT_H };
+        } else if delta <= 3 {
+            let flags = INTRA_MODE_SHADER_PARAMS[((mode - 1) * 7 + (delta + 3) as usize) * 4 + 2];
+            rule |= ((flags >> 4 & 1) as u16) << RULE_ABOVE_W | ((flags >> 5 & 1) as u16) << RULE_ABOVE_H;
+            rule |= ((flags >> 6 & 1) as u16) << RULE_LEFT_H | ((flags >> 7 & 1) as u16) << RULE_LEFT_W;
+            if flags >> 4 & 3 == 0 || flags >> 6 & 3 == 0 {
+                rule |= RULE_SINGLE_EDGE;
+            }
+        }
+        rules[at] = rule;
+        at += 1;
+    }
+    rules
+}
+
+/// `count` entries from `first` on become `value`, the others of the eight stay as they are.
+///
+/// # Safety
+/// `first` is valid for reading and writing `count` entries rounded up to eight.
+#[inline(always)]
+unsafe fn blend_entries(first: *mut u16, count: usize, value: std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller's contract; SSE2.
+    unsafe {
+        let mut at = 0;
+        loop {
+            let mask = _mm_loadu_si128(ENTRY_MASK.as_ptr().add(8 - (count - at).min(8)).cast());
+            let old = _mm_loadu_si128(first.add(at).cast());
+            _mm_storeu_si128(
+                first.add(at).cast(),
+                _mm_or_si128(_mm_and_si128(mask, old), _mm_andnot_si128(mask, value)),
+            );
+            at += 8;
+            if at >= count {
+                return;
+            }
+        }
+    }
+}
+
+/// [`intra_plane_edges`], with the way of its own for a block that is one transform block in the plane.
 ///
 /// # Safety
 /// As for [`intra_block_edges`].
 #[expect(clippy::too_many_arguments, reason = "the arguments of intra_block_edges, and the plane")]
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn intra_plane<const CHROMA: bool>(
+    cm: *mut AV1_COMMON,
+    xd: &MACROBLOCKD,
+    mi: &MB_MODE_INFO,
+    td: &av1_frame_thread_data,
+    tile: &mut av1_tile_data,
+    edges: &mut WavePlane,
+    map: *mut c_int,
+    b: &IntraBlock,
+    luma_under: u16,
+) -> u16 {
+    use std::arch::x86_64::{_mm_cvtsi128_si32, _mm_min_epu16, _mm_minpos_epu16, _mm_set1_epi16};
+    // SAFETY: the caller's contract.
+    unsafe {
+        let tx_size = b.tx_sizes[usize::from(CHROMA)];
+        let (txw, txh) = (TX_SIZE_WIDE_LOG2[tx_size as usize] - 2, TX_SIZE_HIGH_LOG2[tx_size as usize] - 2);
+        let (bw_log, bh_log) =
+            if CHROMA { ((b.bw_log - 1).max(0), (b.bh_log - 1).max(0)) } else { (b.bw_log, b.bh_log) };
+        if (txw ^ bw_log) | (txh ^ bh_log) | c_int::from(b.is_inter_intra) != 0 {
+            return intra_plane_edges::<CHROMA>(cm, xd, mi, td, tile, edges, map, b, luma_under);
+        }
+        let ss = c_int::from(CHROMA);
+        let (w, h) = (1 << txw, 1 << txh);
+        let mode = if CHROMA { mi.uv_mode } else { mi.mode } as usize;
+        let use_filter = !CHROMA && mi.flags & MB_MODE_INFO::USE_FILTER_INTRA != 0;
+        let rule = if use_filter {
+            INTRA_RULES[RULE_FILTER_INTRA]
+        } else {
+            INTRA_RULES[mode * 8 + ((mi.angle_delta[usize::from(CHROMA)] + 3) as usize & 7)]
+        };
+        let (have_top, have_left) = if CHROMA {
+            (xd.chroma_up_available != 0, xd.chroma_left_available != 0)
+        } else {
+            (xd.up_available != 0, xd.left_available != 0)
+        };
+        // From the block's right and bottom edge to the frame's, in units of the plane.
+        let to_right = (xd.mb_to_right_edge >> (3 + ss)) >> 2;
+        let to_bottom = (xd.mb_to_bottom_edge >> (3 + ss)) >> 2;
+        let (mi_row, mi_col) = (i32::from(mi.mi_row), i32::from(mi.mi_col));
+        // The units above the block that are decoded, and to the left: 0 or 1 for a mode that reads none.
+        let mut above = c_int::from(have_top) * if rule & RULE_NEED_ABOVE != 0 { w.min(w + to_right) } else { 1 };
+        let mut left = c_int::from(have_left) * if rule & RULE_NEED_LEFT != 0 { h.min(h + to_bottom) } else { 1 };
+        let mut corners = 0;
+        if rule & (RULE_NEED_RIGHT | RULE_NEED_BOT) != 0 {
+            let bsize = if CHROMA { b.bsize_uv } else { b.bsize };
+            if rule & RULE_SINGLE_EDGE != 0 {
+                tile.intra_single_edge = 1;
+            }
+            if rule & RULE_NEED_RIGHT != 0
+                && have_top
+                && mi_col + (w << ss) < xd.tile.mi_col_end
+                && has_top_right(cm, bsize, mi_row, mi_col, 1, 1, mi.partition, tx_size, 0, 0, ss, ss) != 0
+            {
+                corners = 1;
+                above += w.min(to_right);
+            }
+            if rule & RULE_NEED_BOT != 0
+                && have_left
+                && to_bottom > 0
+                && mi_row + (h << ss) < xd.tile.mi_row_end
+                && has_bottom_left(cm, bsize, mi_row, mi_col, 1, 1, mi.partition, tx_size, 0, 0, ss, ss) != 0
+            {
+                corners |= 2;
+                left += h.min(to_bottom);
+            }
+        }
+        // What it waits for (`IntraEdgeLimits::dependencies`).
+        let bit = |at: u32| c_int::from(rule >> at & 1);
+        let above_limit = (bit(RULE_ABOVE_W) << txw) + (bit(RULE_ABOVE_H) << txh) + (bit(RULE_ABOVE_ALL) << 20);
+        let left_limit = (bit(RULE_LEFT_H) << txh) + (bit(RULE_LEFT_W) << txw) + (bit(RULE_LEFT_ALL) << 20);
+        let wait_above = above.min(above_limit.max(c_int::from(left == 0)));
+        let wait_left = left.min(left_limit.max(c_int::from(above == 0)));
+        let (col, row) = (mi_col >> ss, mi_row >> ss);
+        let first = row as usize & WAVE_ROW_MASK;
+        let columns = edges.columns.offset(col as isize);
+        let around = _mm_min_epu16(lowest(columns, wait_above), lowest(edges.left.as_ptr().add(first), wait_left));
+        let mut entry = _mm_cvtsi128_si32(_mm_minpos_epu16(around)) as u16;
+        if CHROMA && mode == UV_CFL_PRED as usize {
+            entry = entry.min(luma_under);
+        }
+        // (An unavailable neighbour's corner is "no iteration" or not asked for.)
+        if have_top & have_left & (rule & RULE_CORNER != 0) {
+            entry = entry.min(*edges.corner.as_ptr().add(first));
+        }
+        entry = entry.wrapping_sub(1).max((0xFFFE - tile.gen_intra_max_iter).max(0) as u16);
+        // `WavePlane::commit`.
+        let value = _mm_set1_epi16(entry as i16);
+        let above_right = *columns.add(w as usize - 1);
+        blend_entries(columns, w as usize, value);
+        blend_entries(edges.left.as_mut_ptr().add(first), h as usize, value);
+        blend_entries(edges.corner.as_mut_ptr().add(first), h as usize, value);
+        *edges.corner.as_mut_ptr().add(first) = above_right;
+        let iter = wave_iteration(entry);
+        // The one entry of the grid that gen_pred_blocks.hlsl reads.
+        let stride = (if CHROMA { td.iter_grid_stride_uv } else { td.iter_grid_stride }) as isize;
+        let grid = if CHROMA { td.gen_intra_iter_uv } else { td.gen_intra_iter_y };
+        *grid.offset((col + w) as isize + (row as isize + 1) * stride) = iter;
+        if iter > tile.gen_intra_iter_set {
+            clear_iteration_lists(map, tile, iter);
+        }
+        let type_base = if use_filter { IntraBlockOffset } else { IntraBlockOffset - 1 - (txw + txh) };
+        let list = map.offset((iter * IntraTypeCount + type_base) as isize);
+        let index_ptr = tile.gen_index_ptr;
+        *tile.gen_indexes.offset(index_ptr as isize) = ((take(list, 1 + c_int::from(CHROMA)) << 2) | corners) as u32;
+        tile.gen_index_ptr = index_ptr + 1;
+        let iter_high = if CHROMA { &mut tile.gen_intra_iter_uv } else { &mut tile.gen_intra_iter_y };
+        *iter_high = (*iter_high).max(iter);
+        entry
+    }
+}
+
+/// [`intra_block_edges`] for one plane: luma, or the chroma of 4:2:0 (`CHROMA`). `luma_under` is what a CFL
+/// block of chroma waits for besides its neighbours. Returns the lowest entry (the highest iteration) it gave.
+///
+/// What does not differ between the transform blocks of the block is worked out once: the rule of the mode, and
+/// whether the samples right of the block's top right corner and below its bottom left one are decoded (the tables
+/// of `has_top_right` and `has_bottom_left`; inside the block it is the transform block's place that says).
+///
+/// # Safety
+/// As for [`intra_block_edges`].
+#[expect(clippy::too_many_arguments, reason = "the arguments of intra_block_edges, and the plane")]
+#[inline(never)]
+#[target_feature(enable = "sse4.1")]
 unsafe fn intra_plane_edges<const CHROMA: bool>(
     cm: *mut AV1_COMMON,
     xd: &MACROBLOCKD,
@@ -1862,172 +2062,186 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
     edges: &mut WavePlane,
     map: *mut c_int,
     b: &IntraBlock,
-    luma_under: c_int,
-) -> c_int {
+    luma_under: u16,
+) -> u16 {
+    use std::arch::x86_64::{_mm_cvtsi128_si32, _mm_min_epu16, _mm_minpos_epu16};
     let mi_row = i32::from(mi.mi_row);
     let mi_col = i32::from(mi.mi_col);
     let ss = c_int::from(CHROMA);
     // SAFETY: the caller's contract.
     unsafe {
-        // What the loops of push_block work out for the plane before its transform blocks.
         let (bw_log, bh_log) =
             if CHROMA { ((b.bw_log - 1).max(0), (b.bh_log - 1).max(0)) } else { (b.bw_log, b.bh_log) };
         let tx_size = b.tx_sizes[usize::from(CHROMA)];
-        let (txw, txh) = if CHROMA {
-            if b.is_intrabc || b.is_inter_intra {
-                (bw_log, bh_log)
-            } else {
-                (TX_SIZE_WIDE_LOG2[tx_size as usize] - 2, TX_SIZE_HIGH_LOG2[tx_size as usize] - 2)
-            }
-        } else if b.is_intrabc {
-            (bw_log.min(4), bh_log.min(4))
-        } else if b.is_inter_intra {
+        // The intra part of an inter-intra block is one unit of prediction.
+        let whole = b.is_inter_intra;
+        let (txw, txh) = if whole {
             (bw_log, bh_log)
         } else {
             (TX_SIZE_WIDE_LOG2[tx_size as usize] - 2, TX_SIZE_HIGH_LOG2[tx_size as usize] - 2)
         };
-        let (cnt_x, cnt_y, max_cnt_x, max_cnt_y) = if CHROMA {
-            (1 << (bw_log - txw - b.unit_x_log), 1 << (bh_log - txh - b.unit_y_log), c_int::MAX, c_int::MAX)
+        let (w, h) = (1 << txw, 1 << txh);
+        let (plane_bw, plane_bh) = (1 << bw_log, 1 << bh_log);
+        // The units of the plane the transform blocks begin in: luma has none outside the frame.
+        let (col_end, row_end) = if CHROMA {
+            (plane_bw, plane_bh)
         } else {
-            (
-                (1 << (bw_log - txw)) >> b.unit_x_log,
-                (1 << (bh_log - txh)) >> b.unit_y_log,
-                ((*cm).mi_cols - mi_col + (1 << txw) - 1) >> txw,
-                ((*cm).mi_rows - mi_row + (1 << txh) - 1) >> txh,
-            )
+            (plane_bw.min((*cm).mi_cols - mi_col), plane_bh.min((*cm).mi_rows - mi_row))
         };
+        let (unit_w, unit_h) = (plane_bw >> b.unit_x_log, plane_bh >> b.unit_y_log);
         let (plane_col, plane_row) = (mi_col >> ss, mi_row >> ss);
-        let stride = if CHROMA { td.iter_grid_stride_uv } else { td.iter_grid_stride };
-        let grid = if CHROMA { td.gen_intra_iter_uv } else { td.gen_intra_iter_y };
-        let plane = IntraPlane {
-            iter_grid: grid.offset((plane_col + plane_row * stride) as isize),
-            iter_grid_stride: stride,
-            mode: if b.is_inter_intra {
-                b.interintra_mode
-            } else if CHROMA {
-                u32::from(mi.uv_mode)
-            } else {
-                u32::from(mi.mode)
-            },
-            txw,
-            txh,
-            is_intrabc: b.is_intrabc,
-        };
-        let need_above = plane.need(NEED_ABOVE_LUT) && !b.is_intrabc;
-        let need_left = plane.need(NEED_LEFT_LUT) && !b.is_intrabc;
-        let need_right = plane.need(NEED_RIGHT_LUT);
-        let need_bot = plane.need(NEED_BOT_LUT);
+        let mode = if b.is_inter_intra {
+            b.interintra_mode
+        } else if CHROMA {
+            u32::from(mi.uv_mode)
+        } else {
+            u32::from(mi.mode)
+        } as usize;
         let use_filter = !CHROMA && mi.flags & MB_MODE_INFO::USE_FILTER_INTRA != 0;
-        let limits = plane.edge_limits(mi.angle_delta[usize::from(CHROMA)], use_filter, &mut tile.intra_single_edge);
+        let delta = mi.angle_delta[usize::from(CHROMA)];
+        let rule = if use_filter {
+            INTRA_RULES[RULE_FILTER_INTRA]
+        } else {
+            INTRA_RULES[mode * 8 + ((delta + 3) as usize & 7)]
+        };
+        if rule & RULE_SINGLE_EDGE != 0 {
+            tile.intra_single_edge = 1;
+        }
+        let bit = |at: u32| c_int::from(rule >> at & 1);
+        let above_limit = (bit(RULE_ABOVE_W) << txw) + (bit(RULE_ABOVE_H) << txh) + (bit(RULE_ABOVE_ALL) << 20);
+        let left_limit = (bit(RULE_LEFT_H) << txh) + (bit(RULE_LEFT_W) << txw) + (bit(RULE_LEFT_ALL) << 20);
         let type_base = if use_filter { IntraBlockOffset } else { IntraBlockOffset - 1 - (txw + txh) };
         // A CFL block also reads the luma under it.
-        let other = if CHROMA && plane.mode == UV_CFL_PRED as u32 { luma_under } else { NO_ITERATION };
+        let other = if CHROMA && mode == UV_CFL_PRED as usize { luma_under } else { NO_ENTRY };
         let (up_available, left_available) = if CHROMA {
             (xd.chroma_up_available != 0, xd.chroma_left_available != 0)
         } else {
             (xd.up_available != 0, xd.left_available != 0)
         };
         let bsize = if CHROMA { b.bsize_uv } else { b.bsize };
-        let last_iter = if CHROMA { tile.intra_iter_max_uv } else { tile.intra_iter_max };
-        let take_by = 1 + c_int::from(CHROMA);
+        let need_right = rule & RULE_NEED_RIGHT != 0;
+        let need_bot = rule & RULE_NEED_BOT != 0;
+        // The long way for each transform block: an inter-intra block is asked with the size of its residual
+        // transform, and in a block wider than 64 samples the parts of 64 have edges of their own.
+        let long_way = whole || b.bw_log == 5;
+        let corner_right = need_right
+            && !long_way
+            && has_top_right(cm, bsize, mi_row, mi_col, 1, 1, mi.partition, tx_size, 0, plane_bw - w, ss, ss) != 0;
+        let corner_bottom = need_bot
+            && !long_way
+            && has_bottom_left(cm, bsize, mi_row, mi_col, 1, 1, mi.partition, tx_size, plane_bh - h, 0, ss, ss) != 0;
         let (tile_col_end, tile_row_end) = (xd.tile.mi_col_end, xd.tile.mi_row_end);
-        let subblk_w = 1 << txw;
-        let subblk_h = 1 << txh;
-        // Of `xr` and `yd` (from a transform block's right and bottom edge to the frame's, in samples of the
-        // plane), what is the same for every transform block of the block.
-        let xr_base = (xd.mb_to_right_edge >> (3 + ss)) + (4 << bw_log) - (4 << txw);
-        let yd_base = (xd.mb_to_bottom_edge >> (3 + ss)) + (4 << bh_log) - (4 << txh);
+        // From the block's right and bottom edge to the frame's, in units of the plane.
+        let to_right = (xd.mb_to_right_edge >> (3 + ss)) >> 2;
+        let to_bottom = (xd.mb_to_bottom_edge >> (3 + ss)) >> 2;
 
+        let stride = (if CHROMA { td.iter_grid_stride_uv } else { td.iter_grid_stride }) as isize;
+        let grid = if CHROMA { td.gen_intra_iter_uv } else { td.gen_intra_iter_y }
+            .offset(plane_col as isize + w as isize + (plane_row as isize + 1) * stride);
         let index_arr = tile.gen_indexes;
         let mut index_ptr = tile.gen_index_ptr;
-        let mut iter_high = if CHROMA { tile.gen_intra_iter_uv } else { tile.gen_intra_iter_y };
         let mut iter_set = tile.gen_intra_iter_set;
-        let max_iter = tile.gen_intra_max_iter;
-        let mut highest = NO_ITERATION;
+        let max_entry = (0xFFFE - tile.gen_intra_max_iter).max(0) as u16;
+        let take_by = 1 + c_int::from(CHROMA);
+        let mut highest = NO_ENTRY;
         for unit_y in 0..=b.unit_y_log {
             for unit_x in 0..=b.unit_x_log {
-                let x_start = unit_x * cnt_x;
-                let x_end = (x_start + cnt_x).min(max_cnt_x);
-                let y_start = unit_y * cnt_y;
-                let y_end = (y_start + cnt_y).min(max_cnt_y);
-                for y in y_start..y_end {
-                    let row_off = y << txh;
-                    let have_top = y != 0 || up_available;
-                    let yd = yd_base - (row_off << 2);
-                    for x in x_start..x_end {
-                        let col_off = x << txw;
-                        let have_left = x != 0 || left_available;
-
-                        // Units above the block that are decoded, with those to the right of it.
-                        let mut above_available = c_int::from(have_top);
-                        let mut have_top_right = 0;
-                        if need_above {
-                            let xr = xr_base - (col_off << 2);
-                            if need_right {
-                                let right_available = mi_col + ((col_off + subblk_w) << ss) < tile_col_end;
-                                have_top_right = has_top_right(
-                                    cm,
-                                    bsize,
-                                    mi_row,
-                                    mi_col,
-                                    c_int::from(have_top),
-                                    c_int::from(right_available),
-                                    mi.partition,
-                                    tx_size,
-                                    row_off,
-                                    col_off,
-                                    ss,
-                                    ss,
-                                );
-                            }
-                            above_available = (if have_top { subblk_w.min(subblk_w + (xr >> 2)) } else { 0 })
-                                + (if have_top_right != 0 { subblk_w.min(xr >> 2) } else { 0 });
+                let mut row_off = unit_y * unit_h;
+                let y_end = (row_off + unit_h).min(row_end);
+                let x_start = unit_x * unit_w;
+                let x_end = (x_start + unit_w).min(col_end);
+                while row_off < y_end {
+                    let have_top = row_off != 0 || up_available;
+                    let yd = to_bottom + plane_bh - row_off - h;
+                    let mut col_off = x_start;
+                    while col_off < x_end {
+                        let have_left = col_off != 0 || left_available;
+                        let xr = to_right + plane_bw - col_off - w;
+                        let mut top_right = false;
+                        if need_right {
+                            let there = have_top && mi_col + ((col_off + w) << ss) < tile_col_end;
+                            top_right = if !long_way {
+                                there && (col_off + w < plane_bw || (row_off == 0 && corner_right))
+                            } else {
+                                there
+                                    && has_top_right(
+                                        cm,
+                                        bsize,
+                                        mi_row,
+                                        mi_col,
+                                        1,
+                                        1,
+                                        mi.partition,
+                                        tx_size,
+                                        row_off,
+                                        col_off,
+                                        ss,
+                                        ss,
+                                    ) != 0
+                            };
                         }
-
-                        // The same to the left, with the units below.
-                        let mut left_available = c_int::from(have_left);
-                        let mut have_bottom_left = 0;
-                        if need_left {
-                            if need_bot {
-                                let bottom_available = yd > 0 && mi_row + ((row_off + subblk_h) << ss) < tile_row_end;
-                                have_bottom_left = has_bottom_left(
-                                    cm,
-                                    bsize,
-                                    mi_row,
-                                    mi_col,
-                                    c_int::from(bottom_available),
-                                    c_int::from(have_left),
-                                    mi.partition,
-                                    tx_size,
-                                    row_off,
-                                    col_off,
-                                    ss,
-                                    ss,
-                                );
-                            }
-                            left_available = (if have_left { subblk_h.min(subblk_h + (yd >> 2)) } else { 0 })
-                                + (if have_bottom_left != 0 { subblk_h.min(yd >> 2) } else { 0 });
+                        let mut bottom_left = false;
+                        if need_bot {
+                            let there = have_left && yd > 0 && mi_row + ((row_off + h) << ss) < tile_row_end;
+                            bottom_left = if !long_way {
+                                there && col_off == 0 && (row_off + h < plane_bh || corner_bottom)
+                            } else {
+                                there
+                                    && has_bottom_left(
+                                        cm,
+                                        bsize,
+                                        mi_row,
+                                        mi_col,
+                                        1,
+                                        1,
+                                        mi.partition,
+                                        tx_size,
+                                        row_off,
+                                        col_off,
+                                        ss,
+                                        ss,
+                                    ) != 0
+                            };
                         }
-
-                        let (above_left, above_available, left_available) =
-                            limits.dependencies(have_top, have_left, above_available, left_available);
-                        let iter = wavefront_iteration_edges(
-                            &plane,
-                            edges,
-                            plane_col + col_off,
-                            plane_row + row_off,
-                            above_left,
-                            above_available,
-                            left_available,
-                            other,
-                            last_iter,
-                            max_iter,
+                        // The units above the block that are decoded, with those to the right of it, and to the left,
+                        // with those below: 0 or 1 for a mode that reads none.
+                        let above = if rule & RULE_NEED_ABOVE != 0 {
+                            (if have_top { w.min(w + xr) } else { 0 }) + (if top_right { w.min(xr) } else { 0 })
+                        } else {
+                            c_int::from(have_top)
+                        };
+                        let left = if rule & RULE_NEED_LEFT != 0 {
+                            (if have_left { h.min(h + yd) } else { 0 }) + (if bottom_left { h.min(yd) } else { 0 })
+                        } else {
+                            c_int::from(have_left)
+                        };
+                        // What it waits for (`IntraEdgeLimits::dependencies`).
+                        let (corner_rule, wait_above, wait_left) = if (above | left) < 0 {
+                            // Chroma outside the frame.
+                            (if above < 0 { 0 } else { RULE_CLIPPED_CORNER }, above.max(0), left.max(0))
+                        } else {
+                            (
+                                RULE_CORNER,
+                                above.min(above_limit.max(c_int::from(left == 0))),
+                                left.min(left_limit.max(c_int::from(above == 0))),
+                            )
+                        };
+                        let (col, row) = (plane_col + col_off, plane_row + row_off);
+                        let first = row as usize & WAVE_ROW_MASK;
+                        let around = _mm_min_epu16(
+                            lowest(edges.columns.offset(col as isize), wait_above),
+                            lowest(edges.left.as_ptr().add(first), wait_left),
                         );
-                        iter_high = iter_high.max(iter);
-                        highest = highest.max(iter);
+                        let mut entry = (_mm_cvtsi128_si32(_mm_minpos_epu16(around)) as u16).min(other);
+                        if have_top && have_left && rule & corner_rule != 0 {
+                            entry = entry.min(*edges.corner.as_ptr().add(first));
+                        }
+                        entry = entry.wrapping_sub(1).max(max_entry);
+                        edges.commit(col, row, w, h, entry);
+                        highest = highest.min(entry);
+                        let iter = wave_iteration(entry);
                         // The one entry of the grid that gen_pred_blocks.hlsl reads.
-                        *plane.iter_grid.offset((subblk_w * x + subblk_h * y * stride + stride + subblk_w) as isize) =
-                            iter;
+                        *grid.offset(col_off as isize + row_off as isize * stride) = iter;
                         // The first block of an iteration the tile has not had: its lists start empty.
                         if iter > iter_set {
                             clear_iteration_lists(map, tile, iter);
@@ -2035,18 +2249,18 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
                         }
                         let list = map.offset((iter * IntraTypeCount + type_base) as isize);
                         *index_arr.offset(index_ptr as isize) =
-                            ((take(list, take_by) << 2) | have_top_right | (have_bottom_left << 1)) as u32;
+                            ((take(list, take_by) << 2) | c_int::from(top_right) | (c_int::from(bottom_left) << 1))
+                                as u32;
                         index_ptr += 1;
+                        col_off += w;
                     }
+                    row_off += h;
                 }
             }
         }
         tile.gen_index_ptr = index_ptr;
-        if CHROMA {
-            tile.gen_intra_iter_uv = iter_high;
-        } else {
-            tile.gen_intra_iter_y = iter_high;
-        }
+        let iter_high = if CHROMA { &mut tile.gen_intra_iter_uv } else { &mut tile.gen_intra_iter_y };
+        *iter_high = (*iter_high).max(wave_iteration(highest));
         highest
     }
 }

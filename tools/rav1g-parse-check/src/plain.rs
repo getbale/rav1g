@@ -21,7 +21,7 @@ use std::cell::Cell;
 use std::ffi::c_int;
 use std::sync::Mutex;
 
-use crate::host::blocks::{WaveColumn, WaveEdges, WaveRow};
+use crate::host::blocks::{WaveColumn, WaveEdges};
 use crate::host::types::av1_frame_thread_data;
 use crate::sys::{MB_MODE_INFO, MI_POOL_CHUNK_RECORDS, MiGridEntry, av1_tile_data, tx_block_info_gpu};
 
@@ -258,12 +258,13 @@ impl Arena {
                 (*arena.mi_chunks.ptr().add(chunk)).set(records);
             }
             for i in 0..arena.wave_columns.len() {
-                arena.wave_columns.ptr().add(i).write(WaveColumn { iter: WAVE_PATTERN, end: WAVE_PATTERN });
+                arena.wave_columns.ptr().add(i).write([WAVE_PATTERN as u16; 4]);
                 arena.wave_above.ptr().add(i).write(WAVE_PATTERN);
             }
             for edges in std::slice::from_raw_parts_mut(arena.wave_tiles.ptr(), arena.wave_tiles.len()) {
                 for plane in &mut edges.planes {
-                    plane.rows.fill(WaveRow { left: WAVE_PATTERN, corner: WAVE_PATTERN, end: WAVE_PATTERN, unused: 0 });
+                    plane.left.fill(WAVE_PATTERN as u16);
+                    plane.corner.fill(WAVE_PATTERN as u16);
                 }
                 for plane in &mut edges.legacy {
                     plane.rows.fill([WAVE_PATTERN; 2]);
@@ -401,7 +402,7 @@ impl Arena {
                 let above = self.wave_above.ptr().add(first);
                 let above_end = self.wave_above_end.ptr().add(first);
                 let edges = &mut *self.wave_tiles.ptr().add(tile.index);
-                edges.start(tile.col_start, tile.col_end - tile.col_start);
+                edges.start(tile.col_start, tile.col_end - tile.col_start, tile.row_end - tile.row_start);
                 for (plane, at) in edges.planes.iter_mut().zip([0, cols]) {
                     plane.above = columns.add(at);
                 }

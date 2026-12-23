@@ -3566,6 +3566,29 @@ parse thread a superblock row behind the entropy decoder, off the path of a one-
 the next frame's wait for its CDFs). On one-tile 4K streams with two frames in parse two of the
 four workers are free. Not done here.
 
+**Eight units at a time (2026-12-22).** The entries of `WavePlane` are 16 bits now, 0xFFFE less the
+iteration, and have no ends. The highest iteration around a transform block is the lowest of its entries,
+eight in a register (SSE4.1 `phminposuw`), and entering a block is one store for its width and two for its
+height.
+
+- The ends are not needed. A unit to the right of the row above a block, or below the column to its left,
+  is only read where `has_top_right` and `has_bottom_left` say that it is decoded, and then it is the lowest
+  decoded unit of its column, or the rightmost one of its row. The question that could name others, an
+  inter-intra block asked with the size of its residual transform, is asked for modes that read none of
+  these units.
+- What is the same for all transform blocks of a block is worked out once: the rule of its mode
+  (`INTRA_RULES`: 15 modes, 8 angles, 16 bits each) and the two table lookups. A block that is one transform
+  block in the plane, the usual case, has a way of its own without the loops.
+- An entry holds 65534 iterations. `longest_chain` has the proof that no tile of a 4K frame needs more
+  (45675 at 3840x2160). The loops (`LegacyWavePlane`) stay for what does not fit or does not pay: a longer
+  tile, a frame with intra block copy, whose blocks wait for everything decoded before them, a processor
+  without SSE4.1, the intra step timing, and the reference of `rav1g-parse-check`, which holds every list
+  against them.
+
+Measured on a laptop, instructions of the parse with its lists on one thread: 2.8 % fewer on `j4k40`, 1.6 %
+and 0.5 % on two films, 0.7 % on `a1_8b4k_300` and 0.5 % on `fg4k_300`. (The cycles of single rounds differ by
+more than that.)
+
 ### The block lists behind the entropy decoder (2026-11-21)
 
 The lists of a tile need its records, in order, and nothing the entropy decoder reads back. So with
