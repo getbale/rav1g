@@ -28,7 +28,7 @@ to_cpp() {
     -e 's/^cbuffer +[A-Za-z_]+ *\{(.*)\}/\1/' \
     -e 's/^cbuffer +[A-Za-z_]+ *\{$/namespace {/' \
     -e 's/void main\(/void shader_main(/' \
-    -e 's/#include "output_sp.h"/#include "output_sp.gen.h"/' \
+    -e 's/#include "(output_sp|int24)\.h"/#include "\1.gen.h"/' \
     "$1" | sed -E -f "$here/../common/gs_groupshared.sed"
 }
 
@@ -37,6 +37,7 @@ build() {
 }
 
 to_cpp "$shaders/output_sp.h" > "$work/output_sp.gen.h"
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 to_cpp "$shaders/cdef_filter_v3.hlsl" > "$work/cdef_filter_v3.gen.h"
 to_cpp "$shaders/cdef_lists.hlsl" > "$work/cdef_lists.gen.h"
 to_cpp "$shaders/cdef_lists_v2.hlsl" > "$work/cdef_lists_v2.gen.h"
@@ -80,6 +81,8 @@ if [ "${1:-}" = "--mutate" ]; then
   expect_rejected cdef_filter_v3 's/if (cost\[i\] > best_cost)/if (cost[i] >= best_cost)/' "v3 last-direction tie break" '^MISMATCH direction'
   expect_rejected cdef_filter_v3 's/uint2(CDEF_VERY_LARGE_X2, CDEF_VERY_LARGE_X2)/uint2(0u, 0u)/' "v3 missing border sentinel" '^MISMATCH '
   expect_rejected cdef_filter_v3 's/(best_cost - opposite_cost) >> 10/(best_cost - opposite_cost) >> 9/' "v3 wrong variance shift" '^MISMATCH direction'
+  expect_rejected cdef_filter_v3 's/u24((uint)axial) \* 105u/i24(axial) * 105/' \
+    "v3 largest sum of squares with a sign" 'i24() was given 8388608, which does not fit 24 bits'
   v3_syncs=$(grep -c 'GroupMemoryBarrierWithGroupSync();' "$work/cdef_filter_v3.gen.h")
   for idx in $(seq "$v3_syncs"); do
     cp "$work"/*.gen.h "$work/mutant/"

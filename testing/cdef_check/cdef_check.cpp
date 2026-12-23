@@ -99,7 +99,7 @@ struct Case {
   int w, h;        // what the host passes as plane[2], plane[3]
   int hbd;         // 16-bit samples
   int bit_depth;
-  int content;     // 0 noise, 1 gradient + noise, 2 flat, 3 edges, 4 extremes, 5 tile edges
+  int content;     // 0 noise, 1 gradient + noise, 2 flat, 3 edges, 4 extremes, 5 tile edges, 6 black and white blocks
   int strengths;   // 0 random, 1 luma only, 2 chroma only, 3 none, 4 primary only, 5 secondary only
   int skip_mode;   // 0 half, 1 none, 2 all, 3 rare, 4 any integer
   int index_mode;  // 0 random incl. -1, 1 all valid, 2 all -1, 3 with out of range values
@@ -140,6 +140,8 @@ static int content_sample(const Case &c, int plane, int x, int y, int maxv) {
       return v > maxv ? maxv : v;
     }
     case 4: return rnd(4) == 0 ? rnd(maxv + 1) : (rnd(2) ? maxv : 0);
+    // The largest sums of the direction search (AV1 7.15.2): all 64 samples of a block 128 below the middle.
+    case 6: return ((x >> 3) ^ (y >> 3)) & 1 ? maxv : 0;
     default: {
       // Discontinuities on 64x64 tile boundaries, with texture on both sides.
       // The CDEF shaders use the frame halo across these internal boundaries.
@@ -616,7 +618,7 @@ int main(int argc, char **argv) {
         c.h = size[1];
         c.hbd = depth[0];
         c.bit_depth = depth[1];
-        c.content = round < 6 ? round : rnd(6);
+        c.content = round < 7 ? round : rnd(7);
         c.strengths = round < 6 ? round : (rnd(3) ? 0 : rnd(6));
         c.skip_mode = round < 5 ? round : rnd(5);
         c.index_mode = round < 4 ? (round == 2 ? 1 : round) : (rnd(3) ? 1 : rnd(4));
