@@ -66,10 +66,7 @@ WarpedMotionParams local_warp_params(int4 mat0, int2 mat1, int2 angles) {
 #define CompoundTypeDiffY 2
 #define CompoundTypeDiffUv 3
 
-#define IntraSizes 9
 #define ReconstructBlockSizes 36
-#define IntraTypeCount 10
-#define IntraBlockOffset 264
 #define ReconBlockOffset 219
 
 #define DC_PRED 0
@@ -147,8 +144,8 @@ WarpedMotionParams local_warp_params(int4 mat0, int2 mat1, int2 angles) {
 #define InterFilterLut 0x25432010
 
 // The entry of an intra transform block in blocks_indexes: its number in its list, shifted left by 2, with bits for
-// the samples above and to the right (1) and to the left and below (2) that are decoded; and its wavefront iteration,
-// whose list it is in. Every other prediction block has one word there, its number.
+// the samples above and to the right (1) and to the left and below (2) that are decoded; and its list, by the step of the
+// wavefront, the size and the kind of its prediction. Every other prediction block has one word there, its number.
 #define IntraEntrySize 8
 
 StructuredBuffer<MB_MODE_INFO> buffer_mi : register(t0);
@@ -790,8 +787,6 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
         mode_info0 = txh | (MI_FILTER_INTRA_MODE(mi) << 4);
       }
 
-      const int type_size = txw + txh;
-      const int type_idx_base = use_filter ? IntraBlockOffset : (IntraBlockOffset - 1 - type_size);
       cnt_x >>= unit_x_log;
       cnt_y >>= unit_y_log;
 
@@ -829,8 +824,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                     (have_left ? min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? min(subblk_h, yd) : 0);
               }
 
-              const int type_index = entry.y * IntraTypeCount + type_idx_base;
-              const int dst_ptr = intra_base + list_start(type_index) + (block_index >> 2);
+              const int dst_ptr = intra_base + list_start(entry.y) + (block_index >> 2);
 
               uint4 block;
               block.x = col | (row << 16);
@@ -926,7 +920,6 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
         need_above = 0;
       }
 
-      const int type_idx_base = IntraBlockOffset - 1 - txw_uv - txh_uv;
       const int cnt_y_uv = 1 << (bh_log_uv - txh_uv - unit_y_log);
       const int cnt_x_uv = 1 << (bw_log_uv - txw_uv - unit_x_log);
       for (int unit_y = 0; unit_y <= unit_y_log; ++unit_y) {
@@ -962,8 +955,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                     (have_left ? min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? min(subblk_h, yd) : 0);
               }
 
-              const int type_index = entry.y * IntraTypeCount + type_idx_base;
-              int dst_ptr = intra_base + list_start(type_index) + (block_index >> 2);
+              int dst_ptr = intra_base + list_start(entry.y) + (block_index >> 2);
               dst_ptr *= 16;
 
               uint uv_mode = mode_flags_base | (above_available << 10) | (left_available << 16) |

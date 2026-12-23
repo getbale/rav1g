@@ -27,8 +27,8 @@ use super::tables::{
 };
 use super::types::{
     Av1Core, CasualInter, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked, ComputeShader,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraSizes, IntraTypeCount, ObmcAbove, ObmcLeft,
-    ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data, av1_perf_inter_tile,
+    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraFilterList, IntraKinds, IntraTypeCount, ObmcAbove,
+    ObmcLeft, ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data, av1_perf_inter_tile,
     av1_stage_dump_region,
 };
 use crate::gpu::{BufferRef, Commands};
@@ -985,10 +985,11 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     let offset = *offsets.add(base);
                     // counts0[8], wi_count, pass_offset
                     let mut srt = [0; 10];
+                    let start = |size: usize| *offsets.add(base + size * IntraKinds as usize);
                     for size in 0..8 {
-                        srt[size] = *offsets.add(base + size + 1) - *offsets.add(base + size);
+                        srt[size] = start(size + 1) - start(size);
                     }
-                    let counts8 = *offsets.add(base + 9) - *offsets.add(base + 8);
+                    let counts8 = start(9) - start(8);
                     // Threads of 4x4 samples: 1024 of them in a 64x64 block down to 8 in a 4x8, 4 in a 4x4.
                     let wi_count = (0..8).map(|size| srt[size] << (10 - size)).sum::<c_int>() + (counts8 << 2);
                     srt[8] = wi_count;
@@ -1005,7 +1006,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         td.intra_stats[2] += (wi_count + (1 << group_log) - 1) >> group_log;
                     }
 
-                    let (offset, count) = list_range(offsets, base + IntraSizes as usize);
+                    let (offset, count) = list_range(offsets, base + IntraFilterList as usize);
                     if count != 0 && knock != 8 {
                         if shader != intra_filter {
                             shader = intra_filter;
