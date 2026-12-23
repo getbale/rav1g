@@ -20,8 +20,8 @@ stream the specification allows exactly as before, each with the dav1d commit it
 specification does not allow. One change reads less than upstream and refuses less: a frame that
 names a reference slot no frame has been decoded into is skipped instead of failing the data (the
 section "Random access" below). One is written anew: the loops that read the coefficients of a transform
-block, which read what upstream's read in half the time (the section "Coefficients" below). One is about
-damaged data only: a lost frame empties the reference slots it
+block, which take a third to a half less time than upstream's for the same data (the section "Coefficients"
+below). One is about damaged data only: a lost frame empties the reference slots it
 was to refresh, and the data behind the damage is parsed on (the section "Lost frames" below). Two changes
 are switches of `ParseSettings` that are off unless the application
 sets them, and the parse is upstream's without them: the loop filter masks left out, and a tile kept on

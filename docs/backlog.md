@@ -23,11 +23,16 @@ are single heavy frames, which more frames in parse cannot split:
 - The idle state slows the CPU by 21-25 % and CPU memory copies 3.6-4x, the GPU's compute not at all
   (AGENTS.md): what is close on the CPU now is what breaks first in real playback.
 
+**Since then (2026-12-23).** With `v0.9.0-alpha.9` the 40 and the 46 Mbps stream play without a late frame
+in the idle state with 10 output images. The coefficients, half of the parse at 40 Mbps, are read by loops
+of rav1g's own: 28 % fewer instructions for the whole parse, 10 to 12 % less time of the tile threads on the
+console ([phase2-rav1d.md](phase2-rav1d.md#the-coefficient-loops-in-registers-2026-12-23)). A frame of the
+40 Mbps stream is 18.7 ms of parse there, paced.
+
 **Where the time goes.** rav1d's parse ran about 1.4 times dav1d's instructions outside the shared msac
-assembly on a 40 Mbps one-tile 4K stream (`perf record -e instructions:u`, laptop, 2026-11-23): the
-context and record updates of a block (`decode_b`) about twice dav1d's, the loops that call
-`decode_coefs`, `decode_sb` and refmvs 1.14, `decode_coefs` itself 1.07; the token loops spill about ten
-values across each call of the assembly (six callee-saved registers). The first changes from that
+assembly on a 40 Mbps one-tile 4K stream (`perf record -e instructions:u`, laptop, 2026-11-23, before those
+loops): the context and record updates of a block (`decode_b`) about twice dav1d's, the loops that call
+`decode_coefs`, `decode_sb` and refmvs 1.14, `decode_coefs` itself 1.07. The first changes from that
 comparison (context updates, coefficient contexts, the motion vector sort: AV1 5.11.39, 7.10.2, 7.12.3,
 8.3.2) are on `main` since `v0.7.0-alpha.1` (-2.3 % instructions); the full write-up is on the tag
 `archive/exp/parse-speed-opus` (`docs/phase2-rav1d.md`, "rav1d's parse against dav1d's, instruction by
@@ -44,9 +49,8 @@ have. The gap is in rav1d's own Rust code.
 **Where to start.**
 
 1. Fewer instructions on the parse thread: the block context and record updates of `decode_b` towards
-   dav1d's, and the register pressure of the token loops. The gate is the instruction count of
-   `rav1g-parse-check -time` (stable from run to run) and the parse digest; the console's idle state
-   gives the time.
+   dav1d's. The gate is the instruction count of `rav1g-parse-check -time` (stable from run to run) and the
+   parse digest; the console's idle state gives the time.
 2. Absorb a single heavy frame instead of making it faster: the depth of the output queue Bale keeps
    (a deeper queue took one stream's drops from 59-78 to 16-18 in 300 on 2026-11-21) against memory,
    1.6 GB soft in rav1g's envelope, and the start-up delay it adds.
