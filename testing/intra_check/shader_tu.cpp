@@ -3,7 +3,7 @@
  *   SHADER_FILE  the generated C++ of the shader
  *   SHADER_NS    namespace for its globals
  *   SHADER_API   name of the exported ShaderApi
- *   SHADER_KIND  0 = intra_main, 1 = intra_filter, 2 = intra_v2
+ *   SHADER_KIND  0 = intra_main, 1 = intra_filter, 2 = intra_v2, 3 = intra_lean
  */
 #include "hlsl_shim.h"
 #include "shader_api.h"
@@ -40,6 +40,10 @@ static void set_common(const IntraConsts *c) {
   memcpy((void *)cb_filter, c->filter, sizeof(cb_filter));
   memcpy((void *)cb_mode_params_lut, c->mode_params_lut, sizeof(cb_mode_params_lut));
   memcpy((void *)cb_sm_weight_arrays, c->sm_weight_arrays, sizeof(cb_sm_weight_arrays));
+#if SHADER_KIND == 3
+  static_assert(sizeof(cb_smooth_rows) == sizeof(c->smooth_rows), "smooth rows");
+  memcpy((void *)cb_smooth_rows, c->smooth_rows, sizeof(cb_smooth_rows));
+#endif
 }
 
 static void set_srt(const uint32_t *w) {
@@ -52,6 +56,10 @@ static void set_srt(const uint32_t *w) {
 #elif SHADER_KIND == 1
   cb_wi_count = w[0];
   cb_pass_offset = (int)w[1];
+#elif SHADER_KIND == 3
+  static_assert(sizeof(cb_lists) == 128, "lists"); /* intra_dispatch.rs */
+  memcpy((void *)cb_lists, w, sizeof(cb_lists));
+  cb_end = w[32];
 #else
   cb_list_offset = w[0];
   cb_step = w[1];
@@ -74,7 +82,12 @@ static void garbage(void *p, size_t size, uint64_t *state) {
 }
 
 static void scramble(uint64_t *state) {
-#if SHADER_KIND == 0 && defined(SHADER_HBD)
+#if SHADER_KIND == 3
+  // Of 16 bits, as all of its words with one sample are: a directional block loads the word behind an edge and multiplies
+  // it by 0, a product of 24 bits.
+  garbage(gs_words.bytes(), gs_words.byte_size(), state);
+  for (size_t i = 0; i < gs_words.byte_size() / 4; ++i) gs_words.data[i] &= 0xffff;
+#elif SHADER_KIND == 0 && defined(SHADER_HBD)
   garbage(edges.bytes(), edges.byte_size(), state);
 #elif SHADER_KIND == 0
   garbage(above.bytes(), above.byte_size(), state);
@@ -108,6 +121,8 @@ static void run(uint32_t group, uint32_t thread) {
 #elif SHADER_KIND == 1
   /* numthreads(4, 8, 1): SV_GroupThreadID, SV_GroupID */
   shader_main(uint3(thread & 3, thread >> 2, 0), uint3(group, 0, 0));
+#elif SHADER_KIND == 3
+  shader_main(uint3(group, 0, 0), thread); /* numthreads(64, 1, 1): SV_GroupID, SV_GroupIndex */
 #else
   shader_main(uint3(group, 0, 0), uint3(thread, 0, 0)); /* SV_GroupID, SV_GroupThreadID */
 #endif
@@ -121,8 +136,23 @@ static void run(uint32_t group, uint32_t thread) {
 #define SHADER_THREADS 64
 #elif SHADER_KIND == 1
 #define SHADER_THREADS 32
+#elif SHADER_KIND == 3
+#define SHADER_THREADS 64
 #else
 #define SHADER_THREADS 384
+#endif
+
+#if SHADER_KIND == 3 && defined(SHADER_HBD)
+void intra_lean_record(const RecordInput &in, uint32_t out[4]) {
+  const auto plane = [](const int *p) { return int4(p[0], p[1], p[2], p[3]); };
+  const uint4 record =
+      SHADER_NS::intra_record(in.place, in.flags, in.info, in.height_log, plane(in.plane), plane(in.luma), in.sample_log,
+                              int2(in.steps[0], in.steps[1]), in.edge_filter);
+  out[0] = record.x;
+  out[1] = record.y;
+  out[2] = record.z;
+  out[3] = record.w;
+}
 #endif
 
 extern const ShaderApi SHADER_API = {

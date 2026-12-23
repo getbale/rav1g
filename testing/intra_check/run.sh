@@ -45,6 +45,10 @@ to_cpp() {
     -e 's/([a-z0-9_]+)\.zw = ([a-z0-9_]+)\.yy;/\1.z = \2.y; \1.w = \2.y;/' \
     -e 's/#include "(intra_main(_hbd)?|intra_filter(_hbd)?)\.(hlsl|h)"/#include "\1.gen.h"/' \
     -e 's/#include "intra_v2\.hlsl"/#include "intra_v2.gen.h"/' \
+    -e 's/#include "(intra_lean_hbd|intra_record|int24)\.(hlsl|h)"/#include "\1.gen.h"/' \
+    -e 's/\bout (int2|uint) ([a-z]+)(\[[0-9]\])/\1 \2\3/' \
+    -e 's/\bout (int2|uint) ([a-z]+)/\1 \&\2/' \
+    -e 's/\.(xy|zw|wwww)\b([^(])/.\1()\2/g' \
     "$1" | sed -E -f "$here/../common/gs_groupshared.sed"
 }
 
@@ -84,6 +88,10 @@ to_cpp "$here/intra_filter_legacy.hlsl" > "$work/intra_filter_legacy.gen.h"
 to_cpp "$shaders/intra_filter_hbd.h" > "$work/intra_filter_hbd.gen.h"
 to_cpp "$here/intra_v2.hlsl" > "$work/intra_v2.gen.h"
 to_cpp "$here/intra_v2_hbd.hlsl" > "$work/intra_v2_hbd.gen.h"
+to_cpp "$shaders/intra_lean.hlsl" > "$work/intra_lean.gen.h"
+to_cpp "$shaders/intra_lean_hbd.hlsl" > "$work/intra_lean_hbd.gen.h"
+to_cpp "$shaders/intra_record.h" > "$work/intra_record.gen.h"
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 # All group memory has to be the kind that is watched (testing/common/group_sched.h).
 if grep -q '^groupshared' "$work"/*.gen.h; then
   echo "intra_check: a group memory declaration was not converted" >&2
@@ -132,7 +140,7 @@ build() {
   for shader in intra_main:0 intra_main_hbd:0 intra_main_legacy:0 intra_main_hbd_legacy:0 \
     intra_filter_legacy:1 intra_main_prefetch_hbd:0 intra_main_prefetch:0 \
     intra_main_prefetch_double_hbd:0 intra_main_prefetch_double:0 intra_main_single_edge:0 intra_main_single_edge_hbd:0 \
-    intra_filter_prefetch:1 intra_filter_prefetch_hbd:1 intra_v2:2 intra_v2_hbd:2; do
+    intra_filter_prefetch:1 intra_filter_prefetch_hbd:1 intra_v2:2 intra_v2_hbd:2 intra_lean:3 intra_lean_hbd:3; do
     name=${shader%:*}
     hbd=
     case $name in

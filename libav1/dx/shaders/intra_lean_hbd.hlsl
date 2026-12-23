@@ -204,7 +204,7 @@ uint4 predict_copy(Block block, uint flags, uint source, out int2 residual) {
   residual = load_residual(block);
   const uint left = block.left ? samples.w : samples.x;
   const uint4 above = block.x < block.above ? samples : samples.wwww;
-  uint4 pixels = horizontal ? left.xxxx : above;
+  uint4 pixels = horizontal ? (uint4)left : above;
   if ((block.above | block.left) == 0) pixels = horizontal ? PIXEL_MID + 1 : PIXEL_MID - 1;
   pixels += hold(residual);
   [branch] if (block_copy)
@@ -440,7 +440,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   // The prepared edges, a sample a word: the row above, then the left column. The corner is in front of both, and behind
   // the last sample above there is a word for the predictor to read and not to use.
   const uint shift = from_left ? shift_left : shift_above;
-  const uint edges = words + (RAW_WORDS << min(area_log, 6)) + 2;
+  const uint edges = words + (RAW_WORDS << min(area_log, 6u)) + 2;
   const uint edges_left = edges + ((flags >> 7) & 255);
   const uint edge = (from_left ? edges_left : edges) + (k << (1 + shift));
   const bool ends = wi + 1 == (from_left ? pairs : pairs_above);
