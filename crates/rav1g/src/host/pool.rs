@@ -922,14 +922,20 @@ mod tests {
     /// A take on another thread, and whether it has come back.
     fn take_on_thread(pools: &Arc<Pools>, slot: usize, want: usize) -> (thread::JoinHandle<Take>, Arc<AtomicBool>) {
         let done = Arc::new(AtomicBool::new(false));
-        let (pools, flag) = (pools.clone(), done.clone());
+        let (of_thread, flag) = (pools.clone(), done.clone());
         let handle = thread::spawn(move || {
-            let taken = pools.take(slot, Kind::ModeInfo, want);
+            let taken = of_thread.take(slot, Kind::ModeInfo, want);
             flag.store(true, Ordering::Release);
             taken
         });
-        // Long enough for the thread to be in its wait.
-        thread::sleep(Duration::from_millis(100));
+        // The thread counts itself among those that wait, and keeps the lock from there until it is in its wait: who
+        // has seen the count and then gets the lock finds it there. A take that does not wait is done instead.
+        let begun = Instant::now();
+        while pools.waiting.load(Ordering::SeqCst) == 0 && !done.load(Ordering::Acquire) {
+            assert!(begun.elapsed() < Duration::from_secs(60), "the take neither waits nor ends");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(pools.state());
         (handle, done)
     }
 
