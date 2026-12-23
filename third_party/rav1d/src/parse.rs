@@ -24,7 +24,7 @@ use crate::internal::Rav1dContext;
 use crate::levels::{Av1Block, BlockSize, TxfmSize, TxfmType};
 use crate::log::Rav1dLogger;
 use crate::obu::{rav1d_end_data, rav1d_parse_obus};
-use crate::thread_task::rav1d_context_broken;
+use crate::parse_tasks::rav1d_context_broken;
 use crate::{rav1d_close, rav1d_flush, rav1d_open};
 pub use crate::error::Rav1dError;
 
@@ -494,8 +494,8 @@ pub trait ParseSink: Send + Sync {
         0
     }
 
-    /// A superblock row of a tile was parsed, with everything the sink was called for; `start` is what
-    /// [`Self::ticks`] returned before it.
+    /// Superblock rows of a tile were parsed, one behind the other on one thread, with everything the sink
+    /// was called for; `start` is what [`Self::ticks`] returned before the first.
     fn tile_time(&self, _frame: usize, _start: i64) {}
 
     /// The parse of a frame starts (the thread that sends the data, frames in decode order). The
@@ -589,9 +589,8 @@ pub struct ParseSettings {
     /// upstream does. Nothing of the parse reads them and no sink is given them: `false` leaves them out.
     pub lf_masks: bool,
     /// A tile whose next superblock row waits for nothing goes on with it on the thread it is on.
-    /// `false` is upstream: after every superblock row the tile goes back to the task queue, and the
-    /// thread that takes it next may be another one. With one frame in parse nothing waits for the
-    /// progress of a tile row by row, so the other threads are not woken for it either.
+    /// `false`: after every superblock row the tile goes back into the queue, as upstream has it, and the
+    /// thread that takes it next may be another one.
     pub tile_keeps_thread: bool,
 }
 
@@ -687,9 +686,9 @@ impl Parser {
             return;
         }
         for fc in self.c.fc.iter() {
-            let mut task_thread_lock = self.c.task_thread.lock.lock();
+            let mut queue = self.c.workers.lock();
             while !fc.task_thread.finished.load(Ordering::SeqCst) && !self.broken() {
-                fc.task_thread.cond.wait(&mut task_thread_lock);
+                fc.task_thread.cond.wait(&mut queue);
             }
         }
     }
@@ -716,14 +715,14 @@ impl Parser {
     /// threads ([`Self::broken`]). The frame the call had begun never ends, and [`Self::wait`] would wait
     /// for it.
     pub fn set_broken(&self) {
-        rav1d_context_broken(&self.c, &self.c.task_thread.lock.lock());
+        rav1d_context_broken(&self.c, &self.c.workers.lock());
     }
 
     /// Forgets the state of the stream for a seek or any other break in the data (AV1 7.5, 7.6: the
     /// decode goes on at a random access point). Between two calls of [`Self::send`].
     ///
     /// The frames in parse are dropped where they are, as upstream's `rav1d_flush` drops them: the worker
-    /// threads stop at their next superblock or task and park, and every frame that has begun ends at the
+    /// threads stop at their next superblock and wait, and every frame that has begun ends at the
     /// sink with `frame_end(.., false)`, on this thread, without the `tile_finish` of the tiles it had not
     /// parsed through ([`ParseSink::frame_end`]). Nothing waits for the parse of a dropped frame; a sink
     /// call of a worker that waits for room the frames in parse hold has to return when the sink is told

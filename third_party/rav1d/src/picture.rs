@@ -55,9 +55,9 @@ pub(crate) struct Rav1dThreadPicture {
     /// using the show-existing-frame mechanism.
     pub showable: bool,
     pub flags: PictureFlags,
-    /// `[0]`: block data (including segmentation map and motion vectors)
-    /// `[1]`: pixel data
-    pub progress: Option<Arc<[AtomicU32; 2]>>,
+    /// rav1g: with more than one frame in parse the luma rows, from the top, whose block data
+    /// (segmentation map and motion vectors) are parsed, or `parse_tasks::{FRAME_PARSED, FRAME_ERROR}`.
+    pub progress: Option<Arc<AtomicU32>>,
 }
 
 struct MemPoolBuf<T> {
