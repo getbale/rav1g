@@ -106,8 +106,8 @@ if [ "${1:-}" = "--mutate" ]; then
   mv "$work/gen_lf_blocks.ref" "$work/gen_lf_blocks.h"
   build gen_lf_blocks_vert -DGEN_SHADER
 
-  # Model the console substitution documented in the high-bit-depth vertical shader.
-  sed -i 's/abs(q0.x - q0.w) <= Thresh10/abs(q0.y - q0.z) <= Thresh10/' "$work/loopfilter_vert_hbd.hlsl"
+  # Model the console substitution documented in filter_lf_samples().
+  sed -i 's/abs(q0.x - q0.w) <= t/abs(q0.y - q0.z) <= t/' "$work/loopfilter_common.h"
   build loopfilter_vert_hbd
   expect_rejected "crossed-extraction" 'vertical (10-bit)'
 fi
