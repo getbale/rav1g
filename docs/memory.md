@@ -933,6 +933,11 @@ bytes of device buffers (362.1 MiB; 409.7 before), the one for 8 bits with 229.1
 
   The film's waits come to 10 ms, all in its first frames, when four frames are parsed at once and nothing is
   recorded yet. An allocation of 20, 40 or 80 ms gives the same numbers.
+- *On the console* (2026-12-23): after 30 frames of the 40 Mbit/s stream the application has 560 MiB instead of the
+  612 of `v0.9.0-alpha.7`, with `a1_8b4k_300` 401 instead of 469. Free running, five streams decode as fast as before
+  (from 0.7 % fewer to 2.9 % more frames a second). At its own rate, with ten output images, `d2_300` had one late
+  frame in four runs of 300 frames with the two sets, and one in four with a single set (`-lowmemparts 35`); `j4k40`
+  had none in two runs of 600 with either.
 - *Memory while it moves.* Both sets are there until the last frame of the first one is through: 123.4 MiB of
   pools for a few frames, 37.9 more than before. When the application has no room for the second set, the decoder
   stays in the first one and does not ask again: heavy streams then wait more, and a frame that does not fit makes
