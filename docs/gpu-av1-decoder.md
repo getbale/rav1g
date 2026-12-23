@@ -229,7 +229,7 @@ by the host check, since there is no 8-bit 4K clip on the console yet.
 
 Retired in 0.8.0-alpha.3 with its flag, pipelines and buffers (`Rav1gSettings::intra_v2` is refused,
 `rav1g_set_intra_v2` did nothing until interface version 4 removed it); `intra_v2.hlsl` and its scheduler
-stay in `testing/intra_check` as the independent reference of the intra kernels.
+were the independent reference of `testing/intra_check` until 0.9.0-alpha.10.
 
 Patch 0004 (Bale build run 43003822357, package 0.1.9.0) adds `-intrav2`. It is a
 new scheduler plus one 384-thread shader that runs several wavefront passes inside each thread
@@ -480,7 +480,7 @@ between two group syncs every thread runs alone, in an order drawn anew every ti
 barrier does nothing, and the group memory records who read and wrote each element since the
 last group sync, so that every race is reported with its source line, whatever order was drawn.
 `cdef_check`, `intra_check` and `warp_check` run their shaders this way (the warp compound shader
-still equals libaom, the fixed intra shaders still equal `intra_v2`, kept there as a test-only reference), and `testing/sync_check`
+still equals libaom, the fixed intra shaders still equalled `intra_v2`, the reference there until 0.9.0-alpha.10), and `testing/sync_check`
 runs all 58 shaders with group memory on generated input: no race, every group sync reached by
 all threads, no plain barrier, output independent of the thread order. As a proof that the checks
 can fail, each of the 113 group syncs is turned into a plain barrier in a copy of its shader: 111
@@ -558,7 +558,8 @@ only; WARP right; the same output with every option), but it is an inference fro
 *Result, 2026-11-12:* it was not the cause. The console's output did not change with the table masks;
 the 8-bit mismatch is one instruction of the vertical loop filter ([below](#a-paired-read-before-an-overlapping-in-place-write-2026-11-12)), and the
 scaled-reference stream was right all along (wrong md5 references). The table masks stay: the results
-are the same and the survey's rule costs nothing.
+are the same. (They are not free, as this said until 0.9.0-alpha.10: a table of a shader is memory, and on the
+console a look into it is a load that the wave waits for. A new shader takes `(1u << n) - 1`.)
 
 **Change.** The masks come from a table (`low_bits()` in `inter_common.h`, local tables in
 `intra_filter.hlsl` and the two border shaders), which FXC compiles to a table lookup and an
@@ -1968,3 +1969,126 @@ What follows for a stage with many dependent steps:
 - **Other barriers.** A barrier for one buffer, for all of them, or two in a row: no difference, the second one costs 1.4 to 3 us.
 - **Intra by areas of 64x64 samples**, a thread group doing the steps inside its area by itself: a fifteenth of the dispatches, but the
   steps inside the areas add up to twice the number of today's, and each of them is as slow as a wave is.
+- **All steps of a frame in one dispatch.** Every thread group waits until the groups in front of its step are done, by looking
+  at a counter in memory again and again, so that there are no dispatches and barriers between the steps. With the shader of
+  the [next section](#intra-prediction-by-one-shader-for-each-step-2026-12-23), ms a frame of the stage, by how many groups may be on
+  the way at the same time; the pictures were right:
+
+  | 3840x2160 | a dispatch a step | 104 | 208 | 416 | 832 | 416, counter read by an atomic |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 10-bit, 60 fps, 40 Mbit/s | 2.64 | 4.31 | 3.18 | 3.26 | 3.26 | 3.00 |
+  | film 1, 10-bit | 0.91 | 1.15 | 0.94 | 0.91 | 0.90 | 0.88 |
+  | film 2, 10-bit | 0.93 | 1.00 | 0.86 | 0.83 | 0.82 | 0.81 |
+  | 10-bit, 50 fps, 46 Mbit/s | 0.48 | 0.47 | 0.39 | 0.38 | 0.37 | 0.37 |
+  | 8-bit, 50 fps, 6 Mbit/s | 0.24 | 0.23 | 0.20 | 0.18 | 0.18 | 0.18 |
+
+  It saves up to 0.12 ms where the stage is short, and takes 0.36 ms longer where it is long: a group that waits takes turns
+  of its compute unit from those that work. It also needs groups of one dispatch that go on side by side, which D3D12 does not
+  promise.
+
+## Intra prediction by one shader for each step (2026-12-23)
+
+### What it was
+
+Up to two dispatches a step, `intra_main_prefetch` (`intra_main_single_edge` in frames with a directional mode that uses one edge)
+and `intra_filter_prefetch`. A thread group of the first had 256 threads, four waves on the console, which waited for each
+other at three group syncs. Its blocks had one size and any mode, and a wave executed all that one of its threads
+needed, one after the other: the filter and the upsampling of the edges, the sums for DC and chroma from luma, the smooth weights,
+Paeth. A step took 15 us with the 40 Mbit/s stream, of which the dispatch and its barrier are 5.
+
+### What it is now
+
+`intra_pred` (8 bits) and `intra_pred_hbd`, written for what the section above says:
+
+- **A thread group is one wave** (64 threads), and its blocks have one size and one kind of prediction: a copy (V, H, intra block
+  copy), DC, chroma from luma, smooth, Paeth, an angle, filter intra. It executes the code of that kind alone. For this the
+  CPU counts the blocks of a step in 55 lists instead of 10, six kinds for each of nine sizes, and filter intra. That costs it
+  +0.0 to +0.1 % of the instructions of the parse.
+- **A step is one dispatch**, of up to 16 lists, whose places are root constants (`intra_dispatch.rs`). A group finds its list by its
+  number.
+- **What all threads of a block would work out is in its record** (`intra_record.h`): the addresses of its first sample and of
+  its residuals, how much of the edges is there, the numbers of its mode. `gen_pred_blocks` works it out once for a block.
+- **All loads of a thread are asked for together**, those of the edges, the corner, the luma and the residual. The console's compiler
+  moves a load down to where its value is used, so the residual is used early: something that is always zero, which the
+  compiler can't know, is made of it and added to the prediction (`hold()`).
+- **The edges are filtered and upsampled as pairs of samples** in one word: an instruction works on both.
+- **All angles are one formula.** The row above and the left column lie in the group's memory one behind the other, each with
+  the corner in front, and every predicted sample is a place between two words of it (the three cases of 7.11.2.4).
+- **The sums of DC and chroma from luma** are added up by atomics in one word of the group's memory: one group sync, whatever
+  the size of the block.
+- **No tables.** A `static const` array of a shader is memory for the console's compiler, and a look into it one more load that the
+  wave waits for.
+
+### On the console
+
+GPU time of the stage, ms a frame, free running:
+
+| 3840x2160 | before | now |
+| --- | --- | --- |
+| 10-bit, 60 fps, 40 Mbit/s | 4.42 | 2.64 |
+| film 1, 10-bit | 1.76 | 0.91 |
+| film 2, 10-bit | 1.49 | 0.93 |
+| 10-bit, 50 fps, 46 Mbit/s | 1.07 | 0.48 |
+| 8-bit, 50 fps, 6 Mbit/s | 0.61 | 0.24 |
+
+With the old shader, thread groups of one wave took 4 to 13 % off the stage and lists by kind another 1 to 9 %; the rest is the
+new shader's. `gen_pred_blocks` takes 0.02 to 0.03 ms more for the records.
+
+What is left: a step of the 40 Mbit/s stream takes 9 us, 5 of them the dispatch and its barrier. The large steps are bound by
+the number of instructions, and by the group memory of filter intra (9 KB), with which seven groups fit on a compute unit.
+
+## A branch the console's compiler takes the wrong way (2026-12-23)
+
+### Symptom
+
+A form of the shader above decoded all vectors right on WARP and on a Vulkan driver, and every frame of every stream wrong on
+the console, from the first one on.
+
+### Cause
+
+All blocks of a thread group have one kind of prediction. The kind came from the constants of the dispatch, so it
+was one value for the whole group, and the shader goes one way with all of its threads:
+
+```hlsl
+[branch] if (kind == INTRA_SMOOTH) {
+  ... block.above ? a : b ...
+} else {
+  ... block.above ? a : c ...
+}
+```
+
+DXC moves what both ways compute in front of the branch, the comparison `block.above != 0` among it. In the DXIL the
+comparison of the kind is then followed by the one of the block, and the branch by the first of them comes behind both.
+That is right, and WARP and AMD's offline compiler do what it says. The console's compiler branches by the *second* one:
+the groups with smooth blocks and those with copies all went the way of the smooth ones when no block of the group had a
+row above it, and the way of the copies as soon as one had. The branches of the same shader with nothing between the
+comparison and the jump were right.
+
+### How it was found
+
+The stage dumps (`-dumpstages`, [test-player.md](test-player.md#stage-dumps--dumpstages)) of three small streams, from the
+console and from a software device: the block records and the residuals are the same, and the first difference is the
+stage `intra`. The wrong blocks have exactly the samples another way of the shader gives, and sorted by thread groups the
+way follows "one of the blocks has a row above", not the kind.
+
+### What to do
+
+The same shader with its branch written in other ways, on the console with six small streams of 8 and 10 bits, and with
+the vectors on WARP:
+
+| the branch by the kind | console | WARP |
+| --- | --- | --- |
+| `if` on a value of the whole group | wrong | right |
+| the same behind `WaveReadLaneFirst()` | wrong | right |
+| `switch` on a value of the whole group | right | access violation in the first dispatch |
+| `switch` on a value of each thread | right | access violation in the first dispatch |
+| `if` on a value of each thread | right | right |
+
+"A value of each thread" is one for all the compiler can see: the kind is in the record of the block, which each thread
+loads for itself, and all blocks of a group have the same one. WARP cannot take a `switch` with a group sync in one of
+its cases. So:
+
+- **A branch of a whole group is by a value that each thread has loaded, or computed from what it has loaded**, not by a
+  constant or by something that follows from the group's number.
+- **The md5 lists on the console come before its timing for every change of a shader.** No other device has shown this
+  fault, and the wrong shader was faster than the right one.
