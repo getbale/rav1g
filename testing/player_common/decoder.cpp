@@ -1221,7 +1221,8 @@ int BufferLocker::Push(const Rav1gFrame* img) {
   if (params_->rawDecode_ || params_->progress_) {
     uint64_t duration;
     uint64_t stop_decode_time = timer_.GetCurrent(5, &duration);
-    if (frame_counter_) {
+    // A timing run has a line for every frame behind its summary: these two would be a part of what it measures.
+    if (frame_counter_ && !params_->gputime_) {
       double current_frate = (double)frame_counter_ * 1000000.0 / (double)stop_decode_time;
       XB_LOGI << "Current frate " << frame_counter_ << "  " << current_frate;
       XB_LOGI << "## " << frame_counter_ << " " << duration << "(" << stop_decode_time << ")";
