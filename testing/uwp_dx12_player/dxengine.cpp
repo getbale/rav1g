@@ -387,10 +387,10 @@ void DXEngine::OnResize() {
 void DXEngine::OnUpdate() {}
 
 // Render the scene.
-void DXEngine::OnRender(std::shared_ptr<OneRenderTask> task) {
-  if (ready_ && task && !task->shown) {
-    InternalRender(TRUE, task);
-  }
+bool DXEngine::OnRender(std::shared_ptr<OneRenderTask> task) {
+  if (!ready_ || !task || task->shown) return false;
+  InternalRender(TRUE, task);
+  return true;
 }
 
 void DXEngine::InternalRender(BOOL reset, std::shared_ptr<OneRenderTask> task) {

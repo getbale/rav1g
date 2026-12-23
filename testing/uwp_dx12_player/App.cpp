@@ -34,6 +34,36 @@ using namespace Windows::Graphics::Display;
 
 using Microsoft::WRL::ComPtr;
 
+namespace {
+
+// The wait between two looks at whether a frame is due, about a millisecond. Sleep(1) can take up to 15.6 ms,
+// almost the time of a frame at 60 frames a second. Without a wait the render loop keeps a processor busy next to
+// the decoder's threads, and the timing run counts it as the decoder's.
+class ShortWait {
+ public:
+  ShortWait()
+      : timer_(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)) {
+    if (!timer_) XB_LOGW << "No high-resolution timer, error " << GetLastError() << ": the render loop uses Sleep()";
+  }
+  ~ShortWait() {
+    if (timer_) CloseHandle(timer_);
+  }
+  void Wait() {
+    LARGE_INTEGER due;
+    due.QuadPart = -10000;  // From now, in steps of 100 ns.
+    if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+      WaitForSingleObject(timer_, INFINITE);
+    } else {
+      Sleep(1);
+    }
+  }
+
+ private:
+  HANDLE timer_;
+};
+
+}  // namespace
+
 // The DirectX 12 Application template is documented at https://go.microsoft.com/fwlink/?LinkID=613670&clcid=0x409
 
 // The main function is only used to initialize our IFrameworkView class.
@@ -98,6 +128,7 @@ void App::Load(Platform::String ^ entryPoint) {
 // This method is called after the window becomes active.
 void App::Run() {
   DWORD lastPacketNumber = 0;
+  ShortWait pause;
   while (!m_windowClosed) {
     if (m_decoder_state == -1) {
       // Decoder creation failed. Exit
@@ -116,8 +147,8 @@ void App::Run() {
           lastPacketNumber = state.dwPacketNumber;
         }
       }
-      if (m_windowVisible) {
-        m_main->ShowFrame();
+      if (m_windowVisible && !m_main->ShowFrame()) {
+        pause.Wait();
       }
       if (m_main->isJobsDone()) {
         XB_LOGI << "Close main window";
