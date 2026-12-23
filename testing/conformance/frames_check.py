@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Frames in parallel and the pools (docs/phase2-rav1d.md, steps 4 and 5): what a decoder is created
-with, what its budget guard makes of it, a parse that waits for memory, what a panic in the parse does,
+with, what its budget guard makes of it, a parse that waits for memory, what a panic of the decoder does,
 and what the parse of two frames at a time takes.
 
   python testing/conformance/frames_check.py --tool <rav1g-dec.exe> --streams <dir> --out <dir>
                                              --large <name>[:<temporal units>] --small <name>[:<temporal units>]
-                                             [--dense <name>[:<temporal units>]] [--tool-args "<args>"] [--no-timing]
+                                             [--dense <name>[:<temporal units>]] [--key-frames <name>[:<temporal units>]]
+                                             [--tool-args "<args>"] [--no-timing]
 
 <dir> of --streams is what testing/conformance/prepare_streams.sh wrote. --large is a stream above
 2560x1440 (where the library's defaults are four threads and four frames in parse), --small one at or below.
+--key-frames is a stream of key frames only, whose frames wait for nothing of each other in their parse.
 Every run decodes its stream with the reference check.
 
 What is checked:
@@ -30,9 +32,13 @@ What is checked:
     stream whose frames come close to the worst case of the decoder's size (the lossless stream of the
     set), without the switch: it decodes, and the line says how often a tile found the pool empty (not a
     check: whether the frame on the GPU is through by then is a matter of timing).
-  - **A panic in the parse** (-parseopt testpanic: the sink panics in the third frame, on the thread that
-    parses it): the task ends with an error that says so, on the thread of the decode call, on a worker
-    thread with one frame in parse, and on a worker with two; it does not hang.
+  - **A panic of the decoder** in the parse of the third frame (-parseopt testpanic: on the thread of the
+    decode call, on a worker thread with one frame in parse, and on a worker with more), while a frame is
+    recorded (-panictest record:<frame>: with more than one frame in parse on the submission thread, while
+    the frames behind it hold every pipeline slot, and while their tiles wait for memory as well), while a
+    frame is set up with others in parse (-panictest setup:<frame>), and with --key-frames at the begin of
+    a tile while the frames behind it are parsed and hold every slot (-panictest parse:<frame>): the task
+    ends with an error that says so, and does not hang.
   - **Timing**, not a check: the large stream with one and with two frames in parse, in turns
     (-gputime). On WARP the stages run on the same processors, so the wall time of a frame is the
     rasteriser's; the time of the parse is what compares.
@@ -65,6 +71,24 @@ CREATED = (
     ('one, two slots', '-parseframes 1 -t 2 -slots 2', (2, 1, 2), (2, 1, 2)),
     ('the default frames in parse with two slots', '-parseframes 0 -t 4 -slots 2', (4, 1, 2), (4, 1, 2)),
 )
+# A panic of the decoder: (where, flags), with the small stream.
+PANICS = (
+    ('in the parse, on the thread of the decode call', '-parseopt testpanic -t 1'),
+    ('in the parse, on a parser thread, one frame in parse', '-parseopt testpanic -t 4'),
+    ('in the parse, on a parser thread, two frames in parse', '-parseopt testpanic -t 4 -parseframes 2'),
+    ('in the parse, on a parser thread, three frames in parse', '-parseopt testpanic -t 8 -parseframes 3'),
+    ('in the recording, one frame in parse', '-panictest record:3 -t 2'),
+    ('in the recording, two frames in parse', '-panictest record:1 -t 2 -parseframes 2'),
+    ('in the recording, four frames in parse', '-panictest record:1 -t 8 -parseframes 4'),
+    ('in the recording, four frames in parse that wait for memory',
+     '-panictest record:1 -t 8 -parseframes 4 -parseopt poolwait'),
+    ('in the setup of a frame, one frame in parse', '-panictest setup:3 -t 2'),
+    ('in the setup of a frame, two frames in parse', '-panictest setup:3 -t 4 -parseframes 2'),
+)
+# The same with the stream of key frames.
+KEY_FRAME_PANICS = (
+    ('in the parse, the frames behind it hold every slot', '-panictest parse:1 -t 8 -parseframes 4 -slots 3'),
+)
 TIMERS = ('wall between decoded frames', 'cpu entropy/tile decode, wall', 'cpu entropy/tile decode, thread sum',
           'cpu decode thread, setup to submit', 'decode call (aom_codec_decode)')
 TIMING = (('1 frame in parse, 2 threads', '-parseframes 1 -t 2'), ('2 frames in parse, 2 threads', '-parseframes 2 -t 2'),
@@ -80,6 +104,7 @@ def main():
     parser.add_argument('--large', required=True)
     parser.add_argument('--small', required=True)
     parser.add_argument('--dense', default='', help='a stream whose frames come close to the worst case of its size')
+    parser.add_argument('--key-frames', default='', help='a stream of key frames only')
     parser.add_argument('--tool-args', default='')
     parser.add_argument('--no-timing', action='store_true')
     args = parser.parse_args()
@@ -93,14 +118,14 @@ def main():
             name = re.search(r'(?:^|\s)-name\s+(\S+)', line)
             if name:
                 manifest[name.group(1)] = line.split()
-    streams = []
-    for item in (args.large, args.small) + ((args.dense,) if args.dense else ()):
-        name, limit = (item.split(':') + [''])[:2]
-        if name not in manifest:
+    streams = {}
+    for which in ('large', 'small', 'dense', 'key_frames'):
+        name, limit = (getattr(args, which).split(':') + [''])[:2]
+        if name and name not in manifest:
             print('ERROR %s is not a stream of the manifest' % name)
             return 2
-        streams.append((name, ['-limit', limit] if limit else []))
-    (large, large_limit), (small, small_limit) = streams[:2]
+        streams[which] = (name, ['-limit', limit] if limit else [])
+    (large, large_limit), (small, small_limit) = streams['large'], streams['small']
 
     problems = []
     runs = [0]
@@ -218,7 +243,7 @@ def main():
              for label, flags in (('one frame in parse', '-parseframes 1 -t 2'), ('two', '-parseframes 2 -t 2'),
                                   ('four', '-parseframes 4 -t 8'))]
     if args.dense:
-        dense, dense_limit = streams[2]
+        dense, dense_limit = streams['dense']
         waits += [(dense, dense_limit, 'a stream near the worst case, %s' % label, flags, False)
                   for label, flags in (('one frame in parse', '-parseframes 1 -t 1'), ('two', '-parseframes 2 -t 2'))]
     for name, limit, label, flags, must_wait in waits:
@@ -238,21 +263,21 @@ def main():
             line.group(1) if line else '?', line.group(2) if line else '?'))
         print('%s: status %s, %s' % (where, status, line.group(0) if line else 'no MEMORY pools line'))
 
-    # A panic in the parse: an error that says so, and an end.
-    summary += ['', '| A panic in the parse of the third frame | Flags | The task |', '| --- | --- | --- |']
-    for label, flags in (('on the thread of the decode call', '-parseopt testpanic -t 1'),
-                         ('on a parser thread, one frame in parse', '-parseopt testpanic -t 4'),
-                         ('on a parser thread, two frames in parse', '-parseopt testpanic -t 4 -parseframes 2'),
-                         ('on a parser thread, three frames in parse', '-parseopt testpanic -t 8 -parseframes 3')):
-        text, status, _ = run(small, small_limit, flags, 'panic', timeout=300)
-        where = '%s, a panic %s (%s)' % (small, label, flags)
+    # A panic of the decoder: an error that says so, and an end.
+    summary += ['', '| A panic | Flags | The task |', '| --- | --- | --- |']
+    panics = [(small, small_limit) + case for case in PANICS]
+    if args.key_frames:
+        panics += [streams['key_frames'] + case for case in KEY_FRAME_PANICS]
+    for name, limit, label, flags in panics:
+        text, status, _ = run(name, limit, flags, 'panic', timeout=300)
+        where = '%s, a panic %s (%s)' % (name, label, flags)
         said = 'stopped with a panic' in text
         if 'HUNG:' in text:
             problems.append('%s: the task did not end' % where)
         if not said:
-            problems.append('%s: the log does not say that the parser stopped with a panic' % where)
+            problems.append('%s: the log does not say that the decoder stopped with a panic' % where)
         if status == 'pass':
-            problems.append('%s: the task passed; the stream has more than two frames, so the panic was not reached' % where)
+            problems.append('%s: the task passed, so the panic was not reached' % where)
         summary.append('| %s | `%s` | %s |' % (label, flags, 'hung' if 'HUNG:' in text else (
             'ended with the error of the panic' if said and status != 'pass' else 'status %s' % status)))
         print('%s: status %s, %s' % (where, status, 'the panic is reported' if said else 'no report of the panic'))

@@ -1981,8 +1981,8 @@ jobs:
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
-      # What a decoder is created with, the budget guard, a parse that waits for memory, a panic in the
-      # parse, and the time of the parse with one and with two frames in parse
+      # What a decoder is created with, the budget guard, a parse that waits for memory, a panic of the
+      # decoder, and the time of the parse with one and with two frames in parse
       # (testing/conformance/frames_check.py): the 2160p stream, where the library's defaults are two
       # threads and two frames in parse, and the 1080p stream with eight tiles. The budget guard with fixed
       # budgets: a decoder that would not leave the headroom (128 MiB) is created with fewer slots and
@@ -1992,13 +1992,13 @@ jobs:
       # holds one, so its tiles wait in the middle of their parse for the GPU, with one, two and four
       # frames in parse, and the frames are right; the lossless stream fills the pools of its size by
       # itself.
-      - name: What is created, the budget guard, a parse that waits for memory, a panic in the parse, timing
+      - name: What is created, the budget guard, a parse that waits for memory, a panic of the decoder, timing
         if: ${{ !cancelled() && matrix.case == 'setup' }}
         shell: pwsh
         run: |
           python testing/conformance/frames_check.py --tool out/rav1g-dec/rav1g-dec.exe --streams conformance-streams `
             --out out/frames-check --large nf-dvbdash-d2-10b-2160p.ivf --small syn-tiles-10b-1080p.ivf `
-            --dense av1-1-b8-00-quantizer-00.ivf
+            --dense av1-1-b8-00-quantizer-00.ivf --key-frames av1-1-b8-02-allintra.ivf
           if ($LASTEXITCODE -ne 0) { throw "frames in parallel: exit code $LASTEXITCODE (1: a check failed, 2: a run could not be done)" }
 
       # The whole set with two frames in parse on two threads, which is what the library gives a 4K

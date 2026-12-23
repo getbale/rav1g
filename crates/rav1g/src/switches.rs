@@ -43,6 +43,19 @@ pub enum Poison {
     Buffers = 2,
 }
 
+/// Where [`set_panic_test`] has a frame panic: the frame with this number of its decoder, counted from 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PanicTest {
+    #[default]
+    Off,
+    /// While the frame is set up.
+    Setup(u32),
+    /// While the frame is recorded.
+    Record(u32),
+    /// At the begin of a tile of the frame.
+    Parse(u32),
+}
+
 /// Skip film grain synthesis. Set while no frame is in flight.
 pub fn set_skip_film_grain(enable: bool) {
     crate::host::av1_set_skip_film_grain(c_int::from(enable))
@@ -77,6 +90,19 @@ pub fn set_poison_buffers(level: Poison) {
 /// remove the device.
 pub fn set_pipeline_prepare_test(mode: u32) {
     crate::host::av1_set_pipeline_prepare_test(mode.min(2) as c_int)
+}
+
+/// The test of a bug in the decoder (docs/phase2-rav1d.md, "Panics"; `-panictest`): every decoder panics
+/// at one frame. The decode call has to come back with an error, whatever the threads of the decoder wait
+/// for at that moment, and the decoder can be drained and released.
+pub fn set_panic_test(test: PanicTest) {
+    let (place, frame) = match test {
+        PanicTest::Off => (sys::AV1_PANIC_OFF, 0),
+        PanicTest::Setup(frame) => (sys::AV1_PANIC_SETUP, frame),
+        PanicTest::Record(frame) => (sys::AV1_PANIC_RECORD, frame),
+        PanicTest::Parse(frame) => (sys::AV1_PANIC_PARSE, frame),
+    };
+    crate::host::av1_set_panic_test(place, c_int::try_from(frame).unwrap_or(c_int::MAX))
 }
 
 /// The memory statistics of the test programs (docs/memory.md): 0 off, 1 the decoders log a block of

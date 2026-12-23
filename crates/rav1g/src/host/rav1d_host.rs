@@ -1324,6 +1324,7 @@ impl SinkHost for SlotHost {
                 Some(frames) => {
                     let entry = Self::entry(frames, frame);
                     let _timers = frame_timers(&raw const entry.acc as *mut _);
+                    frames.wait_for_panic_test(sys::AV1_PANIC_PARSE, (*entry.td).frame_number);
                     let cm = &entry.header.common;
                     setup_tile(self.dec, entry.td, cm, &tile_info(cm, tile))
                 }

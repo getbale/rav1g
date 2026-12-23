@@ -383,6 +383,10 @@ pub type av1_intra_steps_cb_fn_t = Option<unsafe extern "C" fn(priv_: *mut c_voi
 pub const AV1_POISON_OFF: c_int = 0;
 pub const AV1_POISON_MODE_INFO: c_int = 1;
 pub const AV1_POISON_BUFFERS: c_int = 2;
+pub const AV1_PANIC_OFF: c_int = 0;
+pub const AV1_PANIC_SETUP: c_int = 1;
+pub const AV1_PANIC_RECORD: c_int = 2;
+pub const AV1_PANIC_PARSE: c_int = 3;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct av1_stage_dump_plane {

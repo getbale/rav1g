@@ -422,6 +422,25 @@ void av1_set_poison_buffers(int level);
  * remove the device. */
 void av1_set_pipeline_prepare_test(int mode);
 
+/* The test of a bug in the decoder (-panictest; docs/phase2-rav1d.md,
+ * "Panics"): every decoder panics at its frame number `frame`, counted from 1:
+ *   AV1_PANIC_SETUP   while the frame is set up
+ *   AV1_PANIC_RECORD  while the frame is recorded
+ *   AV1_PANIC_PARSE   at the begin of a tile of the frame
+ * With more than one frame in parse a panic of the last two comes only when the
+ * frames behind this one hold every pipeline slot, so that the thread of the
+ * decode call waits for one (or after a second, when it does not come to that).
+ * The decode call has to come back with an error, whatever the threads of the
+ * decoder wait for at that moment, and the decoder can be drained and
+ * released. */
+enum {
+  AV1_PANIC_OFF = 0,
+  AV1_PANIC_SETUP = 1,
+  AV1_PANIC_RECORD = 2,
+  AV1_PANIC_PARSE = 3
+};
+void av1_set_panic_test(int place, int frame);
+
 /* Stage dumps: a debugging aid of the test programs (-dumpstages). For the
  * frames it is asked for, the decoder copies the buffer a stage of the frame's
  * command list has just written into a readback buffer, right behind the

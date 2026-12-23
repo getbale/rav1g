@@ -201,6 +201,7 @@ fn real_main() -> i32 {
         rav1g::switches::set_pipeline_prepare_test(globals.prepare_test);
         say!("PREPARETEST {}: the pipeline states are compiled on demand (docs/integration.md)", globals.prepare_test);
     }
+    rav1g::switches::set_panic_test(globals.panic_test);
     let pso_start = Instant::now();
     // The decoder's device: the program's D3D12 device and queue, and the pipeline states on it.
     let prepare = globals.prepare.unwrap_or(rav1g::Prepare::ALL);

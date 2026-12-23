@@ -728,6 +728,7 @@ pub(crate) unsafe fn setup_frame_begin(
             (*dec).curr_frame_data = td_ptr;
         }
         td.frame_number = (*dec).frame_number;
+        super::panic_test::at(sys::AV1_PANIC_SETUP, td.frame_number);
 
         let cm = &mut *cm;
         let buf = &mut (*cm.cur_frame).buf;
@@ -1177,6 +1178,7 @@ pub(crate) unsafe fn setup_tile(
         // of the frame run.
         let perf_steps = super::step_time::tile_counts(td, tile_id as usize);
         let td = &*td;
+        super::panic_test::at(sys::AV1_PANIC_PARSE, td.frame_number);
         let t_ptr = td.tile_data.add(tile_id as usize);
         let mut perf_t = super::perf::av1_perf_ticks();
         t_ptr.write_bytes(0, 1);
@@ -1694,6 +1696,7 @@ pub(crate) unsafe fn decode_frame_record(
         (*cm).mi = (*(*td).parse_buffers[Kind::ModeInfo as usize]).host_ptr.cast();
         let mut perf_t = super::perf::av1_perf_ticks();
         prepare_command_buffer(dec);
+        super::panic_test::at(sys::AV1_PANIC_RECORD, (*td).frame_number);
         stage_dump_frame_info(dec, cm);
         let lf_lists = record_front(pbi, dec);
         perf_t = perf_lap(dec, sys::AV1_PERF_CPU_REC_GEN_BLOCKS as usize, perf_t);

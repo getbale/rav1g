@@ -533,6 +533,18 @@ impl Frames {
         }
     }
 
+    /// -panictest: when the frame with this number panics at `place`, waits until the queue has more frames
+    /// than the decoder has slots, so that the thread of the decode call waits for a slot none of them gives
+    /// back (at most a second: it may not come to that).
+    pub(super) fn wait_for_panic_test(&self, place: std::ffi::c_int, frame_number: std::ffi::c_int) {
+        if super::panic_test::due(place, frame_number) {
+            // SAFETY: a number the creation of the decoder has written.
+            let slots = unsafe { (*self.dec).frame_slots } as usize;
+            let has_room = |shared: &mut Shared| shared.order.len() <= slots;
+            drop(self.changed.wait_timeout_while(self.shared(), std::time::Duration::from_secs(1), has_room));
+        }
+    }
+
     /// The header of an entry becomes the header the stages record from.
     ///
     /// # Safety
@@ -656,6 +668,7 @@ impl Frames {
                 // In a decoder whose frames take their frame buffer here, this waits while the pool is
                 // empty, for a frame on the GPU (`frame::take_frame_buffers`).
                 bind_frame_for_record(dec, entry.td, entry.cur, &entry.refs);
+                self.wait_for_panic_test(sys::AV1_PANIC_RECORD, (*entry.td).frame_number);
                 let rec = self.load(entry);
                 let mut fb: av1_decoded_frame_buffer_t = std::mem::zeroed();
                 let mut lap_start = 0;

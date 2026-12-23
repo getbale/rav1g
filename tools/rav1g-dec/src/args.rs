@@ -10,7 +10,7 @@
 
 use crate::say;
 use crate::shim;
-use rav1g::switches::Poison;
+use rav1g::switches::{PanicTest, Poison};
 
 // The player's values (testing/player_common/cmd_parser.h, decoder_creator.h).
 pub const SLOTS_MIN: i32 = 2;
@@ -253,6 +253,19 @@ pub struct Globals {
     pub no_pipeline_wait: bool,
     /// -preparetest <mode>: `rav1g::switches::set_pipeline_prepare_test`.
     pub prepare_test: u32,
+    /// -panictest <place>:<frame>: `rav1g::switches::set_panic_test`.
+    pub panic_test: PanicTest,
+}
+
+/// -panictest <place>:<frame>: `setup`, `parse` or `record`, and the number of the frame, counted from 1.
+fn parse_panic_test(text: &str) -> Result<PanicTest, String> {
+    let (place, frame) = text.split_once(':').unwrap_or((text, ""));
+    match (place, frame.parse::<u32>()) {
+        ("setup", Ok(frame @ 1..)) => Ok(PanicTest::Setup(frame)),
+        ("parse", Ok(frame @ 1..)) => Ok(PanicTest::Parse(frame)),
+        ("record", Ok(frame @ 1..)) => Ok(PanicTest::Record(frame)),
+        _ => Err(format!("-panictest {text}: setup:<frame>, parse:<frame> or record:<frame>, frames counted from 1")),
+    }
 }
 
 /// -prepare <list>: words separated by commas, `RAV1G_PREPARE_ONLY` with their bits: 8, 10 (the bit
@@ -453,6 +466,10 @@ pub fn usage() {
     say!("  -preparetest <mode>   the test of the on-demand states: 1 the device prepares nothing (a decoder creation");
     say!("                        or a frame compiles what it needs), 2 nothing is prepared anywhere (every state at");
     say!("                        its first dispatch). The output is the same");
+    say!("  -panictest <place>:<frame>");
+    say!("                        the test of a bug in the decoder: it panics while this frame, counted from 1, is");
+    say!("                        set up ('setup') or recorded ('record'), or where a tile of it begins ('parse').");
+    say!("                        The task has to end with an error");
     say!("  -playersmoke <dir>    run the decoder code of the test player (testing/player_common) through rav1g.h on");
     say!("                        the device, with the tasks of <dir>/args/args_av1.txt as the player reads them from");
     say!("                        its LocalState (streams relative to <dir>); the player's log goes to stdout. Exit");
@@ -635,6 +652,7 @@ pub fn parse_args(args: &[String], task: &mut Task, mut globals: Option<&mut Glo
                             _ => return Err(format!("-preparetest {mode}: 0, 1 or 2")),
                         };
                     }
+                    "-panictest" => globals.panic_test = parse_panic_test(&value()?)?,
                     _ => return Err(format!("unknown argument '{a}'")),
                 }
             }
