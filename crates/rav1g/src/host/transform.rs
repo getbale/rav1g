@@ -25,6 +25,8 @@ const TX_TYPES: usize = TX_SIZES_ALL as usize + 1;
 /// Where the blocks of each type of a tile start in the sorted list: what `idct_sort_blocks.hlsl` has for every
 /// tile of the frame.
 type SortStarts = [c_int; TX_TYPES];
+/// What a tile takes of the constants of its frame.
+pub(crate) const TILE_CONSTANT_BYTES: usize = size_of::<SortStarts>();
 
 /// The constants of the transform shaders for the frame.
 #[repr(C)]
@@ -126,7 +128,7 @@ pub(crate) unsafe fn idct_front(dec: *mut Av1Core) {
         commands.bind_read(0, buffer(td.parse_buffers[super::pool::Kind::Txb as usize]).location());
         // The starts of all tiles in one table, 80 bytes a tile: a decoder for 3840x2160 takes frames of up to 2,040
         // tiles, and the constants of a frame have a fixed size.
-        let starts = alloc_constant_bytes(&mut td.command_buffer, size_of::<SortStarts>() * tiles.len());
+        let starts = alloc_constant_bytes(&mut td.command_buffer, TILE_CONSTANT_BYTES * tiles.len());
         commands.bind_read(1, starts.location);
         commands.bind_write(2, blocks.location());
         for (index, tile) in tiles.iter().enumerate() {

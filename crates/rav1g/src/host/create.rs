@@ -588,10 +588,13 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     // `film_grain.rs`), then the random offsets of the 32x32 blocks of the largest frame.
     let grain_offsets = super::film_grain::GRAIN_BUFFER_TEMPLATE_BYTES
         + size_of::<i32>() * ((target_width / 32 + 4) * (target_height / 32 + 1)) as usize;
+    // The constants of a frame (`core::alloc_constants`): a block or two of fixed size for each of its stages, about
+    // 35 KiB together, and the starts of the transform block lists of every tile.
+    let constant_bytes = 128 * 1024 + super::transform::TILE_CONSTANT_BYTES * max_tiles as usize;
     for i in 0..cfg.gpu_pipeline_depth {
         let td = &mut dec.frame_thread_data[i as usize];
         td.slot_index = i;
-        request!(assign, td.command_buffer.cb_alloc, mem.buffer(1024 * 1024, DeviceUpload, c"cb_alloc", i));
+        request!(assign, td.command_buffer.cb_alloc, mem.buffer(constant_bytes, DeviceUpload, c"cb_alloc", i));
         request!(assign, td.tile_data, mem.host(size_of::<av1_tile_data>() * max_tiles as usize));
         request!(
             assign,
