@@ -495,9 +495,8 @@ fn ready_of(pieces: &[Records]) -> u64 {
 }
 
 /// The fields of a tile's `av1_tile_data` that the lists write (`av1_mi_push_block` and what it calls:
-/// the index list, the block map, the wavefront's iterations, intra block copy's superblock, the
-/// single-edge schedule, whether the tile has inter blocks), from the lists' copy ([`ListState::tile`])
-/// into the host's record.
+/// the index list, the block map, the wavefront's iterations, intra block copy's superblock, whether
+/// the tile has inter blocks), from the lists' copy ([`ListState::tile`]) into the host's record.
 ///
 /// # Safety
 /// `host` is the tile's record, which no other thread uses; the lists are through.
@@ -514,7 +513,6 @@ unsafe fn lists_back(host: *mut av1_tile_data, lists: &av1_tile_data) {
     host.intra_iter_max = lists.intra_iter_max;
     host.intra_iter_max_uv = lists.intra_iter_max_uv;
     host.intrabc_sb = lists.intrabc_sb;
-    host.intra_single_edge = lists.intra_single_edge;
     host.have_inter |= lists.have_inter;
 }
 

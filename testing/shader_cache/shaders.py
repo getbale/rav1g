@@ -42,8 +42,7 @@ VARIANTS = {
     'shader-pick': [],
 }
 
-# The shaders the default set builds without optimization (-Od): none since the -intraod kernels
-# (intra_main_legacy, intra_main_hbd_legacy) were retired. testing/shader_regs reads the list.
+# The shaders the default set builds without optimization (-Od): none. testing/shader_regs reads the list.
 UNOPTIMIZED = []
 
 # Verify the alternate kernels selected at runtime in the built binary.

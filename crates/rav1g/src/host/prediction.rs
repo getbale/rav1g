@@ -419,7 +419,6 @@ struct IntraData {
     planes: [[c_int; 4]; 3],
     flags: [c_int; 4],
     filter: [[[c_int; 8]; 8]; 5],
-    mode_params_lut: [[[c_int; 4]; 7]; 16],
     sm_weight_arrays: [[c_int; 4]; 128],
     smooth_rows: [[c_int; 4]; 32],
 }
@@ -898,7 +897,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
         if td.intra_iters >= 0 || have_recon {
             let constants = alloc_constants::<IntraData>(&mut td.command_buffer);
             let data = constants.data;
-            let intra_main: *const ComputeShader = if td.is_hbd != 0 {
+            let intra_pred: *const ComputeShader = if td.is_hbd != 0 {
                 &raw const (*lib).shader_intra_pred_hbd
             } else {
                 &raw const (*lib).shader_intra_pred
@@ -917,13 +916,12 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     }
                 }
             }
-            (&raw mut (*data).mode_params_lut).cast::<[c_int; 16 * 7 * 4]>().write(INTRA_MODE_SHADER_PARAMS);
             for i in 0..128 {
                 (*data).sm_weight_arrays[i][0] = c_int::from(SM_WEIGHT_ARRAYS[i]);
                 (*data).smooth_rows[i / 4][i % 4] = c_int::from(SM_WEIGHT_ARRAYS[i]);
             }
 
-            commands.set_layout(pipeline_layout(intra_main));
+            commands.set_layout(pipeline_layout(intra_pred));
             commands.bind_read(0, blocks.location());
             commands.bind_read(1, residuals.location());
             commands.bind_write(3, frame_buffers.location());
@@ -972,7 +970,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 // The lists of the wavefront: per iteration the filter intra blocks, then a list for each size of a
                 // transform block (64x64 down to 4x4 by area) and each kind of prediction.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
-                commands.set_pipeline(pipeline(intra_main));
+                commands.set_pipeline(pipeline(intra_pred));
                 // Intra step timing (step_time.rs): a timestamp in front of the first step of a timed frame.
                 let frame_type = (*cm).current_frame.frame_type as c_int;
                 super::step_time::begin(

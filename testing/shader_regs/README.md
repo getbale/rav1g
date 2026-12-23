@@ -59,9 +59,7 @@ to memory, which costs far more than a lost wave).
 
 `shader threads wave vgprs sgprs lds_bytes scratch_bytes waves_per_simd limit slow_products`
 
-`scratch_bytes` is the scratch memory per lane LLPC reserves (spills or a stack). Today no shader has
-scratch (the one that had, `intra_main_hbd_legacy`, 48 bytes, the `-Od` comparison kernel of `-intraod`,
-is retired).
+`scratch_bytes` is the scratch memory per lane LLPC reserves (spills or a stack). Today no shader has any.
 
 `slow_products` counts the instructions that multiply two integers of 32 bits (`v_mul_lo_u32` and its
 relatives), which RDNA2 executes at a quarter of the rate of its other instructions. Factors that fit 24 bits
