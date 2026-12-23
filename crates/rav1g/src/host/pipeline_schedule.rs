@@ -316,7 +316,7 @@ impl Scheduler {
         let urgent = state.slots.iter().filter(|slot| matches!(slot, Slot::Queued(p) if *p >= Priority::Batch)).count();
         while state.urgent_workers < cap.min(urgent) {
             let scheduler = self.clone();
-            match spawn_thread(move || scheduler.work(true)) {
+            match spawn_thread("rav1g-pipelines", move || scheduler.work(true)) {
                 Ok(handle) => {
                     state.urgent_workers += 1;
                     state.handles.push(handle);
@@ -337,7 +337,7 @@ impl Scheduler {
     fn start_background(self: &Arc<Self>, state: &mut State) {
         if !state.closing && !state.background_worker {
             let scheduler = self.clone();
-            match spawn_thread(move || scheduler.work(false)) {
+            match spawn_thread("rav1g-pipelines-idle", move || scheduler.work(false)) {
                 Ok(handle) => {
                     state.background_worker = true;
                     state.handles.push(handle);

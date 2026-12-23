@@ -1594,7 +1594,7 @@ impl Rav1dHost {
         if frames > 1 {
             let shared = Arc::new(Frames::new(dec, frames, state.descriptions.clone()));
             let thread = FramesPtr(shared.clone());
-            let spawned = spawn_thread(move || {
+            let spawned = spawn_thread("rav1g-submission", move || {
                 let thread = thread;
                 // SAFETY: the decoder joins this thread before it is released (`stop_frames`), and this
                 // is the one thread that records its frames.
