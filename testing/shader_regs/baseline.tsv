@@ -47,7 +47,7 @@ inter_warp	64	64	76	28	11264	0	2.5	lds	19
 inter_scale_warp_compound	64	64	70	44	5120	0	6	lds	40
 inter_ext_borders	64	64	10	16	0	0	16	waves	3
 reconstruct_block	64	64	14	27	0	0	16	waves	5
-loopfilter_vert	64	64	37	26	1536	0	12	vgprs	7
+loopfilter_vert	64	64	50	34	7168	0	4.5	lds	13
 loopfilter_hor	64	64	83	32	4608	0	5	vgprs	12
 inter_2x2chroma_hbd	64	64	45	22	0	0	10	vgprs	2
 inter_compound_diff_chroma_hbd	64	64	166	24	0	0	3	vgprs	20
@@ -67,7 +67,7 @@ intra_filter_prefetch	32	32	41	40	512	0	10	vgprs	23
 intra_filter_prefetch_hbd	32	32	43	39	512	0	10	vgprs	30
 inter_ext_borders_hbd	64	64	13	16	0	0	16	waves	1
 reconstruct_block_hbd	64	64	17	27	0	0	16	waves	5
-loopfilter_vert_hbd	64	64	38	30	1536	0	12	vgprs	7
+loopfilter_vert_hbd	64	64	52	34	11264	0	2.5	lds	13
 loopfilter_hor_hbd	64	64	55	34	2560	0	9	vgprs	12
 inter_scale	64	64	46	28	5120	0	6	lds	6
 inter_scale_2x2chroma	64	64	34	23	4096	0	8	lds	5

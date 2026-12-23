@@ -1885,3 +1885,48 @@ bits (DXC turns `a * w + b * w` into `(a + b) * w`, so their sum has to be seen 
 of them. On the console the stage took as long as before: 0.738 and 0.740 ms a frame with the 40 Mbit/s stream, 0.220
 and 0.219 with film 1, 0.808 and 0.805 with film 2, 0.383 and 0.390 with the 46 Mbit/s stream, 0.160 and 0.158 with the
 one of 8 bits. It waits for memory, not for arithmetic. The shaders stay as they were.
+
+## The vertical loop filter in shared memory (2026-12-23)
+
+### What the shader paid for
+
+The console's GPU fetches memory in lines of 128 bytes, and a store goes out line by line too. How many lines an access
+of a wave touches decides what it costs: a load of 16 bytes a lane takes 8 lines when eight lanes share each of eight
+rows, and 64 when every lane has a row of the frame to itself.
+
+The filter of the vertical edges had a lane for each row. For every edge it loaded two to four words on both sides,
+filtered, and stored them again, and the next edge of the row began when that was done (7.14.1: the edges of a row are
+filtered from left to right). With 16 edges in a row of 64 samples a wave touched 64 lines for each load and each store,
+up to six times an edge.
+
+### What it does now
+
+A group filters an area of 64x64 samples in four steps, with a group sync behind each of the first three:
+
+1. its lanes read which edges there are, and put them together for each block of four rows (with a sync in between);
+2. they load the area into shared memory, eight rows at a time and each lane a piece of eight samples in one of them.
+   All loads of a lane are issued before the first is waited for, and a piece that no edge of its four rows touches is
+   not loaded;
+3. every lane filters all edges of its row there, from left to right;
+4. the pieces that have changed are stored, again eight rows at a time.
+
+Two areas share the samples at the edge between them. What the first edge of an area changes on its left, and what the
+last two edges change in its last piece, is stored by the lane of the row, word by word, and a word that two areas write
+(8 bits, transforms four samples wide) by an exclusive or of the bits that change. So the areas can be filtered in any
+order, as before.
+
+The rows lie 37 words apart in shared memory (21 with 8 bits): with an even number the lanes of a wave would hit the
+same banks.
+
+### On the console
+
+The same decoder with the old filter and with the new one, the mean of two rounds, free running, ms a frame:
+
+| 3840x2160 | vertical edges | GPU busy |
+| --- | --- | --- |
+| film 1, 10-bit | 0.537, 0.316 | 5.45, 5.27 |
+| film 2, 10-bit | 1.305, 0.713 | 10.90, 10.39 |
+| 8-bit, 50 fps, 6 Mbit/s | 0.580, 0.464 | 3.06, 2.96 |
+
+The two other streams of the comparison have no loop filter. The horizontal edges (0.14 to 0.33 ms) were always loaded
+by rows of eight lanes and stay as they are.
