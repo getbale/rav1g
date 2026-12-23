@@ -49,8 +49,7 @@ UNOPTIMIZED = []
 # Verify the alternate kernels selected at runtime in the built binary.
 REQUIRED_BYTECODE = [
     'cdef_filter_v3', 'cdef_filter_v3_sp_tex',
-    'intra_main_prefetch_hbd', 'intra_main_prefetch',
-    'intra_main_single_edge', 'intra_main_single_edge_hbd',
+    'intra_lean', 'intra_lean_hbd',
     'intra_filter_prefetch', 'intra_filter_prefetch_hbd',
     'cdef_lists', 'cdef_lists_v2',
     'gen_lf_blocks_vert', 'gen_lf_blocks_hor',

@@ -14,6 +14,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include "intra_record.h"
 #include "mode_info.h"
 #define MI_FLAGS(mi) (mi.palette_filter_flags >> 24)
 #define MI_ROW(mi) (mi.mi_position & 0xffff)
@@ -66,10 +67,7 @@ WarpedMotionParams local_warp_params(int4 mat0, int2 mat1, int2 angles) {
 #define CompoundTypeDiffY 2
 #define CompoundTypeDiffUv 3
 
-#define IntraSizes 9
 #define ReconstructBlockSizes 36
-#define IntraTypeCount 10
-#define IntraBlockOffset 264
 #define ReconBlockOffset 219
 
 #define DC_PRED 0
@@ -147,8 +145,8 @@ WarpedMotionParams local_warp_params(int4 mat0, int2 mat1, int2 angles) {
 #define InterFilterLut 0x25432010
 
 // The entry of an intra transform block in blocks_indexes: its number in its list, shifted left by 2, with bits for
-// the samples above and to the right (1) and to the left and below (2) that are decoded; and its wavefront iteration,
-// whose list it is in. Every other prediction block has one word there, its number.
+// the samples above and to the right (1) and to the left and below (2) that are decoded; and its list, by the step of the
+// wavefront, the size and the kind of its prediction. Every other prediction block has one word there, its number.
 #define IntraEntrySize 8
 
 StructuredBuffer<MB_MODE_INFO> buffer_mi : register(t0);
@@ -178,11 +176,16 @@ cbuffer GenBlockData : register(b0) {
   // (the compiler makes such loads unconditional), from places that are not in the grid: it gets this
   // entry, so that no load leaves the buffer.
   uint cb_mi_grid_last;
-  int cb_reserved;
+  // The logarithm of the bytes of a sample.
+  uint cb_sample_log;
   int4 cb_wedge_offsets[22];  //??
   int4 cb_dist_wtd[8 * 8];
   int4 cb_lossless_seg[8];
   int4 cb_global_warp[8];
+  // Stride and offset of each plane of the frame, and of its residuals.
+  int4 cb_planes[3];
+  // dx and dy of 7.11.2.4 for each directional mode and angle delta.
+  int4 cb_angle_steps[8 * 7];
   struct {
     WarpedMotionParams params;
     int pad;
@@ -253,6 +256,9 @@ int next_cpu_block(int list, inout int index_addr) {
   index_addr += 4;
   return blocks_index_base.Load(4 * list) + number;
 }
+// dx and dy of the angle of an intra block by its flags (intra_record.h); of no meaning when its mode is not directional.
+int2 angle_steps(uint flags) { return cb_angle_steps[((flags >> 6) & 7) * 7 + min((flags >> 28) & 7, 6)].xy; }
+
 // Where an intra list of the tile starts.
 int list_start(uint type_index) {
   return blocks_index_base.Load(4 * min(cb_index_offset + type_index, cb_block_map_last));
@@ -790,8 +796,6 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
         mode_info0 = txh | (MI_FILTER_INTRA_MODE(mi) << 4);
       }
 
-      const int type_size = txw + txh;
-      const int type_idx_base = use_filter ? IntraBlockOffset : (IntraBlockOffset - 1 - type_size);
       cnt_x >>= unit_x_log;
       cnt_y >>= unit_y_log;
 
@@ -829,8 +833,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                     (have_left ? min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? min(subblk_h, yd) : 0);
               }
 
-              const int type_index = entry.y * IntraTypeCount + type_idx_base;
-              const int dst_ptr = intra_base + list_start(type_index) + (block_index >> 2);
+              const int dst_ptr = intra_base + list_start(entry.y) + (block_index >> 2);
 
               uint4 block;
               block.x = col | (row << 16);
@@ -839,6 +842,9 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                         (left_available ? (dir_left_filter << 26) : 0);
               block.z = mode_info0;
               block.w = 0;
+              if (!use_filter)
+                block = intra_record(block.x, block.y, mode_info0, txh, cb_planes[0], cb_planes[0], cb_sample_log,
+                                     angle_steps(block.y), !disable_edge_filter);
               STORE_PRED(pred_blocks, Store4, dst_ptr * 16, block);
             }
           }
@@ -926,7 +932,6 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
         need_above = 0;
       }
 
-      const int type_idx_base = IntraBlockOffset - 1 - txw_uv - txh_uv;
       const int cnt_y_uv = 1 << (bh_log_uv - txh_uv - unit_y_log);
       const int cnt_x_uv = 1 << (bw_log_uv - txw_uv - unit_x_log);
       for (int unit_y = 0; unit_y <= unit_y_log; ++unit_y) {
@@ -962,23 +967,21 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                     (have_left ? min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? min(subblk_h, yd) : 0);
               }
 
-              const int type_index = entry.y * IntraTypeCount + type_idx_base;
-              int dst_ptr = intra_base + list_start(type_index) + (block_index >> 2);
+              int dst_ptr = intra_base + list_start(entry.y) + (block_index >> 2);
               dst_ptr *= 16;
 
               uint uv_mode = mode_flags_base | (above_available << 10) | (left_available << 16) |
                              (above_available ? (dir_above_filter << 24) : 0) |
                              (left_available ? (dir_left_filter << 26) : 0);
-              uint4 block;
-              block.x = col | (row << 16);
-              block.y = uv_mode | mode_u;
-              block.z = mode_info0;
-              block.w = 0;
-              STORE_PRED(pred_blocks, Store4, dst_ptr, block);
-
+              const uint place = col | (row << 16);
+              const int2 steps = angle_steps(uv_mode);
+              STORE_PRED(pred_blocks, Store4, dst_ptr,
+                         intra_record(place, uv_mode | mode_u, mode_info0, txh_uv, cb_planes[1], cb_planes[0],
+                                      cb_sample_log, steps, !disable_edge_filter));
               dst_ptr += 16;
-              block.y = uv_mode | mode_v;
-              STORE_PRED(pred_blocks, Store4, dst_ptr, block);
+              STORE_PRED(pred_blocks, Store4, dst_ptr,
+                         intra_record(place, uv_mode | mode_v, mode_info0, txh_uv, cb_planes[2], cb_planes[0],
+                                      cb_sample_log, steps, !disable_edge_filter));
             }
           }
         }

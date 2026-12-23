@@ -25,6 +25,7 @@
 //   both halves of a word.
 
 #include "int24.h"
+#include "intra_record.h"
 
 cbuffer IntraDataCommon : register(b0) {
   int4 cb_planes[3];
@@ -175,15 +176,13 @@ void load_five(uint address, out uint samples[5]) {
 #endif
 }
 
-// Intra block copy (7.11.3.2 with the filter of half a sample, 7.11.3.4). source: the sample the block's first one is
-// copied from, in samples, and two bits for half a sample to the right and down.
-uint4 predict_block_copy(uint source, uint stride, uint x, uint y) {
-  const bool half_x = ((source >> 30) & 1) != 0;
-  const uint address = (source & 0x3fffffff) * SAMPLE_BYTES + (y & 63) * u24(stride) + x * UNIT_BYTES;
+// Intra block copy (7.11.3.2 with the filter of half a sample, 7.11.3.4): the four samples from address on, or between
+// them and their neighbours to the right and in the next row.
+uint4 predict_block_copy(uint address, uint stride, bool half_x, bool half_y) {
   uint row0[5];
   uint row1[5];
   load_five(address, row0);
-  load_five(address + (source >> 31) * stride, row1);
+  load_five(address + (half_y ? stride : 0), row1);
   // Both rows and both columns count, the same one twice where there is no half sample.
   uint4 pixels;
   [unroll] for (uint i = 0; i < 4; ++i) {
@@ -193,16 +192,23 @@ uint4 predict_block_copy(uint source, uint stride, uint x, uint y) {
   return pixels;
 }
 
+// V takes four samples of the row above, H one of the left column four times: the last one of the unit beside the block.
 uint4 predict_copy(Block block, uint flags, uint source, out int2 residual) {
-  // V takes four samples of the row above, H one of the left column four times.
-  const bool horizontal = (flags & 1) != 0;
-  const Unit unit = load_unit(above_address(block, block.x));
-  const uint word = dst_frame.Load(left_address(block, block.y));
+  const bool horizontal = (flags & COPY_HORIZONTAL) != 0;
+  const bool block_copy = (flags & COPY_BLOCK) != 0;
+  const uint beside = block.pixel - UNIT_BYTES + (min(block.y, 4 * block.left - 1) & 63) * u24(block.stride);
+  const uint left_unit = block.left ? beside : block.pixel - block.stride;
+  const uint copied = (source & 0x3fffffff) * SAMPLE_BYTES + block.y * u24(block.stride) + block.x * UNIT_BYTES;
+  const uint address = block_copy ? copied : horizontal ? left_unit : above_address(block, block.x);
+  const uint4 samples = samples_of(load_unit(address & ~3u));
   residual = load_residual(block);
-  const uint4 above = above_samples(block, block.x, unit);
-  const uint left = left_sample(block, word);
-  uint4 pixels = (horizontal ? left.xxxx : above) + hold(residual);
-  [branch] if (flags & 2) pixels = predict_block_copy(source, block.stride, block.x, block.y);
+  const uint left = block.left ? samples.w : samples.x;
+  const uint4 above = block.x < block.above ? samples : samples.wwww;
+  uint4 pixels = horizontal ? left.xxxx : above;
+  if ((block.above | block.left) == 0) pixels = horizontal ? PIXEL_MID + 1 : PIXEL_MID - 1;
+  pixels += hold(residual);
+  [branch] if (block_copy)
+    pixels = predict_block_copy(copied, block.stride, ((source >> 30) & 1) != 0, (source >> 31) != 0);
   return pixels;
 }
 
@@ -396,21 +402,21 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   // Without one edge all of it is the first sample of the other one, and so is the corner.
   const uint to_above = block.pixel - block.stride;
   const uint to_left = block.pixel - SAMPLE_BYTES;
-  const uint start_above = block.above ? to_above : to_left;
-  const uint start_left = block.left ? to_left : to_above;
-  const bool both = block.above && block.left;
-  const bool none = (block.above | block.left) == 0;
+  const uint start_above = (angle & ANGLE_ABOVE_IS_LEFT) ? to_left : to_above;
+  const uint start_left = (angle & ANGLE_LEFT_IS_ABOVE) ? to_above : to_left;
+  const uint corner_at = start_above - ((flags >> 15) & 1) * SAMPLE_BYTES;
+  const bool none = (flags >> 16) != 0;
   const uint start = from_left ? start_left : start_above;
   const uint step = u24(from_left ? block.stride : SAMPLE_BYTES);
   const int last = max((int)(4 * units) - 1, 0);
   const uint low_at = start + (min((int)(2 * k), last) & 127) * step;
   const uint high_at = start + (min((int)(2 * k + 1), last) & 127) * step;
-  const uint corner_at = start_above - (both ? SAMPLE_BYTES : 0);
+  const bool corner_filter = (angle & ANGLE_CORNER_FILTER) != 0;
   uint above_word = 0;
   uint left_word = 0;
   [branch] if (!small) {
-    above_word = load_word(start_above);
-    left_word = load_word(start_left);
+    above_word = load_word(corner_filter ? start_above : corner_at);
+    left_word = load_word(corner_filter ? start_left : corner_at);
   }
   const uint low_word = load_word(low_at);
   const uint high_word = load_word(high_at);
@@ -422,7 +428,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   uint corner = none ? PIXEL_MID : sample_of(corner_word, corner_at);
   [branch] if (!small) {  // 7.11.2.7 (without any edge the two others are the corner less and plus one)
     const uint sides = none ? 2 * PIXEL_MID : sample_of(above_word, start_above) + sample_of(left_word, start_left);
-    corner = (angle & (1u << 28)) ? (5 * sides + 6 * corner + 8) >> 4 : corner;
+    corner = corner_filter ? (5 * sides + 6 * corner + 8) >> 4 : corner;
   }
   // In front of each edge is the corner, twice: the first thread of the edge writes it.
   const uint words = first * (RAW_WORDS + EDGE_WORDS);
@@ -435,7 +441,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   // the last sample above there is a word for the predictor to read and not to use.
   const uint shift = from_left ? shift_left : shift_above;
   const uint edges = words + (RAW_WORDS << min(area_log, 6)) + 2;
-  const uint edges_left = edges + (flags >> 7);
+  const uint edges_left = edges + ((flags >> 7) & 255);
   const uint edge = (from_left ? edges_left : edges) + (k << (1 + shift));
   const bool ends = wi + 1 == (from_left ? pairs : pairs_above);
   const uint before = gs_words[slot - 1];
@@ -444,7 +450,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   // Between 90 and 180 degrees the filter ends with the samples that are there (numPx of 7.11.2.4). In the other modes
   // all samples behind them are the same, and so is what the filter makes of them.
   const uint coded_strength = (angle >> (from_left ? 26 : 24)) & 3;
-  const uint strength = (angle >> 31) && k >= 2 * units ? 0 : coded_strength;
+  const uint strength = (angle & ANGLE_BETWEEN) && k >= 2 * units ? 0 : coded_strength;
   const uint sum = filter_pair(before, pair, behind, strength);
   uint2 pixel_pair = uint2((sum >> 4) & 0xfff, sum >> 20);
   gs_words[k ? edge : edge - 1 - shift] = corner;
@@ -519,7 +525,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
 
   Block block;
   const uint width_log = record.z & 7;
-  const bool chroma = (record.x & (1u << 30)) != 0;
+  const bool chroma = (record.x & RECORD_CHROMA) != 0;
   block.pixel = record.x << 2;
   block.stride = (uint)(chroma ? cb_planes[1].x : cb_planes[0].x);
   block.above = (record.z >> 3) & 63;
@@ -529,7 +535,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   block.y = (at >> width_log) & 63;
   block.x = at & ((1u << width_log) - 1);
   block.residual = (record.y << 3) + block.y * u24((uint)(chroma ? cb_planes[1].z : cb_planes[0].z)) + block.x * 8;
-  block.coded = (record.y & 0x80000000) != 0;
+  block.coded = (record.y & RECORD_CODED) != 0;
   const uint flags = record.z >> 15;
   const uint address = block.pixel + block.y * u24(block.stride) + block.x * UNIT_BYTES;
 
@@ -549,7 +555,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
     } else {
       pixels = predict_copy(block, flags, record.w, residual);
     }
-    [branch] if (record.x & 0x80000000) {  // inter-intra: 7.11.3.15 with the mask at record.w
+    [branch] if (record.x & RECORD_BLEND) {  // inter-intra: 7.11.3.15 with the mask at record.w
       const uint masks = wedge_mask.Load((record.w << 6) + at * 4);
       const uint4 mask = uint4(masks & 255, (masks >> 8) & 255, (masks >> 16) & 255, masks >> 24);
       const uint4 inter = samples_of(load_unit(address));

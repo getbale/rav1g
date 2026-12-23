@@ -65,6 +65,7 @@ pub(crate) mod obu;
 mod output;
 mod panic_test;
 pub(crate) use panic_test::av1_set_panic_test;
+mod intra_dispatch;
 mod parse_failure;
 mod perf;
 mod pipeline_schedule;

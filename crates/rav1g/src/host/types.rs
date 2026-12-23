@@ -119,10 +119,8 @@ pub struct compute_shader_lib {
     pub shader_loop_rest_wiener_sp_tex: ComputeShader,
     pub shader_cdef_filter_v3: ComputeShader,
     pub shader_cdef_filter_v3_sp_tex: ComputeShader,
-    pub shader_intra_main_prefetch_hbd: ComputeShader,
-    pub shader_intra_main_single_edge: ComputeShader,
-    pub shader_intra_main_single_edge_hbd: ComputeShader,
-    pub shader_intra_main_prefetch: ComputeShader,
+    pub shader_intra_lean: ComputeShader,
+    pub shader_intra_lean_hbd: ComputeShader,
     pub shader_intra_filter_prefetch: ComputeShader,
     pub shader_intra_filter_prefetch_hbd: ComputeShader,
     pub shader_filmgrain_filter: ComputeShader,
@@ -741,9 +739,14 @@ pub const ImagePoolSize: c_int = 16;
 pub const Inter2x2ArrOffset: c_int = 216;
 pub const InterCountsAll: c_int = 219;
 pub const InterSizesAllCommon: c_int = 24;
-pub const IntraBlockOffset: c_int = 264;
+/// The lists of a step of the intra wavefront, behind those of the reconstruction: for each size of a transform block,
+/// from 64x64 down to 4x4 by area, a list for each kind of prediction (`blocks::intra_kind`), then the filter intra
+/// blocks.
+pub const IntraBlockOffset: c_int = InterCountsAll + ReconstructBlockSizes;
 pub const IntraSizes: c_int = 9;
-pub const IntraTypeCount: c_int = 10;
+pub const IntraKinds: c_int = 6;
+pub const IntraFilterList: c_int = IntraSizes * IntraKinds;
+pub const IntraTypeCount: c_int = IntraFilterList + 1;
 pub const MemoryTypeCount: c_int = 6;
 pub const ObmcAbove: c_int = 8;
 pub const ObmcLeft: c_int = 9;
