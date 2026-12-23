@@ -84,11 +84,15 @@ mod tests {
     fn clear_area(buffer: &mut [u8], planes: &[(c_int, c_int); 3], word: u32) {
         let (col, row) = ((word & 0xffff) as usize, (word >> 16) as usize);
         let [(y_stride, _), (uv_stride, u), (_, v)] = planes.map(|(stride, offset)| (stride as usize, offset as usize));
+        let mut store = |at: usize| buffer[at..at + 16].fill(0);
         for lane in 0..64 {
-            let luma = col * 128 + (row * 64 + lane) * y_stride;
-            buffer[luma..luma + 128].fill(0);
-            let chroma = if lane < 32 { u } else { v } + col * 64 + (row * 32 + (lane & 31)) * uv_stride;
-            buffer[chroma..chroma + 64].fill(0);
+            let luma = col * 128 + (lane & 7) * 16 + (row * 64 + (lane >> 3)) * y_stride;
+            (0..64).step_by(8).for_each(|i| store(luma + i * y_stride));
+            let chroma = col * 64 + (lane & 3) * 16 + (row * 32 + (lane >> 2)) * uv_stride;
+            for j in (0..32).step_by(16) {
+                store(u + chroma + j * uv_stride);
+                store(v + chroma + j * uv_stride);
+            }
         }
     }
 
@@ -120,7 +124,7 @@ mod tests {
             let used: Vec<u8> = (0..cols * rows).map(|_| u8::from(random(&mut seed, 3) == 0)).collect();
             let before = memory.clone();
             clear_list(&used, cols, all).for_each(|word| clear_area(&mut memory, &planes, word));
-            for y in (0..coded_h).step_by(2) {
+            for y in 0..coded_h {
                 for x in (0..coded_w).step_by(8) {
                     let cleared = all || used[(y / 64) * cols as usize + x / 64] != 0;
                     for plane in 0..3 {

@@ -867,9 +867,12 @@ every depth, and the first buffer is as large as the largest of its uses.
   prediction reads the residuals of its block only if the block has some (`skip` 0, AV1 5.11.11: the shaders add
   them under the same condition), so only the 64x64 areas with such a block are cleared. The thread that counts
   the lists of a tile marks them (`residual_areas`, a byte an area), and the recording puts their list into the
-  constants of the frame: 4 bytes an area, 8 KiB at most at 4K. `fill_buffer.hlsl` clears an area a group. Of the
-  areas of a frame 17 and 60 % have residuals in the two films, 79 % in `j4k40`, 20 % in `fg4k_300` and 6 % in
-  `a1_8b4k_300`. A stage dump of the residuals clears all.
+  constants of the frame: 4 bytes an area, 8 KiB at most at 4K. Of the areas of a frame 17 and 60 % have residuals in
+  the two films, 79 % in `j4k40`, 20 % in `fg4k_300` and 6 % in `a1_8b4k_300`. A stage dump of the residuals clears
+  all. `fill_buffer.hlsl` clears an area a group, and each store of its wave writes whole rows of the area. The first
+  version had a row a lane, so that a store touched 64 lines of 128 bytes instead of 8: on the console a whole frame
+  would have taken 0.9 ms (worked out from `gen_blocks` of four clips with 6 to 79 % of the areas), and `j4k40` was
+  0.4 ms a frame slower than with the clear of everything.
 - *Checked:* `rav1g-parse-check` works the areas out from the records of every frame, 4x4 unit by unit, and holds
   the marks against them; `testing/residual_clear_check` holds the list and the addresses of the shader against
   what the predictions load, in a buffer that is full of other values before every frame. The 244 vectors pass as
