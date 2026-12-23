@@ -35,6 +35,9 @@ What runs, at most 4 at a time (`-j N` for fewer), heaviest first:
   `testing/shader_cache/shaders.py` with the Linux DXC of `shader_regs` (cached by content in
   `~/.cache/rav1g/precheck`). Without one of the tools or the bytecode the check says so in one line and
   is skipped. The cargo runs go through `heavy-run` when the host has it.
+- `upstream`: the first step of the job `rav1d`, `third_party/rav1d/upstream_diff.sh`: every file of the copy is
+  upstream's or on the list of the changed ones. The checkout of upstream is fetched once, into
+  `~/.cache/rav1g/precheck/upstream-rav1d`.
 - `shader_regs`: the register and occupancy check of the job `shader-regs`
   ([`shader_regs/README.md`](shader_regs/README.md)), when its pinned tools have been fetched once
   (`python3 testing/shader_regs/shader_regs.py fetch`); else skipped with one line.

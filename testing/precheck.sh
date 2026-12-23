@@ -53,6 +53,7 @@ seq_header|sh testing/seq_header_check/run.sh --mutate|testing/seq_header_check/
 residual_clear|sh testing/residual_clear_check/run.sh --mutate|testing/residual_clear_check/* crates/rav1g/src/host/residual*
 sm6test|sh testing/sm6test/run.sh|testing/sm6test/*
 perf_stats|precheck_perf_stats|testing/player_common/* $LIBAOM
+upstream|precheck_upstream|third_party/rav1d/*
 steptime|sh testing/steptime/run.sh|testing/steptime/*
 fmt|precheck_fmt|@
 mapping|sh testing/precheck.sh --check-mapping|@
@@ -145,6 +146,25 @@ precheck_perf_stats() {
     "$t/perf_stats_test" || status=$?
   rm -rf "$t"
   return "$status"
+}
+
+# The first step of the job rav1d: the copy in third_party/rav1d is upstream at the commit of UPSTREAM with the
+# changes that are listed. The checkout of upstream is fetched once (124 MB) and stays in the cache; it may
+# be a link to one elsewhere.
+precheck_upstream() {
+  upstream=${XDG_CACHE_HOME:-$HOME/.cache}/rav1g/precheck/upstream-rav1d
+  repository=$(awk '$1 == "repository" { print $2 }' third_party/rav1d/UPSTREAM)
+  commit=$(awk '$1 == "commit" { print $2 }' third_party/rav1d/UPSTREAM)
+  if [ "$(git -C "$upstream" rev-parse HEAD 2> /dev/null)" != "$commit" ]; then
+    echo "fetching $repository at $commit"
+    [ -d "$upstream" ] || git init -q "$upstream"
+    if ! { git -C "$upstream" fetch -q --depth 1 "$repository" "$commit" &&
+      git -C "$upstream" checkout -q --detach FETCH_HEAD; }; then
+      echo "SKIP: upstream could not be fetched into $upstream"
+      return 0
+    fi
+  fi
+  sh third_party/rav1d/upstream_diff.sh "$upstream"
 }
 
 precheck_shader_regs() {
