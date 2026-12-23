@@ -12,6 +12,7 @@ trap 'exit 130' INT TERM HUP
 
 python3 "$sync/to_cpp.py" "$shaders/restoration.h" "$work/restoration.gen.h"
 python3 "$sync/to_cpp.py" "$shaders/output_sp.h" "$work/output_sp.gen.h"
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 python3 "$sync/to_cpp.py" "$shaders/loop_restoration.hlsl" "$work/optimized.gen.h" "$work/optimized.entry.h"
 
 # The parameter sets the Rust host puts in the constant buffer.
