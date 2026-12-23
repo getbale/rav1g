@@ -745,14 +745,14 @@ pub const ImagePoolSize: c_int = 16;
 pub const Inter2x2ArrOffset: c_int = 216;
 pub const InterCountsAll: c_int = 219;
 pub const InterSizesAllCommon: c_int = 24;
-/// The lists of a step of the intra wavefront, behind those of the reconstruction: for each size of a transform block,
-/// from 64x64 down to 4x4 by area, a list for each kind of prediction (`blocks::intra_kind`), then the filter intra
-/// blocks.
+/// The lists of a step of the intra wavefront, behind those of the reconstruction: the filter intra blocks, then for each
+/// size of a transform block, from 64x64 down to 4x4 by area, a list for each kind of prediction (`blocks::intra_kind`).
 pub const IntraBlockOffset: c_int = InterCountsAll + ReconstructBlockSizes;
 pub const IntraSizes: c_int = 9;
 pub const IntraKinds: c_int = 6;
-pub const IntraFilterList: c_int = IntraSizes * IntraKinds;
-pub const IntraTypeCount: c_int = IntraFilterList + 1;
+pub const IntraFilterList: c_int = 0;
+pub const IntraSizeLists: c_int = IntraFilterList + 1;
+pub const IntraTypeCount: c_int = IntraSizeLists + IntraSizes * IntraKinds;
 pub const MemoryTypeCount: c_int = 6;
 pub const ObmcAbove: c_int = 8;
 pub const ObmcLeft: c_int = 9;

@@ -76,9 +76,10 @@ ByteAddressBuffer residuals : register(t1);
 ByteAddressBuffer wedge_mask : register(t2);
 
 // Experiment: formulations of the branch by the kind. The console's shader compiler loses a comparison of the kind when
-// another comparison is made between it and the branch (package 457: smooth, Paeth and copy blocks).
-// 1: a switch instead of a chain of branches; 2: no comparison in the addresses of the edges behind the first branch;
-// 4: the kind is that of the first lane.
+// another comparison is made between it and the branch (package 457: smooth, Paeth and copy blocks); WARP ends with an
+// access violation at a switch with barriers in it.
+// 0: a chain of branches; 1: a switch, the filter blocks in it; 2: a chain of branches whose condition is each lane's own for
+// all the compiler knows; 3: a switch of that; 4: a switch behind a branch for the filter blocks.
 #ifndef INTRA_VARIANT
 #define INTRA_VARIANT 0
 #endif
@@ -130,14 +131,6 @@ struct Block {
   uint y;
   uint residual;  // the address of the thread's residuals
   bool coded;     // it has some
-#if INTRA_VARIANT & 2
-  // The first unit of the row above, or the unit beside the block, and the last unit from there on; the word with the first
-  // sample of the left column, or of the row above, and the last row from there on.
-  uint above_row;
-  uint above_last;
-  uint left_column;
-  uint left_last;
-#endif
 };
 
 // The first sample of a word of the frame, and its last one.
@@ -208,14 +201,10 @@ uint last_of(Unit unit) { return unit.y >> 16; }
 
 // Four samples of the row above, from 4 * unit on. Where it ends its last sample goes on; without a row above all of it
 // is the first sample of the left column (7.11.2), which is the last one of the unit beside the block.
-#if INTRA_VARIANT & 2
-uint above_address(Block block, uint unit) { return block.above_row + min(unit, block.above_last) * UNIT_BYTES; }
-#else
 uint above_address(Block block, uint unit) {
   const uint row = block.pixel - block.stride + min(unit, block.above - 1) * UNIT_BYTES;
   return block.above ? row : block.pixel - UNIT_BYTES;
 }
-#endif
 uint4 above_samples(Block block, uint unit, Unit loaded) {
   const uint4 samples = samples_of(loaded);
   const uint4 row = unit < block.above ? samples : samples.wwww;
@@ -223,14 +212,10 @@ uint4 above_samples(Block block, uint unit, Unit loaded) {
 }
 
 // A sample of the left column. Behind its end the last one goes on; without a left column it is the first sample above.
-#if INTRA_VARIANT & 2
-uint left_address(Block block, uint row) { return block.left_column + (min(row, block.left_last) & 127) * u24(block.stride); }
-#else
 uint left_address(Block block, uint row) {
   const uint column = block.pixel - 4 + (min(row, 4 * block.left - 1) & 127) * u24(block.stride);
   return block.left ? column : block.pixel - block.stride;
 }
-#endif
 uint left_sample(Block block, uint word) {
   const uint sample = block.left ? last_sample(word) : first_sample(word);
   return (block.above | block.left) ? sample : PIXEL_MID + 1;
@@ -726,20 +711,20 @@ void predict_filter(uint4 record, uint lane) {
 // The work of a thread group: blocks of 1 << area_log threads each, from `first` on; those from `behind` on are not its own.
 // thread: of the thread among all threads of those blocks.
 void predict(uint kind_of_group, uint first, uint behind_list, uint thread, uint area_log, uint lane) {
-#if INTRA_VARIANT & 4
-  const uint kind = WaveReadLaneFirst(kind_of_group);
-#else
-  const uint kind = kind_of_group;
-#endif
-#if !(INTRA_VARIANT & 1)
-  [branch] if (kind == KIND_FILTER) {
-    predict_filter(pred_blocks.Load4(first << 4), lane);
-    return;
-  }
-#endif
   const uint number = first + (thread >> area_log);
   // The threads behind the last block of a list do the work of that block again, and store nothing.
   const uint4 record = pred_blocks.Load4(min(number, behind_list - 1) << 4);
+#if INTRA_VARIANT == 2 || INTRA_VARIANT == 3
+  const uint kind = kind_of_group | hold((int2)record.xy);
+#else
+  const uint kind = kind_of_group;
+#endif
+#if INTRA_VARIANT == 0 || INTRA_VARIANT == 2 || INTRA_VARIANT == 4
+  [branch] if (kind == KIND_FILTER) {
+    predict_filter(record, lane);
+    return;
+  }
+#endif
   const uint at = thread & ((1u << area_log) - 1);
 
   Block block;
@@ -757,16 +742,11 @@ void predict(uint kind_of_group, uint first, uint behind_list, uint thread, uint
   block.coded = (record.y & RECORD_CODED) != 0;
   const uint flags = record.z >> 15;
   const uint address = block.pixel + block.y * u24(block.stride) + block.x * UNIT_BYTES;
-#if INTRA_VARIANT & 2
-  block.above_row = block.pixel - (block.above ? block.stride : UNIT_BYTES);
-  block.above_last = max(block.above, 1) - 1;
-  block.left_column = block.pixel - (block.left ? 4 : block.stride);
-  block.left_last = max(4 * block.left, 1) - 1;
-#endif
 
-  uint4 pixels;
-  int2 residual;
-#if INTRA_VARIANT & 1
+  uint4 pixels = 0;
+  int2 residual = 0;
+  bool stores = number < behind_list;
+#if INTRA_VARIANT & 1 || INTRA_VARIANT == 4
   [branch] switch (kind) {
     case KIND_ANGLE:
       pixels = predict_angle(block, flags, record.w, lane, at, area_log, residual);
@@ -783,9 +763,12 @@ void predict(uint kind_of_group, uint first, uint behind_list, uint thread, uint
     case KIND_SMOOTH:
       pixels = predict_smooth(block, flags, residual);
       break;
+#if INTRA_VARIANT != 4
     case KIND_FILTER:
       predict_filter(record, lane);
-      return;
+      stores = false;
+      break;
+#endif
     default:
       pixels = predict_copy(block, flags, record.w, residual);
       break;
@@ -820,7 +803,7 @@ void predict(uint kind_of_group, uint first, uint behind_list, uint thread, uint
   }
 #endif
 
-  if (number < behind_list) store_unit(address, pixels, residual);
+  if (stores) store_unit(address, pixels, residual);
 }
 
 #ifdef INTRA_FLOW
@@ -879,10 +862,6 @@ uint take_piece() {
   const uint area_log = (list.x >> 16) & 15;
   const uint kind = (list.x >> 20) & 7;
   const uint piece = group.x - (list.x & 0xffff);
-#if INTRA_VARIANT & 1
   predict(kind, list.y, behind_list, (piece << 6) + lane, area_log, lane);
-#else
-  predict(kind, list.y + (kind == KIND_FILTER ? piece : 0), behind_list, (piece << 6) + lane, area_log, lane);
-#endif
 }
 #endif

@@ -12,8 +12,7 @@
 //! other in the buffer of the block records. The shader runs in thread groups of [`GROUP_THREADS`], and every
 //! group has blocks of one list: a list begins with a group of its own, and the threads its last group has left
 //! over do nothing. A dispatch takes up to [`LISTS`] lists, whose places are its inline constants. A list's blocks
-//! end where the next list of the dispatch begins; the filter intra blocks, of which each has a group, have no
-//! use for that end and may be from any place in the buffer.
+//! end where the next list of the dispatch begins: the lists of a dispatch are one behind the other in the buffer.
 
 use crate::gpu::MAX_GROUPS;
 

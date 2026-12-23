@@ -28,9 +28,9 @@ use super::tables::{
 };
 use super::types::{
     Av1Core, CasualInter, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked, ComputeShader,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraFilterList, IntraKinds, IntraSizes, IntraTypeCount,
-    ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data,
-    av1_perf_inter_tile, av1_stage_dump_region,
+    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraFilterList, IntraKinds, IntraSizeLists, IntraSizes,
+    IntraTypeCount, ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp,
+    av1_frame_thread_data, av1_perf_inter_tile, av1_stage_dump_region,
 };
 use crate::gpu::{BufferRef, Commands};
 use crate::sys::{
@@ -969,8 +969,8 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             if td.intra_iters >= 0 {
                 commands.bind_read(2, mask_lut.location());
-                // The lists of the wavefront: per iteration a list for each size of a transform block (64x64 down to
-                // 4x4 by area) and each kind of prediction, then the filter intra blocks.
+                // The lists of the wavefront: per iteration the filter intra blocks, then a list for each size of a
+                // transform block (64x64 down to 4x4 by area) and each kind of prediction.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
                 if flow != 0 {
                     // The counter of a step and what it is at behind the step: 127 of them in turn, 256 bytes apart. They only count
@@ -1007,7 +1007,8 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         add(list_range(offsets, base + IntraFilterList as usize), 6, IntraKinds);
                         for size in 0..IntraSizes {
                             for kind in 0..IntraKinds {
-                                let list = list_range(offsets, base + (size * IntraKinds + kind) as usize);
+                                let list =
+                                    list_range(offsets, base + (IntraSizeLists + size * IntraKinds + kind) as usize);
                                 add(list, 10 - size as u32, kind);
                             }
                         }
@@ -1080,7 +1081,10 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     add(filtered, 6, IntraKinds);
                     for (size, blocks) in sizes.iter_mut().enumerate() {
                         for kind in 0..IntraKinds {
-                            let list = list_range(offsets, base + size * IntraKinds as usize + kind as usize);
+                            let list = list_range(
+                                offsets,
+                                base + IntraSizeLists as usize + size * IntraKinds as usize + kind as usize,
+                            );
                             *blocks += list.1;
                             // Threads of 4x1 samples: 1024 of them in a 64x64 block down to 4 in a 4x4.
                             add(list, 10 - size as u32, kind);

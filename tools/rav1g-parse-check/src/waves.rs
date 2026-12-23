@@ -22,7 +22,7 @@ use std::ffi::c_int;
 use crate::compare::Report;
 use crate::host::blocks::{BLOCK_MAP_WARP, is_interintra_pred};
 use crate::host::tables::{MI_SIZE_HIGH_LOG2, MI_SIZE_WIDE_LOG2, TX_SIZE_HIGH_LOG2, TX_SIZE_WIDE_LOG2};
-use crate::host::types::{IntraBlockOffset, IntraFilterList, IntraKinds, IntraTypeCount};
+use crate::host::types::{IntraBlockOffset, IntraFilterList, IntraKinds, IntraSizeLists, IntraTypeCount};
 use crate::plain::{Arena, TileBounds};
 use crate::sys::{MB_MODE_INFO, av1_tile_data};
 
@@ -234,7 +234,7 @@ impl Tile<'_> {
             Prediction::Intra(..) => 1,
             _ => 0,
         };
-        let place = if filter_intra { IntraFilterList } else { (8 - size) * IntraKinds + kind };
+        let place = if filter_intra { IntraFilterList } else { IntraSizeLists + (8 - size) * IntraKinds + kind };
         if step < 0 || list != IntraBlockOffset + step * IntraTypeCount + place || list > 1 << 26 {
             report.difference("wavefront step", || format!("{}: step {step} of {t:?}", self.name()));
             return;
