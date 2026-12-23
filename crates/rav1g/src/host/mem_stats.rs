@@ -179,7 +179,8 @@ fn slot_of(td: &av1_frame_thread_data) -> Option<usize> {
 }
 
 /// A frame is set up on the slot `td`, with its frame buffer and its references counted: the frame
-/// buffers that are out of the pool, and the frames the eight reference slots name.
+/// buffers that are out of the pool, and the different frames the seven references of its header are
+/// (`ref_frame_map` has those; the eight reference slots may hold more, for later frames).
 ///
 /// # Safety
 /// `dec` is the decoder, in the setup of the frame of `cm` on the slot `td`.
@@ -590,10 +591,7 @@ pub(crate) unsafe fn summary(dec: *mut Av1Core) {
             state.fb_in_use.text(),
             (*dec).fb_pool.waits().saturating_sub(state.fb_waits_before)
         ));
-        say(format!(
-            "references: frames the 8 reference slots name at the setup of a frame: {}",
-            state.references.text()
-        ));
+        say(format!("references: different frames a frame refers to: {}", state.references.text()));
         // The palette buffers.
         let created = (0..slots).filter(|&slot| !(*dec).frame_thread_data[slot].palette_buffer.is_null()).count();
         say(format!(
