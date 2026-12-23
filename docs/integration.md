@@ -294,11 +294,11 @@ output fence. Nothing has to be reset between streams.
 
 ## Preparing the pipeline states (interface version 4)
 
-The decoder has 96 compute pipeline states. The driver compiles each one when it is created: on the
+The decoder has 92 compute pipeline states. The driver compiles each one when it is created: on the
 console all of them take 8.5 s on 4 threads (31 s of CPU, 2026-11-28) and about 80 MiB of app memory,
 the slowest being the three display passes (2.1, 1.7 and 1.4 s) and the 64-point transforms (about 1.1 s
 each). A pipeline cache on disk would avoid that but removes the device on the console
-([below](#a-pipeline-cache-on-disk-tried-and-taken-out-2026-11-18)). A stream needs far fewer than 96:
+([below](#a-pipeline-cache-on-disk-tried-and-taken-out-2026-11-18)). A stream needs far fewer than 92:
 one bit depth's states, at most one of the three display passes, film grain and super-resolution only
 when its sequence header has them, the scaled-reference inter states only when a reference has another
 size than the frame.
@@ -342,7 +342,7 @@ device_settings.prepare = RAV1G_PREPARE_BIT_DEPTH_8;
   `RAV1G_PREPARE_ONLY`.
 - **The states and their kinds.** `RAV1G_PREPARE_ONLY` with the bits of the streams: the 38 states every
   stream needs (transforms, CDEF, loop restoration, the copies and block lists) are always prepared;
-  `RAV1G_PREPARE_BIT_DEPTH_8` and `_BIT_DEPTH_10` add the 17 states of a bit depth (prediction,
+  `RAV1G_PREPARE_BIT_DEPTH_8` and `_BIT_DEPTH_10` add the 15 states of a bit depth (prediction,
   reconstruction, loop filter), `RAV1G_PREPARE_DISPLAY_SDR`, `_PQ` and `_HLG` one display pass each
   (`Rav1gSettings::display`: SDR is `RAV1G_DISPLAY_TRANSFORM_SCALE` and `_GAMUT`), `RAV1G_PREPARE_FILM_GRAIN`
   3 states, `RAV1G_PREPARE_SUPERRES` 2, `RAV1G_PREPARE_SCALED_REFERENCES` the 8 scaled-reference inter
@@ -390,8 +390,8 @@ device_settings.prepare = RAV1G_PREPARE_BIT_DEPTH_8;
   all 96 were done. At creation and each buffer growth the budget guard subtracts 1 MiB per queued or
   compiling state from the app's available memory. With `memory_available`, a `MEMORY pipeline states`
   line gives the count and reserve at creation when work remains.
-- **Log lines.** `PIPELINE prepare: 56 of 96 states (...)` at the creation of a device that does not
-  prepare all, `PIPELINE prepare: all 96 states, first those of ...` when kinds are named without
+- **Log lines.** `PIPELINE prepare: 54 of 92 states (...)` at the creation of a device that does not
+  prepare all, `PIPELINE prepare: all 92 states, first those of ...` when kinds are named without
   `RAV1G_PREPARE_ONLY`; `PIPELINE states: N created in X ms on T threads, Y ms in all; slowest (ms): ...` when the
   prepared states are complete, possibly long after the first decoder starts. The library logs each
   batch compiled on demand in the same form ("PIPELINE on demand for the decoder creation (display PQ): ...",

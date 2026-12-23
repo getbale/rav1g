@@ -377,7 +377,7 @@ for the three buffers of the stages, 13.5 for the index lists; a slot is 20.2 Mi
   same decode error; the buffer is then gone and the next frame creates it again. What they
   can add, 47.1 MiB at 4K with three slots, is in `device_size_deferred` of the memory query, next to the palette
   buffers, and in the `MEMORY budget` line. Since the [block map](#a-slot-without-the-wavefront-grid) is one of
-  them, the number is an estimate: a frame with more steps than one for every 8x8 gets more.
+  them, the number is an estimate: a frame with more steps than one for every 16x16 gets more.
 - *The lines.* `MEMORY decoder created stage buffers: idct_blocks 3.0 of 12.0 MiB, ...,
   gen_mi_block_indexes 1.5 of 6.0 MiB a slot` at the creation; `MEMORY buffer idct_blocks grown for
   frame 0, which writes 204595 records: 3.0 to 3.6 MiB of the 12.0 MiB of the worst case; device buffers
@@ -825,13 +825,14 @@ what a frame writes, and its constants had 1 MiB in a decoder of any size. With 
   before, one behind the other instead of spread over 4.2 MiB. The list has room for it at its worst case: two
   words for every 4x4 unit of a plane, of which 4x4 intra transform blocks take five sixths. The shader has one
   buffer and one load a block less.
-- *The block map* has the counts of a tile's lists, ten for every step of the wavefront. The parse wrote them into
+- *The block map* has the counts of a tile's lists, then ten for every step of the wavefront. The parse wrote them into
   the slot's buffer at a place laid out for a step in every 8x8 of the tile. A tile now counts in memory of its
   own, which starts with 64 steps and grows with those the tile reaches (`start_block_map`, `more_iterations`),
   and the recording copies the part that is used into the slot's buffer, as it does with the index lists. The
   buffer grows like the others of the [section above](#stage-buffers-sized-for-the-frames-candidate-3), without
   the wait: only the frame of the slot reads it. The heaviest 4K frame of the clips measured has 2,685 steps (0.10
-  MiB of counts).
+  MiB of counts). Since 0.9.0-alpha.10 a step has 55 lists, by size and by kind of prediction, 0.57 MiB of counts for
+  that frame: the buffer starts with room for it, 0.57 MiB instead of 0.45.
 - *No limit on the steps.* In a frame with several tiles the number of a tile's last step was at most a quarter of
   its 4x4 units less two in the old layout: 62 for a tile of 64x64, where the longest chain of 4x4 blocks that AV1
   allows has 90 blocks, steps 0 to 89.

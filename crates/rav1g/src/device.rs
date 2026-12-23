@@ -30,7 +30,7 @@ use crate::gpu;
 pub struct Prepare(pub u32);
 
 impl Prepare {
-    /// Every state (96), none named to come first.
+    /// Every state (92), none named to come first.
     pub const ALL: Prepare = Prepare(0);
     /// The states of 8-bit streams: prediction, reconstruction, loop filter.
     pub const BIT_DEPTH_8: Prepare = Prepare(1);
@@ -138,7 +138,7 @@ struct Inner {
 }
 
 /// A GPU device for decoders: the D3D12 device, the direct queue the decoders submit their command lists
-/// to, and the decoder's compute pipeline states on that device (96 shaders; each is created once and
+/// to, and the decoder's compute pipeline states on that device (92 shaders; each is created once and
 /// shared by every decoder of the device: at the creation those of [`DeviceSettings::prepare`], the
 /// others when a decoder needs them).
 ///

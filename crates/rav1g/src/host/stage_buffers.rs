@@ -24,8 +24,9 @@
 //! (`prediction_gen_blocks`); the buffer grows like the others, without the wait: only the frame of the
 //! slot reads it. The block map, the counts of the lists, is of the same kind. What it takes goes with the
 //! steps of the intra wavefront, which have no worst case worth a buffer: its "worst case" here is a step for
-//! every 8x8 of the largest frame, what the buffer always was before, and a frame with more steps than that
-//! gets what it needs ([`grown_bytes`]).
+//! every 16x16 of the largest frame, 32,640 at 4K, where every 4x4 block along the longest way through its
+//! superblocks of 64x64 would make 32,256. A frame with more steps than that gets what it needs
+//! ([`grown_bytes`]).
 //!
 //! The growth is held against the application's budget like a palette buffer: what it adds and a margin
 //! of 16 MiB have to fit what the application has left (`memory_available_cb`), or the frame is a decode
@@ -56,8 +57,8 @@ pub(crate) const BLOCK_MAP: usize = 5;
 /// The bytes of a record of each.
 pub(crate) const RECORD: [usize; STAGE_BUFFERS] = [16, 16, 48, 4, 2 * size_of::<u32>(), size_of::<c_int>()];
 
-/// The part of the worst case a decoder is created with; the block map of a slot with less: 460 KiB at 4K, room
-/// for 11,000 steps in one tile, where the heaviest 4K frame so far has 2,685.
+/// The part of the worst case a decoder is created with; the block map of a slot with less: 582 KiB at 4K, room
+/// for 2,701 steps in one tile, where the heaviest 4K frame so far has 2,685.
 const INITIAL_DIVISOR: usize = 4;
 const INITIAL_MAP_DIVISOR: usize = 16;
 /// Records behind the last one a frame writes: a stage that reads the list never reads behind the buffer
@@ -240,6 +241,7 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
 
 #[cfg(test)]
 mod tests {
+    use super::super::blocks::block_map_len;
     use super::*;
 
     const _: () = assert!(
@@ -281,11 +283,13 @@ mod tests {
 
     #[test]
     fn a_frame_with_more_steps_than_the_worst_case_gets_its_block_map() {
-        let worst = 7_572_480; // of a decoder for 3840x2160
-        assert_eq!(initial_map_bytes(worst), 473_280);
+        let worst = 9_530_880; // of a decoder for 3840x2160
+        assert_eq!(initial_map_bytes(worst), 595_680);
+        // The heaviest 4K frame so far: 2,685 steps in one tile.
+        assert_eq!(grown_bytes(initial_map_bytes(worst), block_map_len(2_685), 4, worst), None);
         assert_eq!(grown_bytes(initial_map_bytes(worst), worst / 4 + 1000, 4, worst), Some(worst + 4000));
         assert_eq!(grown_bytes(worst + 4000, worst / 4 + 1000, 4, worst), None);
         // A small decoder has all of it from the start.
-        assert_eq!(initial_map_bytes(14_848), 14_848);
+        assert_eq!(initial_map_bytes(18_688), 18_688);
     }
 }

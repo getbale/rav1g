@@ -28,7 +28,7 @@ loop_restoration_wiener_sp_tex	64	64	22	68	2048	0	16	waves	15
 film_grain_filter	768	64	41	51	30720	0	6	vgprs	96
 cdef_filter_v3	64	64	70	56	5120	0	6	lds	35
 cdef_filter_v3_sp_tex	64	64	73	77	5120	0	6	vgprs	35
-gen_pred_blocks	64	64	54	93	0	0	9	vgprs	53
+gen_pred_blocks	64	64	72	106	0	0	7	vgprs	63
 gen_lf_blocks_vert	64	64	29	64	0	0	16	waves	11
 gen_lf_blocks_hor	64	64	29	62	0	0	16	waves	12
 copy_plane	64	64	6	13	0	0	16	waves	7
@@ -59,12 +59,8 @@ inter_obmc_above_hbd	64	64	134	20	0	0	3	vgprs	33
 inter_obmc_left_hbd	64	64	134	20	0	0	3	vgprs	33
 inter_scale_warp_compound_hbd	64	64	71	44	5120	0	6	lds	40
 inter_warp_hbd	64	64	76	28	11264	0	2.5	lds	19
-intra_main_prefetch_hbd	256	64	63	54	10240	0	8	vgprs	31
-intra_main_prefetch	256	64	63	54	10240	0	8	vgprs	31
-intra_main_single_edge	256	64	63	54	10240	0	8	vgprs	31
-intra_main_single_edge_hbd	256	64	63	54	10240	0	8	vgprs	31
-intra_filter_prefetch	32	32	41	40	512	0	10	vgprs	23
-intra_filter_prefetch_hbd	32	32	43	39	512	0	10	vgprs	30
+intra_pred	64	64	36	58	9216	0	3.5	lds	0
+intra_pred_hbd	64	64	36	58	9216	0	3.5	lds	0
 inter_ext_borders_hbd	64	64	13	16	0	0	16	waves	1
 reconstruct_block_hbd	64	64	17	27	0	0	16	waves	5
 loopfilter_vert_hbd	64	64	52	34	11264	0	2.5	lds	13
