@@ -1580,3 +1580,7 @@ mod tests {
         assert_eq!(pools.piece(1, Kind::Txb, 400), 64);
     }
 }
+
+#[cfg(test)]
+#[path = "pool_stress.rs"]
+mod stress;
