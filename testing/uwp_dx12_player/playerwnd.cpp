@@ -67,12 +67,10 @@ int PlayerWindow::Run() {
   return 1;
 }
 
-int PlayerWindow::ShowFrame() {
-  if (pDx12Engine_) {
-    std::unique_lock<std::mutex> lck(cs_);
-    pDx12Engine_->OnRender(GetFrame());
-  }
-  return 0;
+bool PlayerWindow::ShowFrame() {
+  if (!pDx12Engine_) return false;
+  std::unique_lock<std::mutex> lck(cs_);
+  return pDx12Engine_->OnRender(GetFrame());
 }
 
 std::shared_ptr<OneRenderTask> PlayerWindow::GetFrame() {

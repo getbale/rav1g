@@ -85,7 +85,8 @@ class DXEngine
 
   int OnInit();
   void OnUpdate();
-  void OnRender(std::shared_ptr<OneRenderTask> task);
+  // Whether the task was drawn: not without one, and not when its frame was drawn before.
+  bool OnRender(std::shared_ptr<OneRenderTask> task);
   void OnDestroy();
   void OnResize();
   int Ready() { return ready_; }
