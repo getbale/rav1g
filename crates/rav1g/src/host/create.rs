@@ -454,7 +454,9 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     );
     // The buffers that grow with the frames (stage_buffers.rs): a part of the worst case, which is one
     // transform block and two prediction blocks for every 4x4 unit and a warp block for every 8x8.
-    // The block index list of a slot (the last one): two entries for every 4x4 unit.
+    // The block index list of a slot (the last one): two words for every 4x4 unit of a plane. Intra transform
+    // blocks of 4x4 samples need the most of it, five sixths: two words each, for one of luma in every unit and
+    // one for both chroma planes in every fourth.
     let mut stage_worst = [
         (block_count_4x4 * IDCT_BLOCK_SIZE) as usize,
         (block_count_4x4 * 16 * 2) as usize,
@@ -510,8 +512,6 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         )
     );
 
-    let grid_w = mi_cols + 2 + 128;
-    let grid_h = mi_rows + 2 + 128;
     let cdef_blocks = target_width * target_height / 64 / 64;
 
     let mi_size = mi_cols * mi_rows;
@@ -591,18 +591,9 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         );
         request!(
             assign,
-            td.gen_intra_inter_grid,
-            mem.buffer((grid_w * grid_h * 6) as usize, HostRW, c"gen_intra_inter_grid", i)
-        );
-        request!(
-            assign,
             td.gen_block_map,
             mem.buffer(dec.pred_map_size as usize * size_of::<i32>(), HostRW, c"gen_block_map", i)
         );
-        td.wave_edges = 0;
-        td.clear_pending = 0;
-        td.clear_iter_bytes = 0;
-        td.clean_iter_bytes = 0;
         td.kept_grid = [0; 3];
         td.kept_grid_bytes = 0;
         request!(

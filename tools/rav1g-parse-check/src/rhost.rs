@@ -46,8 +46,6 @@ struct Frames {
 
 /// The host of the sink.
 pub struct PlainHost {
-    /// The frames keep the wavefront in the edges of their tiles, not in the grids.
-    wave_edges: bool,
     /// [`Legacy::intra_lists`].
     intra_lists_legacy: bool,
     /// The frames in parse, by the number the sink gave them. An entry is written by `frame_begin` and
@@ -127,13 +125,15 @@ impl SinkHost for PlainHost {
                 arena
             }
             None => {
-                let mut arena = Arena::new(size, self.wave_edges);
+                let mut arena = Arena::new(size);
                 arena.set_gm_warp(gm_warp);
                 arena
             }
         };
         let mut arena = arena;
         arena.set_intra_push_loops(self.intra_lists_legacy);
+        arena.sb128 = header.seq_hdr.sb128 != 0;
+        arena.lossless = header.frame_hdr.segmentation.lossless;
         let memory =
             FrameMemory { mi_grid: arena.mi_grid.ptr(), mi_stride: size.mi_stride(), mi_chunks: arena.mi_chunks.ptr() };
         // SAFETY: the place is this frame's and none of its tiles is in parse (the contract of
@@ -287,10 +287,9 @@ pub struct RustParser {
 }
 
 impl RustParser {
-    /// `frames`: the frames that may be in parse at once. `wave_edges`: the frames keep the wavefront
-    /// in the edges of their tiles (the host's default), not in the grids.
-    pub fn new(threads: u16, frames: u16, options: ParseOptions, wave_edges: bool) -> Result<Self, String> {
-        Self::with_clock(threads, frames, options, false, wave_edges, Legacy::default())
+    /// `frames`: the frames that may be in parse at once.
+    pub fn new(threads: u16, frames: u16, options: ParseOptions) -> Result<Self, String> {
+        Self::with_clock(threads, frames, options, false, Legacy::default())
     }
 
     /// `timed`: the host has a clock, so the sink measures its block lists (and with `-parseopt time` its
@@ -300,14 +299,12 @@ impl RustParser {
         frames: u16,
         options: ParseOptions,
         timed: bool,
-        wave_edges: bool,
         legacy: Legacy,
     ) -> Result<Self, String> {
         // What rav1d makes of the two numbers: at most as many frames as threads.
         let frames = frames.clamp(1, threads.max(1));
         let sink = Arc::new(Sink::with_frames(
             PlainHost {
-                wave_edges,
                 intra_lists_legacy: legacy.intra_lists,
                 places: (0..frames).map(|_| UnsafeCell::new(None)).collect(),
                 frames: Mutex::new(Frames::default()),

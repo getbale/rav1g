@@ -2,19 +2,18 @@
 
 //! The buffers of a frame in plain memory, in the layout the D3D12 host gives them in a pipeline slot.
 //!
-//! Every frame of a parser gets an [`Arena`]: the mode info pool,
-//! the grid, the coefficients, the transform block records, the block index list, the block maps, the
-//! wavefront grids of intra prediction and the tiles' cursors. A tile's parts of them are where
+//! Every frame of a parser gets an [`Arena`]: the mode info pool, the grid, the coefficients, the transform
+//! block records, the block index list, the block maps and the tiles' cursors. A tile's parts of them are where
 //! `av1_setup_macroblockd` of the host (`crates/rav1g/src/host/frame.rs`) puts them, with two choices that
 //! take the host's second share out of the picture: a tile's part of the mode info pool has room for all
 //! its blocks, and the coefficients are laid out for the worst case from the start (as the host does for a
 //! frame with very small tiles).
 //!
 //! All of an arena starts as zero bytes, except the coefficients (a pattern, so that a coefficient one
-//! run writes and the other leaves out is seen), the wavefront grids (-1, as the host clears them
-//! when it keeps the wavefront in them) and the edges of the wavefront (a pattern no iteration has: the
-//! host does not clear them, and an entry that is read without having been written in the frame shows in
-//! the lists). The parsed frame is the arena: the arenas the two runs have of a frame are compared whole.
+//! run writes and the other leaves out is seen) and the edges of the wavefront of intra prediction (a
+//! pattern no iteration has: the host does not clear them, and an entry that is read without having been
+//! written in the frame shows in the lists). The parsed frame is the arena: the arenas the two runs have of
+//! a frame are compared whole.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::cell::Cell;
@@ -31,8 +30,7 @@ pub const COEFS_PER_UNIT: c_int = 4 * 4 + 2 * 2 * 2;
 /// What the coefficient buffer holds before a parser writes it.
 pub const COEF_PATTERN: i32 = 0x5A5A_5A5A;
 /// What the edges of the wavefront hold before a parser writes them: an iteration far behind the last
-/// one a tile can have, so that a block that reads it gets the tile's last iteration and its lists differ
-/// from those of the wavefront grid.
+/// one a tile can have, so that a block that reads it gets the tile's last iteration (`waves` finds it).
 pub const WAVE_PATTERN: c_int = 0x5A5A_5A5A;
 
 /// Zeroed memory for `len` values of a C struct or a number.
@@ -117,7 +115,7 @@ impl FrameSize {
 }
 
 /// A tile in 4x4 units.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct TileBounds {
     pub index: usize,
     pub row_start: c_int,
@@ -164,22 +162,21 @@ pub struct Arena {
     pub block_map: Buffer<c_int>,
     /// Size of the block maps without the slack behind them (`pred_map_size` of the host).
     pub pred_map_size: c_int,
-    /// The wavefront grids: luma, and chroma behind it.
-    pub iter_grid: Buffer<c_int>,
-    pub iter_grid_offset_uv: c_int,
-    /// The wavefront is kept in the edges of the tiles (the host's default) instead of in the grids.
-    pub wave_edges: bool,
-    /// The edges of the tiles, and the rows above them with where the decoded units end: for every row
-    /// of tiles the columns of luma, then those of chroma.
+    /// The edges of the wavefront of intra prediction, by tile, and the rows above them: for every row of
+    /// tiles the columns of luma, then those of chroma.
     pub wave_tiles: Buffer<WaveEdges>,
     pub wave_columns: Buffer<WaveColumn>,
-    /// The same for the loops of `av1_mi_push_block` (`WaveEdges::legacy`, `intra_push_loops`), and the number of the frame in this arena,
-    /// as the host counts the frames of a slot: the edges of an earlier frame do not count as decoded
-    /// units of this one.
+    /// The rows above for the loops of `av1_mi_push_block` (`WaveEdges::legacy`, `intra_push_loops`) with
+    /// where the decoded units end, and the number of the frame in this arena, as the host counts the frames
+    /// of a slot: the edges of an earlier frame do not count as decoded units of this one.
     pub wave_above: Buffer<c_int>,
     pub wave_above_end: Buffer<i64>,
     pub wave_stamp: i64,
     pub tiles: Buffer<av1_tile_data>,
+    /// What `waves` needs of the headers: the tiles, the superblock size and the segments without loss.
+    pub bounds: Buffer<TileBounds>,
+    pub sb128: bool,
+    pub lossless: [bool; 8],
     /// The palette blocks of each tile in the order they were read.
     pub palettes: Vec<Mutex<Vec<Palette>>>,
     /// The loop restoration units that were read.
@@ -200,14 +197,12 @@ impl Arena {
         (((size.mi_cols + 31) & !31) + 32) as usize
     }
 
-    pub fn new(size: FrameSize, wave_edges: bool) -> Self {
+    pub fn new(size: FrameSize) -> Self {
         let cols16 = (size.mi_cols + 15) & !15;
         let rows16 = (size.mi_rows + 15) & !15;
         let units = (cols16 * rows16) as usize;
         let stride = size.mi_stride();
         let tiles = size.tile_count() as usize;
-        let grid_w = (((size.mi_cols * 4 + 63) & !63) >> 2) + 2 + 128;
-        let grid_h = (((size.mi_rows * 4 + 63) & !63) >> 2) + 2 + 128;
         let pred_map_size = (256 + 32) * size.tile_count() + (units as c_int >> 2) * 10 + 1024;
         let mi_pool = Buffer::new((stride * ((size.mi_rows + 31) & !31)) as usize + 64);
         let mi_chunks = Buffer::new(mi_pool.len().div_ceil(MI_POOL_CHUNK_RECORDS));
@@ -221,38 +216,32 @@ impl Arena {
             gen_indexes: Buffer::new(units * 3 + 64),
             block_map: Buffer::new(pred_map_size as usize + 4096),
             pred_map_size,
-            iter_grid: Buffer::new((grid_w * grid_h) as usize * 3 / 2 + 64),
-            iter_grid_offset_uv: grid_w * grid_h,
-            wave_edges,
             wave_tiles: Buffer::new(tiles),
             wave_columns: Buffer::new(Self::wave_cols(&size) * 3 / 2 * size.tile_rows as usize),
             wave_above: Buffer::new(Self::wave_cols(&size) * 3 / 2 * size.tile_rows as usize),
             wave_above_end: Buffer::new(Self::wave_cols(&size) * 3 / 2 * size.tile_rows as usize),
             wave_stamp: 1,
             tiles: Buffer::new(tiles),
+            bounds: Buffer::new(tiles),
+            sb128: false,
+            lossless: [false; 8],
             palettes: (0..tiles).map(|_| Mutex::new(Vec::new())).collect(),
             lr_units: Mutex::new(Vec::new()),
             gm_warp: [0; 8],
             frame_data: Box::new(av1_frame_thread_data {
                 gm_warp: [0; 8],
-                gen_intra_iter_y: std::ptr::null_mut(),
-                gen_intra_iter_uv: std::ptr::null_mut(),
-                iter_grid_stride: grid_w,
-                iter_grid_stride_uv: grid_w >> 1,
                 intra_push_loops: 0,
                 scale_factors: Default::default(),
                 scale_enable: 0,
             }),
             ok: false,
         };
-        let mut arena = arena;
-        arena.frame_data.gen_intra_iter_y = arena.iter_grid.ptr();
-        // SAFETY: the chroma grid lies behind the luma grid in the buffer.
-        arena.frame_data.gen_intra_iter_uv = unsafe { arena.iter_grid.ptr().add(arena.iter_grid_offset_uv as usize) };
-        arena.fill();
-        // SAFETY: the buffers of the edges, which nothing else works on. Filled once: the host does not
+        // SAFETY: the buffers, which nothing else works on. The edges are filled once: the host does not
         // clear them between frames either.
         unsafe {
+            for i in 0..arena.coefs.len() {
+                arena.coefs.ptr().add(i).write(COEF_PATTERN);
+            }
             for chunk in 0..arena.mi_chunks.len() {
                 let records = arena.mi_pool.ptr().add(chunk * MI_POOL_CHUNK_RECORDS);
                 (*arena.mi_chunks.ptr().add(chunk)).set(records);
@@ -274,32 +263,15 @@ impl Arena {
         arena
     }
 
-    /// What the coefficients and the wavefront grids hold before a parser writes them.
-    fn fill(&self) {
-        // SAFETY: the two buffers, which nothing else works on.
-        unsafe {
-            for i in 0..self.coefs.len() {
-                self.coefs.ptr().add(i).write(COEF_PATTERN);
-            }
-            self.iter_grid.ptr().cast::<u8>().write_bytes(0xFF, self.iter_grid.len() * size_of::<c_int>());
-        }
-    }
-
     /// The arena for another frame of the same size, cleared as the D3D12 host clears its slot for a
-    /// frame (`crates/rav1g/src/host/frame.rs`, without a switch for the clears): the data of the tiles
-    /// and, with the wavefront in the grids, the grids. The host keeps the mode info grid of a frame of
+    /// frame (`crates/rav1g/src/host/frame.rs`): the data of the tiles. The host keeps the mode info grid of a frame of
     /// the same size, does not clear the records, the transform block records and the coefficients
     /// (the transform stage clears what it read), and clears the start of a tile's block maps in
     /// `setup_tile`. The timing run uses one arena for all frames, so that the parser writes memory the
     /// process already has; clearing only this keeps the profiles of that run on the parser.
     pub fn reset(&mut self, gm_warp: [c_int; 8]) {
-        // SAFETY: the buffers of the arena, which nothing else works on.
-        unsafe {
-            self.tiles.ptr().write_bytes(0, self.tiles.len());
-            if !self.wave_edges {
-                self.iter_grid.ptr().cast::<u8>().write_bytes(0xFF, self.iter_grid.len() * size_of::<c_int>());
-            }
-        }
+        // SAFETY: a buffer of the arena, which nothing else works on.
+        unsafe { self.tiles.ptr().write_bytes(0, self.tiles.len()) };
         // The edges stay as the frame before left them, as in the host.
         self.wave_stamp += 1;
         for palettes in &self.palettes {
@@ -340,6 +312,7 @@ impl Arena {
         // SAFETY: the tile's entry; the parts of the buffers it points into lie inside them (the sizes of
         // `new` are those of the host for a decoder of this frame size, and the asserts below hold them).
         unsafe {
+            self.bounds.ptr().add(tile.index).write(*tile);
             let t_ptr = self.tiles.ptr().add(tile.index);
             t_ptr.write_bytes(0, 1);
             let t = &mut *t_ptr;
@@ -394,25 +367,23 @@ impl Arena {
             t.gen_block_map_wrp.write_bytes(0, clear_ints);
             // The frame of the tile, for `av1_mi_push_block`: read by the tiles, written by none.
             t.frame_data = std::ptr::from_ref::<av1_frame_thread_data>(&self.frame_data).cast_mut().cast();
-            if self.wave_edges {
-                // The tile's edges, with the rows above it in the part of its row of tiles.
-                let cols = Self::wave_cols(size);
-                let first = cols * 3 / 2 * (tile.index / size.tile_cols as usize);
-                let columns = self.wave_columns.ptr().add(first);
-                let above = self.wave_above.ptr().add(first);
-                let above_end = self.wave_above_end.ptr().add(first);
-                let edges = &mut *self.wave_tiles.ptr().add(tile.index);
-                edges.start(tile.col_start, tile.col_end - tile.col_start, tile.row_end - tile.row_start);
-                for (plane, at) in edges.planes.iter_mut().zip([0, cols]) {
-                    plane.above = columns.add(at);
-                }
-                for (plane, at) in edges.legacy.iter_mut().zip([0, cols]) {
-                    plane.above = above.add(at);
-                    plane.above_end = above_end.add(at);
-                    plane.stamp = self.wave_stamp << 32;
-                }
-                t.wave_edges = std::ptr::from_mut(edges).cast();
+            // The tile's edges, with the rows above it in the part of its row of tiles.
+            let cols = Self::wave_cols(size);
+            let first = cols * 3 / 2 * (tile.index / size.tile_cols as usize);
+            let columns = self.wave_columns.ptr().add(first);
+            let above = self.wave_above.ptr().add(first);
+            let above_end = self.wave_above_end.ptr().add(first);
+            let edges = &mut *self.wave_tiles.ptr().add(tile.index);
+            edges.start(tile.col_start, tile.col_end - tile.col_start, tile.row_end - tile.row_start);
+            for (plane, at) in edges.planes.iter_mut().zip([0, cols]) {
+                plane.above = columns.add(at);
             }
+            for (plane, at) in edges.legacy.iter_mut().zip([0, cols]) {
+                plane.above = above.add(at);
+                plane.above_end = above_end.add(at);
+                plane.stamp = self.wave_stamp << 32;
+            }
+            t.wave_edges = std::ptr::from_mut(edges).cast();
             (t_ptr, self.mi_pool.ptr().add(mi_offset_base as usize), mi_count_max)
         }
     }

@@ -932,8 +932,7 @@ jobs:
   #   rust-switches     the other side of the decoder's switches: the poisoned buffers, the fast inter
   #                     path, the clears on the decode thread, the switches of rav1d's parse;
   #   rust-sinkgrid     the mode info grid written by the parse;
-  #   rust-clears       the clears of a pipeline slot: who clears what without a flag (nobody), and the
-  #                     ways that clear the wavefront grid, by the GPU and by the completion thread;
+  #   rust-clears       the clears of a pipeline slot: nobody clears its grid from frame to frame;
   #   rust-dumps-equal  the stage dumps they wrote, held against each other;
   #   rust-experiments  only when the workflow is started for it.
   # The rust-equal job then holds the md5 per frame and the stage dumps of rust-conformance against those
@@ -1916,9 +1915,8 @@ jobs:
 
   # The clears of a pipeline slot (docs/test-player.md, "Pipeline slots and clears"; docs/phase2-rav1d.md,
   # "No clears by the CPU"). A frame keeps the wavefront of intra prediction at the edges of its tiles and
-  # no thread clears a grid of the slot for it. (The switches that kept the wavefront in the slot's grid
-  # and cleared it for every frame, -gpuclear, -cpuclear and -syncclear, are retired with interface
-  # version 3.)
+  # no thread clears a grid of the slot for it. (The wavefront's grid in the slot, which -gpuclear, -cpuclear
+  # and -syncclear cleared for every frame until interface version 3, is gone.)
   rust-clears:
     needs: [conformance-streams, rust]
     runs-on: windows-latest
@@ -3342,7 +3340,10 @@ jobs:
         run: cargo build --release --locked -p rav1g-parse-check
 
       # Without a flag both runs are the same parse: it gives the counts and the coverage of the set, and
-      # says that two parses of a stream write the same.
+      # says that two parses of a stream write the same. Every run of the tool also holds the intra lists
+      # against the specification (tools/rav1g-parse-check/src/waves.rs): each transform block has to be in a
+      # step of the wavefront behind everything it reads, with the decoded samples around it as BlockDecoded
+      # has them (AV1 5.11.3, 7.11.2).
       - name: Every frame of every stream, rav1d's parse pass and the sink, parsed twice with one thread
         run: |
           set -euo pipefail
@@ -3434,37 +3435,6 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
-      # The wavefront of intra prediction (docs/phase2-rav1d.md, "No clears by the CPU"): the runs above
-      # keep it at the edges of the tiles, as the decoder does without a flag. Here the reference
-      # keeps it in the wavefront grid, which is cleared for every frame, and the run that is checked at
-      # the edges (-wave check): the block lists are equal only if every transform block of every stream gets the
-      # same iteration either way, and every entry of the grid that the edges' side writes (the ones the
-      # shader reads) has to be the grid's. The edges start as a pattern no iteration has, so an entry
-      # that is read without having been written in its frame shows in the lists. With one thread and
-      # with four, and once with the wavefront in the grid on both sides (the way of a frame without memory
-      # for the edges).
-      - name: The wavefront in the grid and at the edges of the tiles gives the same block lists
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          status=0
-          {
-            echo '## Parse check of the two ways of keeping the wavefront (-wave check, -wave grid)'
-            echo
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          for run in 'check 1' 'check 4' 'grid 1'; do
-            set -- $run
-            target/release/rav1g-parse-check -wave "$1" -threads "$2" -root conformance-streams \
-              -manifest conformance-streams/manifest.txt > "out/parse-check/check-wave-$1-threads$2.txt" || status=$?
-            {
-              grep '^PARSE SUMMARY' "out/parse-check/check-wave-$1-threads$2.txt" || true
-              grep -A 6 ' DIFFERENT \| ERROR ' "out/parse-check/check-wave-$1-threads$2.txt" | head -n 60 || true
-            } | tee -a "$GITHUB_STEP_SUMMARY"
-          done
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
-
       # Frames in parallel (docs/phase2-rav1d.md, step 4): rav1d with two, three and four frames in parse
       # at once, on as many threads and on more. The frames of several temporal units are then parsed
       # side by side, each into buffers of its own, and a frame may end before one that began before it.
@@ -3529,10 +3499,7 @@ jobs:
       # What the sink costs on the CPU of this runner, and what the switches of the parser change: the two
       # 4K streams and a 1080p stream of the set, with one thread and with four (one tile each, so the
       # three further threads have nothing to parse). "time" is the default with the calls of the sink
-      # timed. Behind them the
-      # default switches with the wavefront of intra prediction in its grid (-wave grid) and at the edges
-      # of the tiles (the default), for the block lists of the two. A measurement for
-      # docs/phase2-rav1d.md, not a gate.
+      # timed. A measurement for docs/phase2-rav1d.md, not a gate.
       - name: CPU time of the parse and of the sink
         if: ${{ !cancelled() }}
         run: |
@@ -3547,13 +3514,6 @@ jobs:
                   target/release/rav1g-parse-check -time -threads "$threads" -parseopt "$switches" \
                     "conformance-streams/$stream" || true
                 done
-                if [ "$threads" -eq 1 ]; then
-                  for wave in grid edges grid edges; do
-                    echo "wavefront: $wave"
-                    target/release/rav1g-parse-check -time -threads "$threads" -wave "$wave" \
-                      "conformance-streams/$stream" || true
-                  done
-                fi
               done
             done
             # Frames in parallel: the wall time of the parse of a stream, a frame, with one, two and three

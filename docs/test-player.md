@@ -533,7 +533,7 @@ CPU timers (QueryPerformanceCounter, all in ms per frame):
 | `fence_wait`, `gpu_latency` | completion thread: time blocked on the frame's fence, and submit-to-fence time |
 | `grain_template` | time to generate the grain templates and write them into the frame's upload buffer (part of `rec_copy`, on the thread that records the frame) |
 | `notify` | time inside the frame-ready callback. With `-progress` this includes its two log writes per frame. |
-| `async_clear` | completion thread: the slot's clear after the frame's fence: the wavefront grid of a frame that kept its wavefront in it (no memory for the edges of its tiles); nothing for every other frame. |
+| `async_clear` | completion thread: the slot's clear after the frame's fence. 0 since the slot has no wavefront grid any more (0.9.0-alpha.7). |
 
 ### Log lines
 
@@ -2594,8 +2594,7 @@ processor has a fraction of its memory bandwidth for most of a playback
 7.5 MB a frame were first moved off the decode thread and then removed. The flags of the
 table below other than "no flag" are retired with interface version 3; the table and the
 timings behind it are the record of the A/B ([phase2-rav1d.md](phase2-rav1d.md#no-clears-by-the-cpu)
-has the reasons and the measurements). A frame that still keeps its wavefront in the grid (no
-memory for the edges of its tiles) has it cleared by the completion thread behind it:
+has the reasons and the measurements). Since 0.9.0-alpha.7 the wavefront grid is gone:
 
 | | no flag | `-gpuclear` | `-cpuclear` | `-syncclear` |
 | --- | --- | --- | --- | --- |

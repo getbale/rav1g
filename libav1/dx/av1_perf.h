@@ -77,8 +77,7 @@ enum {
 enum {
   /* decode thread, blocked */
   AV1_PERF_CPU_WAIT_SLOT = 0, /* waiting for a free pipeline slot (frame data); the slot comes back only
-                                 after its clear (that of the completion thread, AV1_PERF_CPU_ASYNC_CLEAR),
-                                 so that time is in here too */
+                                 behind the frame's fence */
   AV1_PERF_CPU_WAIT_SEC_SLOT, /* waiting for a second slot (extra coef buffer) */
   AV1_PERF_CPU_WAIT_FB,       /* waiting for a free reference frame buffer */
   AV1_PERF_CPU_WAIT_OUTPUT,   /* waiting in the player's output buffer callback */
@@ -104,8 +103,8 @@ enum {
   AV1_PERF_CPU_FENCE_WAIT,    /* blocked on the frame's fence event */
   AV1_PERF_CPU_GPU_LATENCY,   /* submit done to fence seen */
   AV1_PERF_CPU_NOTIFY,        /* time inside the frame-ready callback */
-  AV1_PERF_CPU_ASYNC_CLEAR,   /* the slot's clear, done here after the frame's fence: the wavefront grid
-                                 of a frame that kept its wavefront in it (rare; nothing for most frames) */
+  AV1_PERF_CPU_ASYNC_CLEAR,   /* 0: a slot has nothing left to clear behind its frame; the value stays so that
+                                 the record keeps its layout */
   /* the parser of phase 2 (AV1_PARSER_RAV1D), summed across the tile threads; parts of ENTROPY_SUM */
   AV1_PERF_CPU_SINK_LISTS,    /* the block lists, counted superblock by superblock (the entropy decoder of
                                  libaom counted them at the end of a tile, inside ENTROPY_SUM, without a timer
@@ -149,7 +148,7 @@ typedef struct av1_perf_frame {
 
   double cpu_ms[AV1_PERF_CPU_COUNT];
   int64_t memset_bytes; /* bytes cleared by the timed memsets on the decode and tile threads */
-  int64_t async_clear_bytes; /* bytes cleared on the completion thread (AV1_PERF_CPU_ASYNC_CLEAR) */
+  int64_t async_clear_bytes; /* 0, as AV1_PERF_CPU_ASYNC_CLEAR */
   int64_t gpu_clear_bytes;   /* 0: the clears of a slot by the GPU (AV1_CLEARS_GPU) are retired; the field
                                 stays so that the record keeps its layout */
   double complete_ms;   /* host clock when the frame's fence was seen */

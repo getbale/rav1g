@@ -526,11 +526,11 @@ unsafe fn palette_buffer_for_frame(dec: *mut Av1Core, cm: &AV1_COMMON, td: &mut 
     true
 }
 
-/// The frame of `cm` on the slot `td` keeps its intra wavefront in the edges of its tiles
-/// (`blocks::WaveEdges`): the slot gets the memory for them, if it has less than the frame needs, and the
-/// frame its stamp. Nothing is cleared: what the frame reads of the edges it has written before
-/// (`blocks::WavePlane`). Returns false when the process has no memory for them; the frame then keeps
-/// the wavefront in the grid. Decode thread, before the tiles of the frame start.
+/// The edges of the intra wavefront of the frame of `cm` on the slot `td` (`blocks::WaveEdges`): the slot
+/// gets the memory for those of its tiles, if it has less than the frame needs, and the frame its stamp.
+/// Nothing is cleared: what the frame reads of the edges it has written before (`blocks::WavePlane`).
+/// Returns false when the process has no memory for them. Decode thread, before the tiles of the frame
+/// start.
 fn wave_edges_for_frame(cm: &AV1_COMMON, td: &mut av1_frame_thread_data) -> bool {
     // The columns of luma a row of tiles keeps: those of the frame, to the end of a block that reaches
     // past its right edge. Chroma has half of them.
@@ -637,8 +637,6 @@ pub(crate) unsafe fn release_frame(dec: *mut Av1Core, td: *mut av1_frame_thread_
         }
         super::pool_buffers::release(dec, td, false);
         super::mem_stats::frame_released(dec, td_ptr);
-        // Its grids stay dirty and are not marked clean, so the next frame on this slot clears them itself.
-        td.clear_pending = 0;
         (*dec).frame_data_pool.push(td_ptr);
     }
 }
@@ -674,7 +672,7 @@ fn describe_like(buf: &mut HwFrameBuffer, fb: &HwFrameBuffer, hbd: c_int) {
 }
 
 /// `av1_setup_frame` (`dx/av1_core.h`), its first part: the frame takes a pipeline slot (the call waits
-/// for one), the slot's grids are cleared, the frame's back buffer and its references are counted, and
+/// for one), the slot's grid is cleared, the frame's back buffer and its references are counted, and
 /// the slot gets its palette buffer when the frame can have palette blocks. Returns 0, or a `SETUP_*`
 /// code: the caller raises the decoder's error. `perf_start` gets the start of the setup's timer for
 /// [`rav1g_setup_frame_end`].
@@ -687,8 +685,8 @@ pub(crate) unsafe fn rav1g_setup_frame_begin(pbi: *mut AV1Decoder, cm: *mut AV1_
 }
 
 /// [`rav1g_setup_frame_begin`], which is this with `current`. Returns the slot of the frame, and 0 or
-/// what the setup failed with: [`SETUP_NO_PALETTE`], or [`SETUP_STOPPED`], then maybe without a slot
-/// (null).
+/// what the setup failed with: [`SETUP_NO_PALETTE`], [`SETUP_NO_EDGES`], or [`SETUP_STOPPED`], then maybe
+/// without a slot (null).
 ///
 /// `current`: the frame is the frame of the decoder, as it is with one frame in parse at a time: a
 /// frame that was left in `curr_frame_data` is taken back first, the slot goes there, and the back
@@ -738,17 +736,8 @@ pub(crate) unsafe fn setup_frame_begin(
         cm.mi_grid_base = (*td.mode_info_grid).host_ptr.cast();
         cm.mi_grid_visible = cm.mi_grid_base;
         cm.mi_alloc_size = cm.mi_stride * ((cm.mi_rows + 31) & !31);
-        // The two grids of the slot (this grid and the wavefront grid below; docs/phase2-rav1d.md, "No
-        // clears by the CPU"). A frame keeps its intra wavefront in the edges of its tiles (below), so the
-        // wavefront grid is not cleared by anybody. Only a frame that keeps it in the grid (no memory for
-        // the edges) clears it, sized from the frame; behind such a frame the completion thread clears exactly those bytes again after the frame's fence and
-        // records the size in the slot (`clean_iter_bytes`), and the next frame skips its clear when that
-        // size is exactly the size it would clear itself. (Until interface version 3 switches moved these
-        // clears to the decode thread, the completion thread for every frame, or the frame's command list:
-        // `AV1_CLEARS_*`, retired.)
-        //
         // The mode info grid is not cleared at all where a clear would change nothing a reader sees
-        // (rav1d's parse): the parse of a frame writes the unit of
+        // (docs/phase2-rav1d.md, "No clears by the CPU"): the parse of a frame writes the unit of
         // every 4x4 of the frame, so what the frames before left inside the frame is overwritten before
         // anything reads it (the sink reads a unit behind its block, the block lists read units of blocks
         // that are parsed, the stages run when the parse is through; a frame whose parse fails is not
@@ -766,16 +755,6 @@ pub(crate) unsafe fn setup_frame_begin(
             perf_add_memset(dec, sys::AV1_PERF_CPU_MEMSET as usize, perf_t, mi_grid_bytes);
         }
         (td.kept_grid, td.kept_grid_bytes) = (grid_frame, mi_grid_bytes);
-        let clean_iter_bytes = td.clean_iter_bytes;
-        td.clean_iter_bytes = 0;
-        td.clear_iter_bytes = 0;
-        td.clear_pending = 1;
-
-        let (y_width, y_height) = (buf.widths[0], buf.heights[0]);
-        let grid_w = (((y_width + 63) & !63) >> 2) + 2 + 128;
-        let grid_h = (((y_height + 63) & !63) >> 2) + 2 + 128;
-        td.iter_grid_stride = grid_w;
-        td.iter_grid_stride_uv = grid_w >> 1;
         td.bitdepth = buf.bit_depth as c_int;
 
         td.tile_count = cm.tile_cols * cm.tile_rows;
@@ -820,29 +799,9 @@ pub(crate) unsafe fn setup_frame_begin(
         // Intra step timing: the tiles count their steps while the switch is on.
         super::step_time::setup_frame(td);
 
-        td.gen_intra_iter_y = (*td.gen_intra_inter_grid).host_ptr.cast();
-        td.iter_grid_offset_uv = grid_w * grid_h;
-        td.gen_intra_iter_uv = td.gen_intra_iter_y.add(td.iter_grid_offset_uv as usize);
         td.intra_stats = [0; 4];
         td.intra_push_loops = 0;
-        // The tiles keep the wavefront in their edges; av1_mi_push_block() writes the one entry per block
-        // of the grid that gen_pred_blocks.hlsl reads, and nothing of it is cleared, here or behind the
-        // frame.
-        td.wave_edges = c_int::from(wave_edges_for_frame(cm, td));
-        if td.wave_edges == 0 {
-            // The wavefront in the grid, which av1_mi_push_block() reads back: every entry no block of
-            // the frame writes has to be "no iteration".
-            // The luma grid (4 bytes per entry) and the chroma grid right behind it: one range from the
-            // start of the buffer. Skipped when exactly this range was cleared behind the frame before.
-            let iter_grid_bytes = td.iter_grid_offset_uv as usize * 5;
-            if clean_iter_bytes != iter_grid_bytes {
-                perf_t = super::perf::av1_perf_ticks();
-                td.gen_intra_iter_y.cast::<u8>().write_bytes(0xFF, td.iter_grid_offset_uv as usize * 4);
-                td.gen_intra_iter_uv.cast::<u8>().write_bytes(0xFF, td.iter_grid_offset_uv as usize);
-                perf_add_memset(dec, sys::AV1_PERF_CPU_MEMSET as usize, perf_t, iter_grid_bytes);
-            }
-            td.clear_iter_bytes = iter_grid_bytes;
-        }
+        let has_edges = wave_edges_for_frame(cm, td);
 
         td.is_hbd = c_int::from(buf.bit_depth > 8);
         let lib = (*dec).shader_lib;
@@ -941,7 +900,14 @@ pub(crate) unsafe fn setup_frame_begin(
 
         // From here on the slot is in a state the next setup can take back (the frame's buffers and
         // references are counted), so a failure below is reported as a decode error of this frame.
-        (td_ptr, if palette_buffer_for_frame(dec, cm, td) { 0 } else { SETUP_NO_PALETTE })
+        let failure = if !has_edges {
+            SETUP_NO_EDGES
+        } else if !palette_buffer_for_frame(dec, cm, td) {
+            SETUP_NO_PALETTE
+        } else {
+            0
+        };
+        (td_ptr, failure)
     }
 }
 
@@ -950,6 +916,8 @@ pub(crate) const SETUP_NO_PALETTE: c_int = 1;
 /// [`setup_frame_begin`]: a thread of the decoder has ended with a panic, and the slot or frame buffer the
 /// frame waited for never comes back (`Frames::abandon`).
 pub(crate) const SETUP_STOPPED: c_int = 2;
+/// [`setup_frame_begin`]: no memory for the edges of the frame's intra wavefront.
+pub(crate) const SETUP_NO_EDGES: c_int = 3;
 
 /// The back buffers the frames share (`back_buffer0` with the shared back buffer, `back_buffer1`) get
 /// the description of the frame on `td`, which is reconstructed into a back buffer.
@@ -1250,22 +1218,20 @@ pub(crate) unsafe fn setup_tile(
         let clear_ints = (32 + 16 + t.gen_iter_clear_offset) as usize;
         t.gen_block_map_wrp.write_bytes(0, clear_ints);
         perf_add_memset(dec, sys::AV1_PERF_CPU_MEMSET_TILE as usize, perf_t, size_of::<c_int>() * clear_ints);
-        if td.wave_edges != 0 {
-            // The edges of the tile's wavefront, with the rows above it in the part of its row of tiles:
-            // tiles side by side have columns of their own there. Nothing of them is cleared.
-            let edges = &mut *td.wave_tiles.add(tile_id as usize);
-            edges.start(tile.mi_col_start, tile.mi_col_end - tile.mi_col_start, tile.mi_row_end - tile.mi_row_start);
-            let first = td.wave_cols * 3 / 2 * tile.tile_row as usize;
-            for (plane, at) in edges.planes.iter_mut().zip([0, td.wave_cols]) {
-                plane.above = td.wave_columns.add(first + at);
-            }
-            for (plane, at) in edges.legacy.iter_mut().zip([0, td.wave_cols]) {
-                plane.above = td.wave_above.add(first + at);
-                plane.above_end = td.wave_above_end.add(first + at);
-                plane.stamp = td.wave_stamp;
-            }
-            t.wave_edges = std::ptr::from_mut(edges).cast();
+        // The edges of the tile's wavefront, with the rows above it in the part of its row of tiles: tiles
+        // side by side have columns of their own there. Nothing of them is cleared.
+        let edges = &mut *td.wave_tiles.add(tile_id as usize);
+        edges.start(tile.mi_col_start, tile.mi_col_end - tile.mi_col_start, tile.mi_row_end - tile.mi_row_start);
+        let first = td.wave_cols * 3 / 2 * tile.tile_row as usize;
+        for (plane, at) in edges.planes.iter_mut().zip([0, td.wave_cols]) {
+            plane.above = td.wave_columns.add(first + at);
         }
+        for (plane, at) in edges.legacy.iter_mut().zip([0, td.wave_cols]) {
+            plane.above = td.wave_above.add(first + at);
+            plane.above_end = td.wave_above_end.add(first + at);
+            plane.stamp = td.wave_stamp;
+        }
+        t.wave_edges = std::ptr::from_mut(edges).cast();
         setup
     }
 }

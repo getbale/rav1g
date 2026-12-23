@@ -31,29 +31,6 @@ use crate::gpu::Event;
 use crate::sys;
 use crate::sys::{AV1Decoder, HwOutputImage, aom_image_t, av1_decoded_frame_buffer_t};
 
-/// The frame that used `td` has completed on the GPU, so nothing reads the slot's grids any more, and
-/// the slot is not in the pool, so the decode thread cannot have it. What the frame cleared of the
-/// wavefront grid at its setup is clean again behind it, so that the next frame of the same size starts
-/// on a slot that is. A frame that keeps its wavefront in the edges of its tiles (all but a few) has
-/// cleared nothing, and nothing is cleared here. Returns the bytes cleared here.
-///
-/// # Safety
-/// `td` is the slot of a frame that has completed and is not back in its pool.
-unsafe fn clear_slot(td: &mut av1_frame_thread_data) -> usize {
-    let mut cleared = 0;
-    if td.clear_pending != 0 {
-        // The luma grid and the chroma grid behind it, as one range (the two clears of the frame setup).
-        if td.clear_iter_bytes != 0 {
-            // SAFETY: the wavefront grid of the slot, of at least the size the frame's setup cleared.
-            unsafe { (*td.gen_intra_inter_grid).host_ptr.cast::<u8>().write_bytes(0xFF, td.clear_iter_bytes) };
-        }
-        cleared = td.clear_iter_bytes;
-        td.clean_iter_bytes = td.clear_iter_bytes;
-    }
-    td.clear_pending = 0;
-    cleared
-}
-
 /// `copy_to_img` of the C++: the output image as the application gets it, and the pool entry empty again.
 ///
 /// # Safety
@@ -195,15 +172,6 @@ unsafe fn completion_thread(dec: *mut Av1Core) {
                     super::pool_buffers::release(dec, td, true);
                 }
                 super::mem_stats::frame_released(dec, td);
-                // What the frame cleared of the slot's grids is clean again before the slot goes back
-                // (`clear_slot`).
-                let perf_clear_start = if perf_have_rec { perf_now() } else { 0 };
-                let cleared = clear_slot(td);
-                if perf_clear_start != 0 && cleared != 0 {
-                    perf_rec.cpu_ms[sys::AV1_PERF_CPU_ASYNC_CLEAR as usize] =
-                        (perf_now() - perf_clear_start) as f64 * ticks_to_ms();
-                    perf_rec.async_clear_bytes = cleared as i64;
-                }
                 // A pipeline slot, or the output context of a show_existing_frame copy.
                 let pool = if td.output_only != 0 { &(*dec).output_data_pool } else { &(*dec).frame_data_pool };
                 pool.push(std::ptr::from_mut(td));
@@ -371,7 +339,6 @@ pub(crate) unsafe fn decode_sef_begin(
         let td = &mut *td_ptr;
         td.back_buffer0 = std::ptr::null_mut();
         td.refs = [std::ptr::null_mut(); 8];
-        td.clear_pending = 0;
         td.frame_number = (*buf.hw_buffer).frame_number;
         td.dst_frame_buffer = buf.hw_buffer;
         td.frame_buffer = buf.hw_buffer;

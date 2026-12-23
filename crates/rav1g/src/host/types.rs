@@ -266,7 +266,6 @@ pub struct av1_frame_thread_data {
     pub mi_runs: *mut GpuBufferObject,
     pub filmgrain_rand_offset: *mut GpuBufferObject,
     pub gen_mi_block_indexes: *mut GpuBufferObject,
-    pub gen_intra_inter_grid: *mut GpuBufferObject,
     pub gen_block_map: *mut GpuBufferObject,
     pub palette_buffer: *mut GpuBufferObject,
     /// Not 0: the transform blocks of intra prediction go through the loops of `av1_mi_push_block` and
@@ -275,8 +274,6 @@ pub struct av1_frame_thread_data {
     /// for its reference, which so holds the default against the loops.
     pub intra_push_loops: c_int,
     pub intra_stats: [c_int; 4],
-    pub gen_intra_iter_y: *mut c_int,
-    pub gen_intra_iter_uv: *mut c_int,
     pub intra_iters: c_int,
     pub do_cdef: c_int,
     pub do_loop_rest: c_int,
@@ -296,9 +293,6 @@ pub struct av1_frame_thread_data {
     /// (`frame::record_front`), behind their barrier: `cdef_filter_run` does not write them again.
     pub cdef_lists_front: c_int,
     pub slot_index: c_int,
-    pub iter_grid_stride: c_int,
-    pub iter_grid_stride_uv: c_int,
-    pub iter_grid_offset_uv: c_int,
     pub frame_number: c_int,
     pub bitdepth: c_int,
     pub thread_count: c_int,
@@ -315,20 +309,13 @@ pub struct av1_frame_thread_data {
     /// the palette blocks of its tiles are written by.
     pub layout: HwFrameBuffer,
     pub output_only: c_int,
-    /// The completion thread clears the wavefront grid behind the frame on the slot (`clear_iter_bytes`
-    /// of it, from the start), for a frame that kept its wavefront in the grid; `clean_iter_bytes` is
-    /// what such a clear left clean for the next frame of the slot.
-    pub clear_pending: c_int,
-    pub clear_iter_bytes: usize,
-    pub clean_iter_bytes: usize,
     /// The frames whose parse has written the mode info grid of the slot since its last clear: their
     /// width, height and row length in 4x4 units, and the bytes that clear covered. Every unit outside
     /// such a frame is still null. All 0: not known, the next frame clears the grid.
     pub kept_grid: [c_int; 3],
     pub kept_grid_bytes: usize,
-    /// The frame keeps its intra wavefront in the edges of its tiles and not in the wavefront grid: the edges, for the tile threads, which each write those of their tile
-    /// and the columns of their tile in the rows above (`setup_tile`). The memory is `wave`'s.
-    pub wave_edges: c_int,
+    /// The edges of the intra wavefront of the frame's tiles, for the tile threads, which each write those
+    /// of their tile and the columns of their tile in the rows above (`setup_tile`). The memory is `wave`'s.
     pub wave_tiles: *mut WaveEdges,
     /// The rows above (`blocks::WavePlane::above`), and those of `blocks::WaveEdges::legacy` with where
     /// their decoded units end.
@@ -337,8 +324,8 @@ pub struct av1_frame_thread_data {
     pub wave_above_end: *mut i64,
     /// The columns of luma a row of tiles has in the rows above; chroma has half of them behind those.
     pub wave_cols: usize,
-    /// The stamp of the frame in the edges: the number of the frame among those that kept their
-    /// wavefront on this slot, shifted left by 32 (`blocks::LegacyWavePlane::stamp`).
+    /// The stamp of the frame in the edges: the number of the frame on this slot, shifted left by 32
+    /// (`blocks::LegacyWavePlane::stamp`).
     pub wave_stamp: i64,
     pub wave: WaveStore,
     pub scale_enable: c_int,
@@ -425,7 +412,7 @@ pub struct WaveStore {
     /// luma, then those of chroma.
     pub above: Vec<c_int>,
     pub above_end: Vec<i64>,
-    /// The frames that kept their wavefront here.
+    /// The frames that had their wavefront here.
     pub frames: i64,
 }
 

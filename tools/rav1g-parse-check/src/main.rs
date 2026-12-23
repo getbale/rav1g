@@ -13,18 +13,19 @@
 //! Both parse the same stream, temporal unit by temporal unit, each into plain memory in the layouts
 //! the GPU stages read (`plain`, `rhost`). Every frame of the run that is checked is then held against
 //! the same frame of the reference (`compare`): mode info records, grid, transform block records,
-//! coefficients, block lists, palettes, loop restoration units. What the threads, the frames in parse,
-//! the switches of the parser and the place of the wavefront must not change is so held equal value by
-//! value, and a difference is reported with its first field. That the reference reads a stream
-//! correctly is not checked here: the decoder's output is held against the md5 of every stream of the
-//! conformance set, and the parse digest (`-digest`) against the other builds.
+//! coefficients, block lists, palettes, loop restoration units. What the threads, the frames in parse
+//! and the switches of the parser must not change is so held equal value by value, and a difference is
+//! reported with its first field. That the reference reads a stream correctly is not checked here: the
+//! decoder's output is held against the md5 of every stream of the conformance set, and the parse digest
+//! (`-digest`) against the other builds. The order of intra prediction is the exception: the steps of
+//! the wavefront and what every block may read are held against the specification (`waves`).
 //!
 //! The block lists of both are counted by the D3D12 host's own function, `av1_mi_push_block`
 //! (`crates/rav1g/src/host/blocks.rs`), which is compiled into this program as it is (`host`).
 //!
 //! ```text
-//! rav1g-parse-check [-threads <n>] [-frames <n>] [-parseopt <list>] [-wave <way>] [-details <n>] [-root <dir>] [-manifest <task list>] [<stream>...]
-//! rav1g-parse-check -time [-frametimes] [-runs <n>] [-threads <n>] [-frames <n>] [-parseopt <list>] [-wave <way>] <stream>
+//! rav1g-parse-check [-threads <n>] [-frames <n>] [-parseopt <list>] [-details <n>] [-root <dir>] [-manifest <task list>] [<stream>...]
+//! rav1g-parse-check -time [-frametimes] [-runs <n>] [-threads <n>] [-frames <n>] [-parseopt <list>] <stream>
 //! rav1g-parse-check -digest [-threads <n>] [-root <dir>] [-manifest <task list>] [<stream>...]
 //! rav1g-parse-check -bufdigest [-threads <n>] [-frames <n>] [-parseopt <list>] [<stream>...]
 //! rav1g-parse-check -lrmix [<stream>...]
@@ -64,13 +65,6 @@
 //! records at the edges of the tiles; its grid is then built here from its records, as the pass of the
 //! GPU builds it in the decoder, and held against the reference's like every other buffer.
 //!
-//! `-wave` says where the host's function keeps the wavefront of intra prediction
-//! (`crates/rav1g/src/host/blocks.rs`): `edges` (the default, as in the decoder: in the edges of the
-//! tiles), `grid` (in the wavefront grids, which the decoder then clears for every frame), or `check`:
-//! the grids for the reference and the edges for the run that is checked. With `check` the block lists
-//! are equal only if every transform block gets the same iteration either way, and the entries of the
-//! grid the edges' side writes (the ones the shader reads) have to be those of the grid.
-//!
 //! `-tiles` prints the tile layouts of every stream (AV1 5.9.15, tile_info): one `TILES` line per layout,
 //! with the frames that have it.
 //!
@@ -92,6 +86,7 @@ mod host;
 mod plain;
 mod rhost;
 mod timing;
+mod waves;
 
 /// The types of the decoder's structs under the name the host's files know them by.
 mod sys {
@@ -115,8 +110,6 @@ struct Options {
     time: bool,
     digest: bool,
     lr_mix: bool,
-    /// -wave: the wavefront in the edges of the tiles, for the reference and for the run that is checked.
-    wave_edges: (bool, bool),
     /// The previous intra block lists for the run that is checked (`-intralistslegacy`).
     legacy: rhost::Legacy,
     /// -frametimes (with -time): a line with the times of every frame of every run with the sink.
@@ -136,16 +129,15 @@ fn usage() -> ! {
     eprintln!("usage: rav1g-parse-check -lrmix [<stream>...]  (count coded restoration units per frame and plane)");
     eprintln!("usage: rav1g-parse-check -tiles [<stream>...]  (the tile layouts of the frames, AV1 5.9.15)");
     eprintln!(
-        "usage: rav1g-parse-check [-threads <n>] [-frames <n>] [-parseopt <list>] [-wave <way>] [-details <n>] \
+        "usage: rav1g-parse-check [-threads <n>] [-frames <n>] [-parseopt <list>] [-details <n>] \
          [-root <dir>] [-manifest <task list>] [<stream>...]\n       rav1g-parse-check -time [-frametimes] [-runs <n>] [-threads <n>] \
-         [-frames <n>] [-parseopt <list>] [-wave <way>] <stream>\nThe parse with -threads, -frames and -parseopt is \
+         [-frames <n>] [-parseopt <list>] <stream>\nThe parse with -threads, -frames and -parseopt is \
          held against the parse with one thread, one frame in parse and the default switches.\n-frames: the frames \
          rav1d may have in parse at once (default 1; at most the threads)\n-parseopt: the switches of the parser, \
          separated by commas: nolfmask, tilethread (both on by default); none; default; time (with \
-         -time)\n-wave: where the wavefront of intra prediction is kept: edges (default), grid, check (the grid for \
-         the reference, the edges for the run that is checked)\n-intralistslegacy: the previous loops of the intra \
-         block lists\n-listslegacy: the block lists on the tile's thread, superblock by superblock\n-frametimes: with -time, a FRAMETIME line per frame of every run\n-runs: with -time, the runs of each kind the \
-         best is taken of (default 3)\n-timekind: with -time, parse (the parse alone), sink (the parse with the sink) or both \
+         -time)\n-intralistslegacy: the previous loops of the intra block lists\n-listslegacy: the block lists on \
+         the tile's thread, superblock by superblock\n-frametimes: with -time, a FRAMETIME line per frame of every \
+         run\n-runs: with -time, the runs of each kind the best is taken of (default 3)\n-timekind: with -time, parse (the parse alone), sink (the parse with the sink) or both \
          (default)\n-bufdigest: one line per stream with a fold of every buffer the sink writes"
     );
     std::process::exit(2);
@@ -178,7 +170,6 @@ fn options() -> Options {
         time: false,
         digest: false,
         lr_mix: false,
-        wave_edges: (true, true),
         legacy: rhost::Legacy::default(),
         frame_times: false,
         runs: 3,
@@ -216,14 +207,6 @@ fn options() -> Options {
                 }
             }
             "-lrmix" => options.lr_mix = true,
-            "-wave" => {
-                options.wave_edges = match value().as_str() {
-                    "edges" => (true, true),
-                    "grid" => (false, false),
-                    "check" => (false, true),
-                    _ => usage(),
-                }
-            }
             _ if arg.starts_with('-') => usage(),
             _ => {
                 let path = PathBuf::from(&arg);
@@ -250,15 +233,9 @@ fn check(path: &Path, options: &Options) -> Result<Report, String> {
     // lists to compare those of `intra_txbs_edges` to.
     let reference_options = ParseOptions { gpu_grid: false, ..ParseOptions::default() };
     let legacy = rhost::Legacy { intra_lists: true, lists: false };
-    let mut reference = rhost::RustParser::with_clock(1, 1, reference_options, false, options.wave_edges.0, legacy)?;
-    let mut checked = rhost::RustParser::with_clock(
-        options.threads,
-        options.frames,
-        options.parse,
-        false,
-        options.wave_edges.1,
-        options.legacy,
-    )?;
+    let mut reference = rhost::RustParser::with_clock(1, 1, reference_options, false, legacy)?;
+    let mut checked =
+        rhost::RustParser::with_clock(options.threads, options.frames, options.parse, false, options.legacy)?;
     let mut report = Report::new(options.details);
     let mut number = 0;
     // With one frame in parse the two are held against each other temporal unit by temporal unit. With
@@ -306,6 +283,7 @@ fn check(path: &Path, options: &Options) -> Result<Report, String> {
                 compare::build_grid(checked_frame);
             }
             compare::frame(&mut report, number, reference_frame, checked_frame);
+            waves::frame(&mut report, number, checked_frame);
             number += 1;
         }
     }
@@ -356,14 +334,8 @@ fn buf_digest(options: &Options) -> ExitCode {
         let result = (|| -> Result<(u64, u64), String> {
             let data = std::fs::read(path).map_err(|error| format!("cannot read the file: {error}"))?;
             let units = container::read(&data)?;
-            let mut parser = rhost::RustParser::with_clock(
-                options.threads,
-                options.frames,
-                options.parse,
-                false,
-                options.wave_edges.1,
-                options.legacy,
-            )?;
+            let mut parser =
+                rhost::RustParser::with_clock(options.threads, options.frames, options.parse, false, options.legacy)?;
             let mut hash = 0x5EED_u64;
             let mut frames = 0;
             for data in units {
@@ -420,7 +392,6 @@ fn main() -> ExitCode {
             options.threads,
             options.frames,
             options.parse,
-            options.wave_edges.1,
             options.legacy,
             options.frame_times,
             options.runs,
@@ -479,7 +450,7 @@ fn main() -> ExitCode {
 /// Count the coded units of planes with restoration. Copy-only planes and show-existing frames have no units.
 fn lr_mix(path: &Path) -> Result<(), String> {
     let data = std::fs::read(path).map_err(|error| format!("cannot read the file: {error}"))?;
-    let mut parser = rhost::RustParser::new(1, 1, ParseOptions::default(), true)?;
+    let mut parser = rhost::RustParser::new(1, 1, ParseOptions::default())?;
     let mut number = 0;
     let mut total = [[0; 3]; 3];
     for (tu, data) in container::read(&data)?.into_iter().enumerate() {

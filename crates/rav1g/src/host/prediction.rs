@@ -117,9 +117,8 @@ struct GenBlockData {
     mi_rows: c_int,
     mi_stride: c_int,
     mi_addr_base: u32,
-    iter_grid_stride: c_int,
-    iter_grid_offset_uv: c_int,
-    iter_grid_stride_uv: c_int,
+    block_map_last: u32,
+    reserved0: [c_int; 2],
     disable_edge_filter: c_int,
     force_integet_mv: c_int,
     mi_grid_entry: u32,
@@ -184,9 +183,8 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
         (*data).mi_grid_entry = crate::sys::MI_GRID_ENTRY_BYTES;
         // The last entry of the slot's grid: a load of the shader that is not in the grid reads it.
         (*data).mi_grid_last = ((*td.mode_info_grid).size / size_of::<crate::sys::MiGridEntry>() - 1) as u32;
-        (*data).iter_grid_stride = td.iter_grid_stride;
-        (*data).iter_grid_offset_uv = td.iter_grid_offset_uv;
-        (*data).iter_grid_stride_uv = td.iter_grid_stride_uv;
+        // The same for the starts of the lists.
+        (*data).block_map_last = ((*td.gen_block_map).size / size_of::<c_int>() - 1) as u32;
         (*data).disable_edge_filter = c_int::from((*cm).seq_params.enable_intra_edge_filter == 0);
         (*data).force_integet_mv = c_int::from((*cm).cur_frame_force_integer_mv);
         for bs in 0..22 {
@@ -329,8 +327,7 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
         commands.bind_read(1, buffer(td.gen_mi_block_indexes).location());
         commands.bind_read(2, buffer(td.gen_block_map).location());
         commands.bind_read(3, mi_grid);
-        commands.bind_read(4, buffer(td.gen_intra_inter_grid).location());
-        let root = 5;
+        let root = 4;
         commands.bind_write(root, blocks.location());
         commands.bind_write(root + 1, warp_blocks.location());
         commands.bind_constants(root + 2, constants.location);

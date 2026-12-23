@@ -7,7 +7,7 @@
 //! - the mode info pool, record by record and field by field,
 //! - the grid, as the index of the record each 4x4 unit points to,
 //! - the transform block records and the coefficients,
-//! - the block index list, the block maps and the wavefront grids of intra prediction,
+//! - the block index list and the block maps,
 //! - the palette blocks, and the loop restoration units.
 //!
 //! A buffer is compared over its full size, so what one run wrote and the other did not is a
@@ -487,23 +487,6 @@ pub fn frame(report: &mut Report, number: u64, c: &Arena, r: &Arena) {
 
     compare_numbers(report, number, "block index list", &c.gen_indexes, &r.gen_indexes);
     compare_numbers(report, number, "block map", &c.block_map, &r.block_map);
-    if c.wave_edges == r.wave_edges {
-        compare_numbers(report, number, "wavefront grid", &c.iter_grid, &r.iter_grid);
-    } else {
-        // -wave check: one side keeps the wavefront in the grid, the other in the edges of its tiles and
-        // writes of the grid the one entry per transform block the shader reads. The lists above say that
-        // every block has the same iteration; here every entry the edges' side wrote has to be the grid's.
-        let (grid, edges) = if c.wave_edges { (r, c) } else { (c, r) };
-        // SAFETY: both runs have finished the frame.
-        let (grid, edges) = unsafe { (grid.iter_grid.values(), edges.iter_grid.values()) };
-        for (index, (a, b)) in grid.iter().zip(edges).enumerate() {
-            if *b != -1 && a != b {
-                report.difference("wavefront entry", || {
-                    format!("frame {number}: wavefront grid[{index}]: the grid has {a}, the edges wrote {b}")
-                });
-            }
-        }
-    }
 
     // The palette blocks, tile by tile in the order they were read.
     for (tile, (pc, pr)) in c.palettes.iter().zip(&r.palettes).enumerate() {
@@ -565,8 +548,8 @@ pub fn frame(report: &mut Report, number: u64, c: &Arena, r: &Arena) {
 
 /// `-bufdigest`: a 64-bit fold of every buffer of a frame that [`frame`] compares (the tiles' cursors
 /// without their addresses, mode info records, grid, transform block records, coefficients, block lists,
-/// wavefront grid, palettes, loop restoration units), so that two builds of the sink can be held against
-/// each other byte for byte without both in one process.
+/// palettes, loop restoration units), so that two builds of the sink can be held against each other byte
+/// for byte without both in one process.
 pub fn fold(hash: &mut u64, arena: &Arena) {
     fn words(hash: &mut u64, bytes: &[u8]) {
         let (chunks, remainder) = bytes.as_chunks::<8>();
@@ -600,7 +583,6 @@ pub fn fold(hash: &mut u64, arena: &Arena) {
         words(hash, arena.coefs.bytes());
         words(hash, arena.gen_indexes.bytes());
         words(hash, arena.block_map.bytes());
-        words(hash, arena.iter_grid.bytes());
     }
     for palettes in &arena.palettes {
         for p in palettes.lock().expect("no thread panics with it").iter() {

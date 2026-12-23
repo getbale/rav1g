@@ -146,11 +146,15 @@ WarpedMotionParams local_warp_params(int4 mat0, int2 mat1, int2 angles) {
 #define NeedAboveLeftLut 0x11ff
 #define InterFilterLut 0x25432010
 
+// The entry of an intra transform block in blocks_indexes: its number in its list, shifted left by 2, with bits for
+// the samples above and to the right (1) and to the left and below (2) that are decoded; and its wavefront iteration,
+// whose list it is in. Every other prediction block has one word there, its number.
+#define IntraEntrySize 8
+
 StructuredBuffer<MB_MODE_INFO> buffer_mi : register(t0);
 ByteAddressBuffer blocks_indexes : register(t1);
 ByteAddressBuffer blocks_index_base : register(t2);
 ByteAddressBuffer mi_grid : register(t3);
-ByteAddressBuffer intra_iter_grid : register(t4);
 
 RWByteAddressBuffer pred_blocks : register(u0);
 RWByteAddressBuffer pred_blocks_warp : register(u1);
@@ -160,9 +164,10 @@ cbuffer GenBlockData : register(b0) {
   uint cb_mi_rows;
   uint cb_mi_stride;
   uint cb_mi_addr_base;
-  uint cb_iter_grid_stride;
-  uint cb_iter_grid_offset_uv;
-  uint cb_iter_grid_stride_uv;
+  // The last entry of blocks_index_base a load may read, as cb_mi_grid_last for mi_grid: the iteration of an intra
+  // block in blocks_indexes says where to load, and a thread that has no such block reads another word there.
+  uint cb_block_map_last;
+  uint2 cb_reserved0;
   uint cb_disable_edge_filter;
   uint cb_force_integet_mv;
   // The bytes of an entry of mi_grid. 8: the address of the record of the block at the unit, of which
@@ -247,6 +252,10 @@ int next_cpu_block(int list, inout int index_addr) {
   int number = blocks_indexes.Load(index_addr);
   index_addr += 4;
   return blocks_index_base.Load(4 * list) + number;
+}
+// Where an intra list of the tile starts.
+int list_start(uint type_index) {
+  return blocks_index_base.Load(4 * min(cb_index_offset + type_index, cb_block_map_last));
 }
 #define NEXT_PRED(kind, list, count) next_cpu_block(CpuList##kind + (list), index_addr)
 #define CpuListMain cb_index_offset
@@ -800,8 +809,9 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
               const int subblk_h = 1 << txh;
               const int have_top = y || (mi_row > cb_row_srart);
               const int have_left = x || (mi_col > cb_col_srart);
-              uint block_index = blocks_indexes.Load(index_addr);
-              index_addr += 4;
+              const uint2 entry = blocks_indexes.Load2(index_addr);
+              index_addr += IntraEntrySize;
+              const uint block_index = entry.x;
 
               int above_available = have_top;
               if (need_above) {
@@ -819,10 +829,8 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                     (have_left ? min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? min(subblk_h, yd) : 0);
               }
 
-              int iter_grid_stride = cb_iter_grid_stride;
-              int iter = intra_iter_grid.Load((col + subblk_w + (row + 1) * iter_grid_stride) * 4);
-              const int type_index = iter * IntraTypeCount + type_idx_base;
-              const int dst_ptr = intra_base + blocks_index_base.Load(4 * (cb_index_offset + type_index)) + (block_index >> 2);
+              const int type_index = entry.y * IntraTypeCount + type_idx_base;
+              const int dst_ptr = intra_base + list_start(type_index) + (block_index >> 2);
 
               uint4 block;
               block.x = col | (row << 16);
@@ -934,8 +942,9 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
               const int have_top = y || (mi_row1 > cb_row_srart);
               const int have_left = x || (mi_col1 > cb_col_srart);
 
-              uint block_index = blocks_indexes.Load(index_addr);
-              index_addr += 4;
+              const uint2 entry = blocks_indexes.Load2(index_addr);
+              index_addr += IntraEntrySize;
+              const uint block_index = entry.x;
 
               int above_available = have_top;
               if (need_above) {
@@ -953,11 +962,8 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                     (have_left ? min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? min(subblk_h, yd) : 0);
               }
 
-              int iter_grid_offset = cb_iter_grid_offset_uv;
-              int iter_grid_stride = cb_iter_grid_stride_uv;
-              int iter = intra_iter_grid.Load((iter_grid_offset + col + subblk_w + (row + 1) * iter_grid_stride) * 4);
-              const int type_index = iter * IntraTypeCount + type_idx_base;
-              int dst_ptr = intra_base + blocks_index_base.Load(4 * (cb_index_offset + type_index)) + (block_index >> 2);
+              const int type_index = entry.y * IntraTypeCount + type_idx_base;
+              int dst_ptr = intra_base + list_start(type_index) + (block_index >> 2);
               dst_ptr *= 16;
 
               uint uv_mode = mode_flags_base | (above_available << 10) | (left_available << 16) |

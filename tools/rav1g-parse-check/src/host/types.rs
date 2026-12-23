@@ -33,11 +33,6 @@ pub struct av1_perf_inter_tile {
 pub struct av1_frame_thread_data {
     /// A block with global motion is warped from this reference.
     pub gm_warp: [c_int; 8],
-    /// The wavefront grids of intra prediction: luma, then chroma, and the distance of their rows.
-    pub gen_intra_iter_y: *mut c_int,
-    pub gen_intra_iter_uv: *mut c_int,
-    pub iter_grid_stride: c_int,
-    pub iter_grid_stride_uv: c_int,
     /// Not 0: the transform blocks of intra prediction go through the loops of `av1_mi_push_block` and
     /// `WaveEdges::legacy`, as for the intra step timing, instead of `intra_block_edges`; the lists are the
     /// same. The decoder leaves it 0 (its switch, `-intralistslegacy`, is retired); rav1g-parse-check sets it

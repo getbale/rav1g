@@ -544,10 +544,10 @@ the longest job `rust-cross-run` with 13.3); the artifact `rav1g-dec-clears-<run
 
 Elsewhere (before interface version 3): `rust-switches` decoded the whole set with `-syncclear`;
 `rust-cross-run` decoded the whole set with `-gpuclear` with the program of the Linux build; the
-player smoke test had a task with each of the three flags. Still: the player smoke test reads the
-player's `Clears:` lines, and `parse-check` runs `rav1g-parse-check -wave check` (the grid for one run, the
-edges for the other: the block lists have to be equal) with one thread and with four, and `-wave
-grid` once.
+player smoke test had a task with each of the three flags; `parse-check` held the block lists with the
+wavefront in the grid against those with it at the edges (`rav1g-parse-check -wave check`), until the grid
+went (0.9.0-alpha.7). Still: the player smoke test reads the player's `Clears:` lines, and every run of
+`rav1g-parse-check` holds the steps of the wavefront against the specification (`waves.rs`).
 
 ### Paired timing of the parsers
 

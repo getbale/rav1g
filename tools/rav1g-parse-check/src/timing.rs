@@ -128,7 +128,6 @@ fn milliseconds(duration: Duration, frames: u64) -> f64 {
     duration.as_secs_f64() * 1000.0 / frames.max(1) as f64
 }
 
-/// `wave_edges`: the wavefront in the edges of the tiles (the default of the decoder), not in the grids.
 /// `legacy`: the previous intra block lists. `frame_times`: a `FRAMETIME` line per frame of every run with
 /// the sink (rav1d's `parse_stats`). `runs`: the runs of each kind the best is taken of.
 pub fn run(
@@ -136,7 +135,6 @@ pub fn run(
     threads: u16,
     frames_in_parse: u16,
     options: ParseOptions,
-    wave_edges: bool,
     legacy: Legacy,
     frame_times: bool,
     runs: usize,
@@ -196,7 +194,7 @@ pub fn run(
     let mut sink_grid = Duration::ZERO;
     let mut lists_intra = Duration::ZERO;
     for run in 0..if kind == Kind::Parse { 0 } else { runs } {
-        let mut parser = match RustParser::with_clock(threads, frames_in_parse, options, true, wave_edges, legacy) {
+        let mut parser = match RustParser::with_clock(threads, frames_in_parse, options, true, legacy) {
             Ok(parser) => parser,
             Err(error) => {
                 eprintln!("rav1g-parse-check: {error}");

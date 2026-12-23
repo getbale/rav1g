@@ -1627,6 +1627,9 @@ parse of `d2` got 3 ms a frame slower (24.5 to 27.4 ms), because the clears and 
 memory bandwidth the [slow state](#console-after-step-3-rav1d-is-the-default) leaves the processor.
 The parse is what a frame waits for (33.3 ms of the decode thread for `j4k40`, 27.0 for `d2`), the
 GPU is busy about 30 % of the time. So: no thread of the CPU clears anything of a slot for a frame.
+(Since 0.9.0-alpha.7 the wavefront grid itself is gone:
+[memory.md](memory.md#a-slot-without-the-wavefront-grid). What follows is the record of 2026-11-13, when
+the host still wrote the entries the shader read of it.)
 
 **What was cleared.** Two grids of a pipeline slot, for every frame (`rav1g_setup_frame_begin`,
 `crates/rav1g/src/host/frame.rs`): the mode info grid, a pointer per 4x4 unit, which has been kept
@@ -3011,7 +3014,8 @@ record in the order of the parse, does three things:
    the parse.
 3. *It runs the wavefront of intra prediction.* A transform block gets one more than the highest
    iteration of the neighbours it reads (above, left, above right, below left, by its mode), kept at
-   the edges of the tile, and written into `gen_intra_inter_grid` at the one entry the shader reads.
+   the edges of the tile, and written into the index list behind the block's number, where the shader finds
+   it (until 0.9.0-alpha.6: into `gen_intra_inter_grid` at the one entry the shader read).
    This is the larger half of the function (0.81 of 1.48 ms on the development machine for `j4k40`),
    and it is a chain: a block's iteration needs those of the blocks before it.
 
@@ -3052,11 +3056,11 @@ calls.
 | --- | --- | --- | --- |
 | `Sink::count_lists` (`sink.rs`), a superblock at a time | every record once (position, size), and the grid for the block's place | sets the block context of `av1_mi_push_block` | in the block lists below |
 | `av1_mi_push_block`, inter part (`blocks.rs`) | the block's record; through the grid the records one unit above and to the left: of a block under 8x8 for its 2x2 chroma, of a block with overlapped prediction along its two edges | sorts the prediction blocks into lists and numbers them; writes `index_base` back into the record, the counters (`gen_block_map`) and the index list | the smaller half of the block lists: 1.3 (`d2`) and 3.4 ms (`j4k40`) on the console for both halves; 0.67 of 1.48 ms for this half on the development machine (`j4k40`) |
-| `av1_mi_push_block`, intra part | the block's record only; the wavefront is in the edges of the tile, not in the grid | the iteration of every transform block; writes one entry a transform block into `gen_intra_inter_grid`, the intra lists and the index list | the larger half: 0.81 of 1.48 ms on the development machine |
+| `av1_mi_push_block`, intra part | the block's record only; the wavefront is in the edges of the tile | the iteration of every transform block; writes the intra lists and the index list, the iteration behind the number | the larger half: 0.81 of 1.48 ms on the development machine |
 | `Sink::superblock_call` | one grid entry for each 64x64 area | stores the CDEF index into the record at the area's top left | 2,040 loads and stores a 4K frame, in the cache: nothing |
 | `cdef_filter_run` (`postfilter.rs`) | grid and records, four for every 8x8 block | the lists of CDEF | 3.0 ms a frame of `j4k40` on the thread that records, up to package 0.2.196; now only with `-parseopt nolfmask,tilethread` or `none` |
 | `prediction_gen_blocks` (`prediction.rs`), the thread that records | the counters and the index lists of the tiles, not the mode info | the starts of the lists; copies the index lists into the slot's buffer (0.08 MiB a frame of `j4k40`, 0.15 of `d2`) | part of the 0.5 ms a frame that thread has left |
-| The clears | | the grid is cleared when a slot first has a frame of a size, and for no frame after it (`keep_mi_grid`); the wavefront grid is not cleared at all | 12 KB a frame |
+| The clears | | the grid is cleared when a slot first has a frame of a size, and for no frame after it (`keep_mi_grid`) | 12 KB a frame |
 | Stage dumps (`mi_grid`, `mi_pool`) | nothing on the CPU: copies in the command list | | |
 | Loop filter, loop restoration, palette, film grain | the loop filter's lists are the GPU's (`gen_lf_blocks`); restoration units, palette maps and grain offsets come from the sink's calls, not from the mode info | | |
 
@@ -3120,7 +3124,7 @@ reconstruction blocks, and no longer reads a neighbour's record.
 path to it through the blocks it reads. It is hard for two separate reasons.
 
 *Finding the iterations.* Any way that finds the true longest path gives the numbers of the CPU's
-chain, so the entry of every block in `gen_intra_inter_grid` and every list are the same bytes;
+chain, so the iteration of every block and every list are the same bytes;
 what differs is the cost.
 
 | Way | How | Same bytes | Verdict |
@@ -3145,8 +3149,7 @@ record the stage, and the GPU would know them only when it has run. Three ways o
   measured and slower.
 
 - *Saves:* the larger half of the lists, about 0.7 (`d2`) and 1.9 ms (`j4k40`) of the parse threads
-  by the same split, the entries of the wavefront grid (4 bytes a transform block) and the intra part
-  of the index list. *Costs* 1 to 3 ms of the GPU and a read back.
+  by the same split, and the intra part of the index list (8 bytes a transform block). *Costs* 1 to 3 ms of the GPU and a read back.
 - *The check* would be the stage dump `pred_blocks` again (the intra records are sorted by
   iteration), and the frames.
 
@@ -3476,10 +3479,10 @@ the frame sizes of the IVF file.
 
 - **`tools/rav1g-parse-check` has rav1d on both sides.** The reference is rav1d's parse pass and the
   sink with one thread, one frame in parse, the default switches; the run that is checked has the
-  `-threads`, `-frames`, `-parseopt` and `-wave` of the command line. The comparison is the same
+  `-threads`, `-frames` and `-parseopt` of the command line. The comparison is the same
   code, over every buffer of every frame, and now without exceptions: `num_proj_ref` and the numbers
   of a local warp that is not valid were left out against libaom and are compared. So the tool says
-  that the threads, the frames in parse, the switches and the place of the wavefront do not change
+  that the threads, the frames in parse and the switches do not change
   what the parser writes, and shows the first field that differs when they do. Without a flag the
   two runs are the same parse twice. The host of libaom's entropy decoder (`chost.rs`) is deleted;
   the block lists are counted with the decoder's own Rust `has_top_right` and `has_bottom_left`
