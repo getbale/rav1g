@@ -201,6 +201,8 @@ pub struct Rav1dState {
     // reference/entropy state
     pub(crate) refs: [Rav1dContextRefs; 8],
     pub(crate) cdf: [CdfThreadContext; 8], // Previously pooled
+    /// rav1g: the motion vector arrays of the frames so far, to be used again once no frame holds them.
+    pub(crate) mvs_pool: Vec<DisjointMutArcSlice<RefMvsTemporalBlock>>,
 
     /// rav1g: RefValid of AV1 6.8.2 and 7.20, a bit a reference slot: a frame has been decoded into the
     /// slot since the context was created or flushed, or since a sequence header that differs from the
@@ -504,6 +506,9 @@ impl TxLpfRightEdge {
 pub struct Rav1dFrameContextLf {
     pub level: DisjointMut<AlignedVec2<u8>>,
     pub mask: Vec<Av1Filter>, /* len = w*h */
+    /// rav1g: the CDEF index of the four 64x64 areas of each 128x128 area; upstream keeps it in `mask`,
+    /// which the parse for the GPU does not allocate (`ParseSettings::lf_masks` off).
+    pub cdef_idx: Vec<[RelaxedAtomic<i8>; 4]>,
     pub lr_mask: Vec<Av1Restoration>,
     pub lim_lut: Align16<Av1FilterLUT>,
     pub lvl: [Align16<[[[u8; 2]; 8]; 4]>; 8], /* [8 seg_id][4 dir][8 ref][2 is_gmv] */

@@ -1,5 +1,6 @@
 use std::ffi::{c_int, c_uint};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 use std::{array, cmp, iter, mem};
 
 use libc::ptrdiff_t;
@@ -13,7 +14,7 @@ use crate::cdf::{
 };
 use crate::ctx::CaseSet;
 use crate::dequant_tables::DAV1D_DQ_TBL;
-use crate::disjoint_mut::{DisjointMut, DisjointMutSlice};
+use crate::disjoint_mut::{DisjointMut, DisjointMutArcSlice, DisjointMutSlice};
 use crate::enum_map::{enum_map, enum_map_ty, DefaultValue};
 use crate::env::{
     av1_get_bwd_ref_1_ctx, av1_get_bwd_ref_ctx, av1_get_fwd_ref_1_ctx, av1_get_fwd_ref_2_ctx,
@@ -73,7 +74,7 @@ use crate::qm::DAV1D_QM_TBL;
 use crate::recon::debug_block_info;
 use crate::refmvs::{
     rav1d_refmvs_find, rav1d_refmvs_init_frame, rav1d_refmvs_tile_sbrow_init, RefMvsBlock,
-    RefMvsFrame, RefMvsMvPair, RefMvsRefPair,
+    RefMvsFrame, RefMvsMvPair, RefMvsRefPair, RefMvsTemporalBlock,
 };
 use crate::relaxed_atomic::RelaxedAtomic;
 use crate::tables::{
@@ -1122,7 +1123,7 @@ fn decode_b(
         } else {
             0
         } as usize;
-        let cdef_idx = &f.lf.mask[t.lf_mask.unwrap()].cdef_idx;
+        let cdef_idx = &f.lf.cdef_idx[t.lf_mask.unwrap()];
         let cur_idx = t.cur_sb_cdef_idx + idx;
         if cdef_idx[cur_idx].get() == -1 {
             let v = rav1d_msac_decode_bools(&mut ts_c.msac, frame_hdr.cdef.n_bits) as i8;
@@ -2854,7 +2855,7 @@ fn parse_superblock(
     root_bl: BlockLevel,
     lr: &[ParseLrUnit],
 ) {
-    let cdef_idx = &f.lf.mask[t.lf_mask.unwrap()].cdef_idx;
+    let cdef_idx = &f.lf.cdef_idx[t.lf_mask.unwrap()];
     let cdef_idx = if root_bl == BlockLevel::Bl128x128 {
         array::from_fn(|i| cdef_idx[i].get())
     } else {
@@ -3587,7 +3588,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
                 .record(ParseError::Flush, Some((t.ts, t.b.x, t.b.y)));
             return Err(());
         }
-        let cdef_idx = &f.lf.mask[t.lf_mask.unwrap()].cdef_idx;
+        let cdef_idx = &f.lf.cdef_idx[t.lf_mask.unwrap()];
         if root_bl == BlockLevel::Bl128x128 {
             for cdef_idx in cdef_idx {
                 cdef_idx.set(-1);
@@ -3697,9 +3698,11 @@ pub(crate) fn rav1d_decode_tile_sbrow(
         }
     }
 
+    // rav1g: only a frame that goes into a reference slot is read by the projection of a later one.
     if f.seq_hdr().ref_frame_mvs != 0
         && c.tc.len() > 1
         && f.frame_hdr().frame_type.is_inter_or_switch()
+        && f.frame_hdr().refresh_frame_flags != 0
     {
         c.dsp.refmvs.save_tmvs.call(
             &t.rt,
@@ -3832,12 +3835,18 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
 
     // update allocation for loopfilter masks
 
-    f.lf.mask.clear();
-    // TODO: Fallible allocation.
-    f.lf.mask.resize_with(num_sb128 as usize, Default::default);
-    // over-allocate by 3 bytes since some of the SIMD implementations
-    // index this from the level type and can thus over-read by up to 3 bytes.
-    f.lf.level.resize(4 * num_sb128 as usize * 32 * 32 + 3, 0); // TODO: Fallible allocation
+    // rav1g: only a parse that fills the masks needs them and the levels: 2.6 MiB a frame at 4K.
+    if c.parse_lf_masks {
+        f.lf.mask.clear();
+        // TODO: Fallible allocation.
+        f.lf.mask.resize_with(num_sb128 as usize, Default::default);
+        // over-allocate by 3 bytes since some of the SIMD implementations
+        // index this from the level type and can thus over-read by up to 3 bytes.
+        f.lf.level.resize(4 * num_sb128 as usize * 32 * 32 + 3, 0); // TODO: Fallible allocation
+    }
+    // Each superblock sets its own before it reads them.
+    f.lf.cdef_idx
+        .resize_with(num_sb128 as usize, Default::default);
 
     f.sr_sb128w = f.sr_cur.p.p.w + 127 >> 7;
     let lr_mask_sz = f.sr_sb128w * f.sb128h;
@@ -4093,7 +4102,9 @@ fn rav1d_decode_frame_main(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
                 c.sink.tile_time(f.sink_frame, start);
                 res.map_err(|()| Rav1dError::InvalidArgument)?;
             }
-            if f.frame_hdr().frame_type.is_inter_or_switch() {
+            if f.frame_hdr().frame_type.is_inter_or_switch()
+                && f.frame_hdr().refresh_frame_flags != 0
+            {
                 c.dsp
                     .refmvs
                     .save_tmvs
@@ -4242,6 +4253,25 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
     let err = out_w * step - (in_w << 14);
     let x0 = (-(out_w - in_w << 13) + (out_w >> 1)) / out_w + 128 - err / 2;
     x0 & 0x3fff
+}
+
+/// rav1g: an array for the motion vectors a frame saves: one that no frame holds any more, or a new one. The
+/// parse writes every place a later frame reads, so an old array is not cleared.
+fn pooled_mvs(
+    pool: &mut Vec<DisjointMutArcSlice<RefMvsTemporalBlock>>,
+    len: usize,
+) -> DisjointMutArcSlice<RefMvsTemporalBlock> {
+    pool.retain(|mvs| mvs.inner.len() == len);
+    if let Some(free) = pool
+        .iter_mut()
+        .find_map(|mvs| Arc::get_mut(&mut mvs.inner).is_some().then(|| mvs.clone()))
+    {
+        return free;
+    }
+    // TODO fallible allocation
+    let mvs: DisjointMutArcSlice<_> = (0..len).map(|_| Default::default()).collect();
+    pool.push(mvs.clone());
+    mvs
 }
 
 pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
@@ -4535,12 +4565,8 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
 
     // ref_mvs
     if frame_hdr.frame_type.is_inter_or_switch() || frame_hdr.allow_intrabc {
-        // TODO fallible allocation
-        f.mvs = Some(
-            (0..f.sb128h as usize * 16 * (f.b4_stride >> 1) as usize)
-                .map(|_| Default::default())
-                .collect(),
-        );
+        let mvs_len = f.sb128h as usize * 16 * (f.b4_stride >> 1) as usize;
+        f.mvs = Some(pooled_mvs(&mut state.mvs_pool, mvs_len));
         if !frame_hdr.allow_intrabc {
             for i in 0..7 {
                 f.refpoc[i] = f.refp[i].p.frame_hdr.as_ref().unwrap().frame_offset as c_uint;
