@@ -884,6 +884,12 @@ fn create_decoder(
         task.slots,
         device_bytes as f64 / (1024.0 * 1024.0)
     );
+    if !task.refuse.is_empty() && parse_frames > 1 {
+        return Err(format!(
+            "-refuse needs a decoder with one frame in parse (-parseframes 1): this one has {parse_frames} and asks for \
+             the images on its own thread, not in the decode calls"
+        ));
+    }
     Ok(decoder)
 }
 

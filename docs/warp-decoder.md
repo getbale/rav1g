@@ -99,7 +99,9 @@ gets a new decoder. The program uses the decoder through the Rust interface of t
   behind it is a fault, and so is an output image that does not come back by the end of the task
   (`flush_check.py`).
 - `-refuse <list>`: every image is refused in the decode calls of these temporal units: their frames are
-  decoded and not output (with `-continue_on_error` the task goes on behind the error).
+  decoded and not output (with `-continue_on_error` the task goes on behind the error). It needs one frame
+  in parse; a decoder with more asks for the images on a thread of its own, and the task ends with an error
+  that says so.
 - `-panictest <place>:<frame>`: a bug in the decoder, for the test: it panics where this frame (from 1) is
   set up (`setup`) or recorded (`record`), or where a tile of it begins (`parse`). The task has to end
   with an error, with any number of threads and frames in parse (`frames_check.py`).

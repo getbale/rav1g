@@ -126,7 +126,8 @@ pub struct Task {
     pub flush_refuse: bool,
     /// -refuse <list>: the output refuses every image during the decode calls of these temporal units
     /// (counted as for -flush): the frame is decoded and not output (with -continue_on_error the task
-    /// goes on behind the error the call returns).
+    /// goes on behind the error the call returns). Needs one frame in parse: with more the images are
+    /// asked for behind the calls.
     pub refuse: Vec<i32>,
     /// -alllayers: every shown frame of a temporal unit with spatial layers.
     pub all_layers: bool,
@@ -434,7 +435,8 @@ pub fn usage() {
     say!("  -flushrefuse          every image is refused from the start of each flush (its drain) until it returns,");
     say!("                        as an application that seeks does (Rav1gOutput::get_image returns non-zero)");
     say!("  -refuse <list>        every image is refused in the decode calls of these temporal units (from 0): their");
-    say!("                        frames are decoded and not output (with -continue_on_error the task goes on)");
+    say!("                        frames are decoded and not output (with -continue_on_error the task goes on).");
+    say!("                        Needs one frame in parse (-parseframes 1)");
     say!("  -keep_going           a task that ends with a decode error does not end the run: the tasks behind it");
     say!("                        are run in the same process");
     say!("  -memstate             'MEMSTATE ...' lines with the memory of the process and the video memory the");
