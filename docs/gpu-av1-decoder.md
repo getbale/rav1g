@@ -1876,3 +1876,12 @@ their motion vectors need: a copy, one filter pass, two, each with six or eight 
 takes 3 to 32 % off the stage. On the console it took longer with all five streams, by 4 to 14 %, and the block lists
 cost the CPU up to 11 % more: neighbours in the picture are no neighbours in the list any more, and what the caches and
 the stores of a wave lose by that is more than the filters gain.
+
+### Not kept: the inverse transforms
+
+The transforms multiply by weights of 13 bits. By AMD's offline compiler all those products are slow ones: 75 in the
+4x4 transform, 361 in the 8x8, about 250 in those that are 64 samples wide. Told that the values of a butterfly have 22
+bits (DXC turns `a * w + b * w` into `(a + b) * w`, so their sum has to be seen to fit as well), it keeps 0, 112 and 152
+of them. On the console the stage took as long as before: 0.738 and 0.740 ms a frame with the 40 Mbit/s stream, 0.220
+and 0.219 with film 1, 0.808 and 0.805 with film 2, 0.383 and 0.390 with the 46 Mbit/s stream, 0.160 and 0.158 with the
+one of 8 bits. It waits for memory, not for arithmetic. The shaders stay as they were.
