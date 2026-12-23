@@ -995,7 +995,7 @@ impl SlotHost {
             let pbi: *mut AV1Decoder = &raw mut *state.pbi;
             let cm = &raw mut (*pbi).common;
             let mut perf_start = 0;
-            let (td, begun) = setup_frame_begin(pbi, cm, &mut perf_start, false);
+            let (td, begun) = setup_frame_begin(pbi, cm, frame.tile_bytes, &mut perf_start, false);
             let failed = setup_failure(begun)
                 .or_else(|| setup_failure(setup_frame_end(dec, td, cm, perf_start)))
                 .or_else(|| (!room_for_restoration(&mut entry.lr, &(*cm).rst_info)).then_some(NO_RESTORATION_MEMORY));
@@ -1046,7 +1046,7 @@ impl SlotHost {
             Ok(FrameMemory {
                 mi_grid: entry.header.common.mi_grid_base,
                 mi_stride: entry.header.common.mi_stride,
-                mi_chunks: (*dec).mi_chunks.as_ptr(),
+                mi_chunks: (*dec).mi_chunks[(*td).pool_set].as_ptr(),
             })
         }
     }
@@ -1323,7 +1323,7 @@ impl SinkHost for SlotHost {
             let pbi: *mut AV1Decoder = &raw mut *state.pbi;
             let cm = &raw mut (*pbi).common;
             let mut perf_start = 0;
-            let begun = rav1g_setup_frame_begin(pbi, cm, &mut perf_start);
+            let begun = rav1g_setup_frame_begin(pbi, cm, frame.tile_bytes, &mut perf_start);
             let failed = setup_failure(begun).or_else(|| setup_failure(rav1g_setup_frame_end(pbi, cm, perf_start)));
             if let Some(what) = failed {
                 release_unsubmitted_frame(dec);
@@ -1338,7 +1338,7 @@ impl SinkHost for SlotHost {
             Ok(FrameMemory {
                 mi_grid: (*cm).mi_grid_base,
                 mi_stride: (*cm).mi_stride,
-                mi_chunks: (*dec).mi_chunks.as_ptr(),
+                mi_chunks: (*dec).mi_chunks[(*(*dec).curr_frame_data).pool_set].as_ptr(),
             })
         }
     }
@@ -1615,7 +1615,13 @@ impl Rav1dHost {
             }
         }
         // SAFETY: the decoder; set before a thread of the parser exists.
-        unsafe { (*dec).frames_in_parse = frames as c_int };
+        unsafe {
+            (*dec).frames_in_parse = frames as c_int;
+            if let (1, Some(pools)) = (frames, (*dec).pools.as_deref()) {
+                // The thread that records a frame parses it, or waits for the threads that do.
+                pools.recording_waits(true);
+            }
+        };
         let host = SlotHost { dec, state: UnsafeCell::new(state), frames: queue };
         let sink = Arc::new(Sink::with_frames(host, options.sink(), frames));
         let mut settings = ParseSettings {
@@ -1700,8 +1706,8 @@ impl Rav1dHost {
     ///
     /// What it waits for: the parser's threads, for each the rest of a superblock or of a call of the
     /// sink (nothing waits for the parse of a dropped frame: the pools let a tile that waits for room
-    /// go, `Pools::set_flushing`), and the submission thread, for the frame it records, if any (and the
-    /// `get_image` of that frame, which the application answers).
+    /// go, `Pools::set_flushing`; one that makes the second set of pools finishes that first), and the submission
+    /// thread, for the frame it records, if any (and the `get_image` of that frame, which the application answers).
     /// Returns the time of the parser's part and of the submission thread's part.
     fn flush(&mut self) -> (std::time::Duration, std::time::Duration) {
         let start = std::time::Instant::now();

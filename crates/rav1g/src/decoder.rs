@@ -34,11 +34,11 @@ impl LowMemory {
     pub const NONE: LowMemory = LowMemory(0);
     /// One back buffer for all pipeline slots, and a pool of 10 frame buffers.
     pub const SHARED_BACK_BUFFER: LowMemory = LowMemory(sys::AV1_LOW_MEMORY_SHARED_BACK_BUFFER);
-    /// A mode info pool of half the worst case of a frame. A frame that needs more than the pool is a
-    /// decode error.
+    /// A mode info pool of half the worst case of a frame. It grows when a frame needs more.
     pub const MODE_INFO: LowMemory = LowMemory(sys::AV1_LOW_MEMORY_MODE_INFO);
-    /// A coefficient pool of four fifths of the worst case of a frame. A frame that needs more is a
-    /// decode error.
+    /// A coefficient pool of four fifths of the worst case of a frame, likewise. A decoder with this part and
+    /// [`LowMemory::MODE_INFO`] begins with less than half of what the two leave, and moves to pools of these
+    /// sizes when a stream needs them (docs/memory.md, "Small pools first").
     pub const COEFS: LowMemory = LowMemory(sys::AV1_LOW_MEMORY_COEFS);
     /// The three parts above (`-lowmem` of the test programs).
     pub const ALL: LowMemory = LowMemory(sys::AV1_LOW_MEMORY_ALL);
@@ -152,7 +152,9 @@ pub struct Settings {
     /// device, so with this callback the decoder asks before it allocates: a creation whose device buffers
     /// would leave less than 48 MiB is refused ([`ErrorCode::Memory`], with a "MEMORY REFUSED" line in the
     /// log and in [`Error::detail`]), and so is a palette buffer that would leave less than 16 MiB (a
-    /// decode error). Without it nothing is checked.
+    /// decode error). A decoder that begins with small pools ([`LowMemory::MODE_INFO`] with
+    /// [`LowMemory::COEFS`], part of the default above 1920x1088) is counted with the larger ones a stream may move
+    /// it to, here and for [`Settings::memory_headroom`]. Without it nothing is checked.
     pub memory_available: Option<MemoryAvailable>,
     /// With [`Settings::memory_available`]: the bytes a creation should leave of what the callback
     /// returns, behind its device buffers, so that the frames are not slowed by the memory running out
@@ -229,9 +231,9 @@ pub struct MemoryRequirements {
     /// ([`Settings::frames_in_parse`], [`Decoder::configuration`]).
     pub device_size: usize,
     /// Bytes of the device buffers that are only created when a stream needs them: one palette buffer per
-    /// slot, and what the buffers of the stages that are created with a part of their worst case grow
-    /// by on a frame that writes more blocks. An estimate, not a limit: what a frame needs is held against the
-    /// budget guard when it needs it.
+    /// slot, what the buffers of the stages that are created with a part of their worst case grow
+    /// by on a frame that writes more blocks, and larger pools. An estimate, not a limit: what a frame needs is
+    /// held against the budget guard when it needs it.
     pub device_size_deferred: usize,
 }
 
