@@ -46,9 +46,11 @@ void bind(const FilterDispatch &d) {
 
 #endif
 
-void run(int lane, void *base) {
-  shader_main(uint3{*static_cast<const uint *>(base) + uint(lane), 0, 0});
-}
+// A shader takes the thread in the dispatch, or its group and the thread in the group.
+[[maybe_unused]] void call(void (*shader)(uint3), uint base, uint lane) { shader({base + lane, 0, 0}); }
+[[maybe_unused]] void call(void (*shader)(uint3, uint), uint base, uint lane) { shader({base / 64, 0, 0}, lane); }
+
+void run(int lane, void *base) { call(shader_main, *static_cast<const uint *>(base), uint(lane)); }
 }
 
 #define STRING_IMPL(x) #x

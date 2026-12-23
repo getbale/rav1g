@@ -40,11 +40,11 @@ cbuffer LoopfilterSRT : register(b1) {
 
 // Keep the type and the unscaled AV1 thresholds in one word. The inside limit is at most 63,
 // the macroblock limit at most 193, and the HEV threshold at most 3.
+// Without a branch around the load: the shader waits for all loads of its edges at once.
 uint prepare_lf_edge(uint edge) {
-  uint level = edge & 63;
-  if (level == 0) return 0;
-  int4 limits = cb_limits[level];
-  return ((edge >> 6) & 3) | (limits.x << 2) | (limits.y << 8) | (limits.z << 16);
+  const uint level = edge & 63;
+  const int4 limits = cb_limits[level];
+  return level == 0 ? 0 : ((edge >> 6) & 3) | (limits.x << 2) | (limits.y << 8) | (limits.z << 16);
 }
 
 int4 lf_edge_limits(uint edge) {

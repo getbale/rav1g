@@ -22,7 +22,10 @@ using std::min;
 
 inline uint max(uint a, GsScalarRef<uint> b) { return std::max(a, uint(b)); }
 
-struct uint2 { uint x, y; };
+struct uint2 {
+  uint x, y;
+  uint operator[](uint i) const { return i == 0 ? x : y; }
+};
 struct uint3 { uint x, y, z; };
 struct uint4 {
   uint x, y, z, w;
@@ -67,19 +70,25 @@ struct WordAccess {
 
 inline uint64_t running_lane() { return (uint64_t(gs_state.group_epoch) << 32) | gs_state.thread; }
 
-// The words of a frame that several lanes of one dispatch may touch, in any order. A lane may store a whole word
-// only when no other lane writes it, and two lanes may change one word only by atomics, each its own bits.
-// What a lane reads of the bits of another is the value before or after that write. So a dispatch runs
-// twice: the first run finds out who writes what, and in the second (`noise`) a lane that reads bits another lane
+// The words of a frame that several lanes of one dispatch may touch, in any order of the groups. A lane may store a
+// whole word only when no other lane writes it, and two lanes may change one word only by atomics, each its own bits.
+// What a lane reads of the bits another group writes is the value before or after that write. So a dispatch runs
+// twice: the first run finds out who writes what, and in the second (`noise`) a lane that reads bits another group
 // writes gets garbage there. A result that is right then does not depend on the order.
+// Within its group a lane may change what another lane has read, but only behind a group sync, and no lane reads what
+// another one wrote: a group sync says nothing about the memory of the frame.
 struct SharedWords {
   struct Writer {
     uint lane_in_dispatch, bits;
     bool whole;
   };
+  struct Access {
+    uint32_t epoch = 0, lane = 0;  // of the scheduler; the lane is ~0u for several
+  };
   struct Word {
     Writer writers[2];
     uint count;
+    Access read, written;
   };
   std::vector<Word> words;
   std::mt19937 *noise = nullptr;
@@ -89,10 +98,14 @@ struct SharedWords {
 
   // The same lane in both runs: the group's first thread and the thread in the group.
   static uint lane() { return gs_dispatch_base + gs_state.thread; }
+  // A group's lanes are gs_dispatch_base + 1 to + 64.
+  static uint group_of(uint lane_in_dispatch) { return (lane_in_dispatch - 1) / 64; }
 
   void write(size_t word, uint bits, bool whole) {
-    if (noise) return;
     Word &w = words[word];
+    if (w.read.epoch == gs_state.epoch && w.read.lane != lane()) conflict(word, "a lane writes what another one reads,");
+    w.written = {gs_state.epoch, lane()};
+    if (noise) return;
     Writer *own = nullptr;
     for (uint i = 0; i < w.count; ++i) {
       if (w.writers[i].lane_in_dispatch == lane()) own = &w.writers[i];
@@ -111,11 +124,17 @@ struct SharedWords {
     }
   }
 
-  uint read(size_t word, uint value) const {
+  uint read(size_t word, uint value) {
+    Word &w = words[word];
+    if (w.written.epoch >= gs_state.group_epoch && w.written.lane != lane()) {
+      conflict(word, "a lane reads what another one of its group wrote,");
+    }
+    const bool again = w.read.epoch == gs_state.epoch && w.read.lane != lane();
+    w.read = {gs_state.epoch, again ? ~0u : lane()};
     if (!noise) return value;
     uint others = 0;
-    for (uint i = 0; i < words[word].count; ++i) {
-      if (words[word].writers[i].lane_in_dispatch != lane()) others |= words[word].writers[i].bits;
+    for (uint i = 0; i < w.count; ++i) {
+      if (group_of(w.writers[i].lane_in_dispatch) != group_of(lane())) others |= w.writers[i].bits;
     }
     return value ^ (uint((*noise)()) & others);
   }

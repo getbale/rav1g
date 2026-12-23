@@ -262,8 +262,9 @@ void set_sample(Image &frame, bool horizontal, int along, int across, uint value
   }
 }
 
-// A row or column of blocks per level, with all four lengths in each 64-sample strip.
-// Include enabled internal strip edges and sample cases with flat, partial and failed masks.
+// A row or column of blocks per level, with all four lengths in each 64-sample strip but the first, which has no edge
+// at its start: an edge every 16 samples, where a filter of any length can be. Include sample cases with flat, partial
+// and failed masks.
 void filter_thresholds(int depth, int sharpness, bool horizontal) {
   constexpr int length = 189, breadth = 64 * 4;
   Image frame(horizontal ? breadth : length, horizontal ? length : breadth, depth);
@@ -276,14 +277,14 @@ void filter_thresholds(int depth, int sharpness, bool horizontal) {
       const int limit = std::min(kStrip, units - strip * kStrip);
       for (int pos = 0; pos < limit; pos += (pos & 3) == 2 ? 2 : 1) {
         const int type = pos / 4;
-        uint enabled = (pos & 3) == 1 || (strip > 0 && pos == 0);
+        const bool enabled = (pos & 3) == 0 && strip + pos > 0;
         edges.set(block, pos, (pos & 3) == 2 ? 2 : 1, type, enabled ? level : 0);
       }
     }
     for (int across = 0; across < 4; ++across) {
       for (int along = 0; along < units * 4; ++along) {
-        const int rel = (along + 4) % 16;
-        const int base = (level * 29 + (along + 4) / 16 * 3) % 211 + 20;
+        const int rel = (along + 8) % 16;
+        const int base = (level * 29 + (along + 8) / 16 * 3) % 211 + 20;
         int value = base * scale + (rel >= 8 ? 3 * scale : 0);
         if (across == 1 && (rel == 3 || rel == 13)) value += 2 * scale;
         if (across == 2 && (rel == 5 || rel == 10)) value += 2 * scale;
