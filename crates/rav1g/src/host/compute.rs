@@ -164,16 +164,18 @@ const SLOWEST_FIRST: [&str; 21] = [
 ];
 
 /// The place of a state in the order in which states of one priority are compiled: the classes `first`,
-/// then the others by kind ([`OTHER_KINDS`]), both by time ([`SLOWEST_FIRST`]). States of the same rank
-/// keep the order of `create_tasks`.
-fn compile_rank(name: &str, first: u32) -> (usize, usize) {
+/// then the others by kind ([`OTHER_KINDS`]), both by time ([`SLOWEST_FIRST`]). Of the short ones those
+/// every stream needs come first: they do not wait for the kinds named when the title is of another.
+/// States of the same rank keep the order of `create_tasks`.
+fn compile_rank(name: &str, first: u32) -> (usize, usize, bool) {
     let class = class_of(name);
     let kind = if class & first != 0 {
         0
     } else {
         1 + OTHER_KINDS.iter().position(|&kind| kind & class != 0).unwrap_or(OTHER_KINDS.len())
     };
-    (kind, SLOWEST_FIRST.iter().position(|&slow| slow == name).unwrap_or(SLOWEST_FIRST.len()))
+    let time = SLOWEST_FIRST.iter().position(|&slow| slow == name).unwrap_or(SLOWEST_FIRST.len());
+    (kind, time, class != class::CORE)
 }
 
 /// The test mode of the on-demand path (`av1_set_pipeline_prepare_test`, `-preparetest`), for the devices
@@ -1175,6 +1177,18 @@ mod tests {
         let kinds = [(first, 56), (others, 2), (class::FILM_GRAIN, 3), (class::DEPTH_8, 17)];
         assert_eq!(check_order(&compile_order(first), &kinds), 18);
         assert_eq!(compile_order(first)[0], "display_pass", "the slowest state of all is named");
+    }
+
+    /// However many kinds are named, the states every stream needs wait for the slow ones only.
+    #[test]
+    fn the_states_every_stream_needs_do_not_wait_for_the_short_ones_of_the_kinds_named() {
+        for first in [class::CORE | class::DEPTH_10 | class::DISPLAY_PQ, class::ALL] {
+            let names = compile_order(first);
+            let slow = SLOWEST_FIRST.iter().filter(|name| class_of(name) & first != 0).count();
+            let short = names[slow..].iter().take_while(|name| class_of(name) == class::CORE).count();
+            let last = names.iter().rposition(|name| class_of(name) == class::CORE);
+            assert_eq!(last, Some(slow + short - 1), "{} named", class::names(first));
+        }
     }
 
     #[test]

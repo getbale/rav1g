@@ -224,8 +224,8 @@ typedef struct av1_stage_dump av1_stage_dump;
 /*
  Only the states of the `RAV1G_PREPARE_*` bits next to it, and those every stream needs (the
  transforms, CDEF, loop restoration, the copies and block lists: 38 states). Without it every state is
- compiled, those of the bits and those every stream needs first (up to v0.9.0-alpha.4 the bits did
- nothing without it).
+ compiled, those of the bits and those every stream needs first, so name few (up to v0.9.0-alpha.4 the
+ bits did nothing without it).
  */
 #define RAV1G_PREPARE_ONLY 1073741824
 

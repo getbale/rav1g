@@ -125,8 +125,8 @@ pub const RAV1G_PREPARE_SUPERRES: u32 = 64;
 pub const RAV1G_PREPARE_SCALED_REFERENCES: u32 = 128;
 /// Only the states of the `RAV1G_PREPARE_*` bits next to it, and those every stream needs (the
 /// transforms, CDEF, loop restoration, the copies and block lists: 38 states). Without it every state is
-/// compiled, those of the bits and those every stream needs first (up to v0.9.0-alpha.4 the bits did
-/// nothing without it).
+/// compiled, those of the bits and those every stream needs first, so name few (up to v0.9.0-alpha.4 the
+/// bits did nothing without it).
 pub const RAV1G_PREPARE_ONLY: u32 = 0x4000_0000;
 const _: () = {
     assert!(Prepare::ALL.0 == RAV1G_PREPARE_ALL && Prepare::ONLY.0 == RAV1G_PREPARE_ONLY);

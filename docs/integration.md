@@ -307,11 +307,12 @@ device_settings.prepare = RAV1G_PREPARE_BIT_DEPTH_8;
 
 - **The order.** First what every stream needs and the kinds named, then the other display passes, the
   10-bit states and film grain, the 8-bit states, the rest; the slowest first within each (`compile_rank`
-  in `compute.rs`). Name few kinds: those named are compiled together. The order matters to a title
-  opened in the first seconds only. On the console with 6 threads and nothing named, a 4K HDR10 title on
-  an SDR display opened 3 s after the device waits 2.0 s for its states (3.0 s in the order up to
-  v0.9.0-alpha.4), a 1080p SDR one that needs no display pass 2.1 s (0.7 s): the kinds named are for the
-  second. A library up to v0.9.0-alpha.4 ignores bits without `RAV1G_PREPARE_ONLY`.
+  in `compute.rs`). Name few kinds: those named are compiled together, so with all of them named most
+  titles wait longer than with none. The order matters to a title opened in the first seconds only. On
+  the console with 6 threads and nothing named, a 4K HDR10 title on an SDR display opened 3 s after the
+  device waits 2.0 s for its states (3.0 s in the order up to v0.9.0-alpha.4), a 1080p SDR one that needs
+  no display pass 2.1 s (0.7 s): the kinds named are for the second. A library up to v0.9.0-alpha.4
+  ignores bits without `RAV1G_PREPARE_ONLY`.
 - **The states and their kinds.** `RAV1G_PREPARE_ONLY` with the bits of the streams: the 38 states every
   stream needs (transforms, CDEF, loop restoration, the copies and block lists) are always prepared;
   `RAV1G_PREPARE_BIT_DEPTH_8` and `_BIT_DEPTH_10` add the 17 states of a bit depth (prediction,

@@ -30,7 +30,7 @@ use crate::gpu;
 pub struct Prepare(pub u32);
 
 impl Prepare {
-    /// Every state (96), as before interface version 4.
+    /// Every state (96), none named to come first.
     pub const ALL: Prepare = Prepare(0);
     /// The states of 8-bit streams: prediction, reconstruction, loop filter.
     pub const BIT_DEPTH_8: Prepare = Prepare(1);
