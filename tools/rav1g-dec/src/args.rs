@@ -14,7 +14,7 @@ use rav1g::switches::{PanicTest, Poison};
 
 // The player's values (testing/player_common/cmd_parser.h, decoder_creator.h).
 pub const SLOTS_MIN: i32 = 2;
-pub const SLOTS_MAX: i32 = 4;
+pub const SLOTS_MAX: i32 = 8;
 /// -parseframes: the most frames a decoder parses at the same time.
 pub const PARSE_FRAMES_MAX: i32 = 4;
 pub const LOWMEM_ALL: i32 = 7;
@@ -919,7 +919,7 @@ mod tests {
         check_task(&mut task).unwrap();
         assert_eq!(task.name, "a_clip.ivf");
         assert_eq!(task.check, "dir\\sub/a clip.ivf.md5");
-        let mut bad = Task { input: "a.ivf".to_string(), slots: 5, ..Task::default() };
+        let mut bad = Task { input: "a.ivf".to_string(), slots: SLOTS_MAX + 1, ..Task::default() };
         assert!(check_task(&mut bad).is_err());
     }
 }

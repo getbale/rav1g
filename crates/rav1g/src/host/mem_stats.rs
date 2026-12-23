@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use super::log::log;
 use super::pool::{CHUNK_ITEMS, KINDS, Kind};
 use super::thread::lock;
-use super::types::{Av1Core, FrameBufferPoolSize, av1_frame_thread_data};
+use super::types::{Av1Core, FrameBufferPoolSize, FrameThreadDataCount, av1_frame_thread_data};
 use crate::sys::{AV1_COMMON, MB_MODE_INFO};
 
 static LEVEL: AtomicI32 = AtomicI32::new(0);
@@ -39,7 +39,7 @@ fn level() -> c_int {
     LEVEL.load(Ordering::Relaxed)
 }
 
-const SLOTS: usize = 4;
+const SLOTS: usize = FrameThreadDataCount as usize;
 /// What a frame writes, counted per slot while the frame is in flight: mode info records, coefficient
 /// values (with the padding of a transform block's count), transform block records, entries of the
 /// block index list, bytes of the palette buffer.

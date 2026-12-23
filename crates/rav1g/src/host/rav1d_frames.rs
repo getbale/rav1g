@@ -63,15 +63,15 @@ use super::frame::{
 };
 use super::log::log;
 use super::perf::frame_timers;
-use super::types::{Av1Core, av1_frame_thread_data, av1_perf_accum};
+use super::types::{Av1Core, FrameThreadDataCount, av1_frame_thread_data, av1_perf_accum};
 use crate::sys;
 use crate::sys::{AV1_COMMON, AV1Decoder, MACROBLOCKD, RefCntBuffer, RestorationUnitInfo, av1_decoded_frame_buffer_t};
 
 /// The entries of the queue: frames between the begin of their parse and their submission, and shown
 /// frames (`show_existing_frame`) that wait for their copy. A frame holds a pipeline slot, of which a
-/// decoder has at most four; the rest is room for shown frames between them. A begin that finds no entry
+/// decoder has at most eight; the rest is room for shown frames between them. A begin that finds no entry
 /// free waits for the submission thread.
-pub(super) const ENTRIES: usize = 8;
+pub(super) const ENTRIES: usize = 2 * FrameThreadDataCount as usize;
 /// The frame descriptions of a decoder: the eight reference slots, and the frame of every entry; twice
 /// that, so that a description is never looked for in vain.
 pub(super) const FRAME_DESCRIPTIONS: usize = 2 * (8 + ENTRIES);

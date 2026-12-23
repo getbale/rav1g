@@ -152,7 +152,7 @@ pub(crate) const CHUNK_ITEMS: [usize; KINDS] = [MODE_INFO_CHUNK, COEF_CHUNK, TXB
 /// that does not follow the one before it. A small pool has smaller pieces ([`Pools::piece`]).
 pub(crate) const PIECE_CHUNKS: [usize; KINDS] = [16, 16, 64];
 /// The pipeline slots a decoder has at most (`FrameThreadDataCount`): the frames that hold pieces.
-const SLOTS: usize = 4;
+pub(crate) const SLOTS: usize = 8;
 /// The sets of pools a decoder can have: the one it is created with, and a larger one (see the module).
 pub(crate) const SETS: usize = 2;
 /// For how long tiles that wait for a chunk may hold up the recording before the decoder changes to its second set
@@ -493,7 +493,7 @@ impl Pools {
                 tiles_waiting: 0,
                 held_up: Duration::ZERO,
                 counted: Instant::now(),
-                frames: [frame(), frame(), frame(), frame()],
+                frames: std::array::from_fn(|_| frame()),
                 begun: 0,
                 stop: false,
                 flushing: false,
