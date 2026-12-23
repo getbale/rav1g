@@ -66,6 +66,9 @@ struct GsState {
   long out_of_bounds = 0;   // group memory accesses outside the array
   long group_syncs = 0;
   long runaway_groups = 0;  // groups that were ended here because they would not end, see below
+  // What a thread found wrong with a value (int24_checked.h). A thread that reads before another one writes has whatever
+  // was there, and that this was a race is only seen at the write: the end of the group prints it, if there was no race.
+  char value_error[128] = "";
   uint32_t turn_accesses = 0;  // group memory accesses of the running thread since it was last resumed
   int site_count = 0;
   GsRaceSite sites[kGsMaxRaceSites];
@@ -551,6 +554,12 @@ void gs_run_group(int threads, void (*body)(int thread, void *context), void *co
     }
   }
   gs_state.epoch++;
+  if (gs_state.value_error[0] && !gs_state.races) {
+    fflush(stdout);
+    fprintf(stderr, "%s\n", gs_state.value_error);
+    _Exit(1);
+  }
+  gs_state.value_error[0] = 0;
 }
 
 #endif  // GROUP_SCHED_IMPLEMENTATION

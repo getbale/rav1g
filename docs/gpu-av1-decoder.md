@@ -1806,3 +1806,49 @@ processes of the run's 21 passes.
   grain clip, whole-run speed within the spread of earlier runs (17.6 and 12.4 fps; 17.1-17.8 and
   12.4-13.6 before). The console does not check root descriptors either; what the old load did
   there is not known, nothing in its output pointed at it.
+
+## Products of 24 bits (2026-12-23)
+
+### What the shaders paid for
+
+The console's GPU multiplies two integers of 32 bits (`v_mul_lo_u32`) at a quarter of the rate of its other
+instructions. For factors of at most 24 bits it has a multiplication at full rate that adds a third value in the same
+instruction (`v_mad_i32_i24`, `v_mad_u32_u24`), and the low 32 bits that come out are the same. The driver's compiler
+takes that one only where it sees that both factors fit. It sees it of a constant, of a field cut out of a word and of
+sums of those. It does not see it of what the filters multiply with: taps from a constant buffer, samples and sums from
+group memory, strides.
+
+So nearly every product of the filters was a slow one. The ISA that AMD's offline compiler makes of the shaders shows
+it, and for `cs_6_0` DXIL it is the same question the console's compiler has to answer.
+
+### What says it
+
+`libav1/dx/shaders/int24.h`: `i24(value)` shifts a value up by 8 bits and back, `u24(value)` masks 24 bits. A compiler
+that takes the fast instruction drops both, because that one reads only the low 24 bits of its factors. Two things to
+know when a shader gets more of them:
+
+- **DXC takes nested ones apart.** Around a product whose factors have the hint already, it folds the shifts into the
+  inner ones, and the driver's compiler does not see the outer range any more. A square that is multiplied again says
+  its range with narrower shifts on the inside (`square()` in `cdef_filter_v3.hlsl`: 12 bits).
+- **The value has to fit.** From -2^23 to 2^23 - 1 for `i24()`, below 2^24 for `u24()`. The host checks of the filters
+  (`inter_check`, `warp_check`, `cdef_check`, `restoration_check`) compile the shaders with
+  `testing/common/int24_checked.h` instead, which ends the check at the first value that does not. The largest is the
+  variance of the self-guided filter (7.17.3): at most about 10.2 million for the 25 samples of the large box, below
+  2^24 (16.8 million).
+
+### On the console
+
+`v0.9.0-alpha.8` without and with it, the mean of two rounds, free running, ms a frame:
+
+| 3840x2160 | motion prediction | CDEF | loop restoration | GPU busy |
+| --- | --- | --- | --- | --- |
+| 10-bit, 60 fps, 40 Mbit/s | 0.897, 0.888 | 1.816, 1.686 | 0.370, 0.359 | 8.80, 8.70 |
+| film 1, 10-bit | 1.429, 1.152 | 0.462, 0.456 | 0.917, 0.826 | 5.87, 5.58 |
+| film 2, 10-bit | 3.747, 2.972 | 1.681, 1.555 | 1.857, 1.668 | 12.11, 11.25 |
+| 10-bit, 50 fps, 46 Mbit/s | 2.432, 2.351 | - | - | 4.94, 4.85 |
+| 8-bit, 50 fps, 6 Mbit/s | 1.050, 0.836 | - | - | 3.33, 3.12 |
+
+Motion prediction takes a fifth less where blocks are filtered. The two streams that gain little copy most of their
+area: 60 and 83 % of it has motion vectors without a fraction, and what a copy takes is memory, not arithmetic. No
+stage got slower. Film grain was measured with the hints as well and did not change (0.312 and 0.311 ms on film 1), so
+its shader is as it was.

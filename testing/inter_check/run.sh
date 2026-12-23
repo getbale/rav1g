@@ -49,6 +49,7 @@ for name in inter_common.h inter_unscaled.h \
   inter_ext_borders.hlsl inter_ext_borders_hbd.hlsl; do
   to_cpp "$shaders/$name" > "$work/${name%.*}.gen.h"
 done
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 if grep -q '^groupshared' "$work"/*.gen.h; then
   echo "inter_check: a shader with group memory; this check runs the threads of a group one after the other" >&2
   exit 1
@@ -82,8 +83,9 @@ build() {
     g++ $flags -DSHADER_FILE="\"$name.gen.h\"" -DSHADER_NS="ns_$name" -DSHADER_API="${name}_api" \
       -DSHADER_KIND="${shader#*:}" -c -o "$1/$name.o" "$warp/shader_tu.cpp" &
   done
+  # The scheduler's code goes into this one: inter_ops.h, in front of every file, already includes its header.
   # shellcheck disable=SC2086
-  g++ $flags -c -o "$1/inter_check.o" "$here/inter_check.cpp" &
+  g++ $flags -DGROUP_SCHED_IMPLEMENTATION -c -o "$1/inter_check.o" "$here/inter_check.cpp" &
   wait
   g++ -o "$1/inter_check" "$1"/*.o "$work"/ref/*.o
 }

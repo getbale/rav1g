@@ -65,7 +65,7 @@ InterPrediction inter_vertical(int column, int stride, int y, int height, int4 h
     result.row[i] = int4(0, 0, 0, 0);
   }
   [unroll] for (int input_row = 0; input_row < InterRows + 7; ++input_row) {
-    const int address = column + stride * clamp(y + input_row, 0, height);
+    const int address = column + stride * i24(clamp(y + input_row, 0, height));
     int4 row;
     if (horizontal) {
       row = InterFilterLine(dst_frame, address, h0, h1);
@@ -85,7 +85,7 @@ InterPrediction inter_vertical(int column, int stride, int y, int height, int4 h
 // All lanes of a block share the phases. Lanes in a mixed wave can take
 // different paths without exchanging samples.
 InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, int2 dims) {
-  const int stride = cb_refplanes[refplane].x;
+  const int stride = i24(cb_refplanes[refplane].x);
   const int ref_x = x + (mv >> (16 + SUBPEL_BITS)) - 3;
   const int ref_y = y + ((int)((uint)mv << 16) >> (16 + SUBPEL_BITS)) - 3;
   // Clamp the window origin before moving to tap 3. Horizontal edge samples
@@ -101,7 +101,7 @@ InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, in
   [branch] if (phase_y == 0) {
     [branch] if (phase_x == 0) {
       [unroll] for (int i = 0; i < InterRows; ++i) {
-        const int4 row = inter_load_row(center + stride * clamp(ref_y + 3 + i, 0, dims.y));
+        const int4 row = inter_load_row(center + stride * i24(clamp(ref_y + 3 + i, 0, dims.y)));
 #ifdef INTER_COMPOUND
         prediction.row[i] = InterCompoundBias + row * 16;
 #else
@@ -110,10 +110,10 @@ InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, in
       }
     } else {
       // The identity vertical tap leaves four bits after the horizontal round.
-      const int4 h0 = cb_kernels[filter_h][0];
-      const int4 h1 = cb_kernels[filter_h][1];
+      const int4 h0 = filter_taps(filter_h, 0);
+      const int4 h1 = filter_taps(filter_h, 1);
       [unroll] for (int i = 0; i < InterRows; ++i) {
-        const int4 row = InterFilterLine(dst_frame, column + stride * clamp(ref_y + 3 + i, 0, dims.y), h0, h1);
+        const int4 row = InterFilterLine(dst_frame, column + stride * i24(clamp(ref_y + 3 + i, 0, dims.y)), h0, h1);
 #ifdef INTER_COMPOUND
         prediction.row[i] = InterCompoundOffset + row;
 #else
@@ -122,8 +122,8 @@ InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, in
       }
     }
   } else {
-    const int4 v0 = cb_kernels[filter_v][0];
-    const int4 v1 = cb_kernels[filter_v][1];
+    const int4 v0 = filter_taps(filter_v, 0);
+    const int4 v1 = filter_taps(filter_v, 1);
     [branch] if (phase_x == 0) {
       const int4 unused = int4(0, 0, 0, 0);
       prediction = inter_vertical(center, stride, ref_y, dims.y, unused, unused, v0, v1, false);
@@ -137,7 +137,7 @@ InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, in
 #endif
       }
     } else {
-      prediction = inter_vertical(column, stride, ref_y, dims.y, cb_kernels[filter_h][0], cb_kernels[filter_h][1],
+      prediction = inter_vertical(column, stride, ref_y, dims.y, filter_taps(filter_h, 0), filter_taps(filter_h, 1),
                                   v0, v1, true);
       [unroll] for (int i = 0; i < InterRows; ++i) {
 #ifdef INTER_COMPOUND

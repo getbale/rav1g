@@ -42,10 +42,11 @@ to_cpp() {
     -e 's/([a-z0-9_]+)\.yzw = ([a-z0-9_]+)\.xxx;/\1.y = \2.x; \1.z = \2.x; \1.w = \2.x;/' \
     -e '/^int2 filter_line2_hbd\(/,/^}/ s/\bl1\.x\b/l1/g' \
     -e 's/\bdouble\b/gpu_double/g' \
-    -e 's/#include "inter_common\.h"/#include "inter_common.gen.h"/' \
+    -e 's/#include "(inter_common|int24)\.h"/#include "\1.gen.h"/' \
     "$1" | sed -E -f "$here/../common/gs_groupshared.sed"
 }
 
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 to_cpp "$shaders/inter_common.h" > "$work/inter_common.gen.h"
 to_cpp "$shaders/inter_warp.hlsl" > "$work/inter_warp.gen.h"
 to_cpp "$shaders/inter_warp_hbd.hlsl" > "$work/inter_warp_hbd.gen.h"

@@ -73,12 +73,24 @@ convert() {
     source="$shaders/$name.hlsl"
     python3 "$here/to_cpp.py" "$source" "$1/$name.gen.h" "$1/$name.entry.h"
   done
+  # The hints of int24.h, checked for their range. The warp shaders have random matrices here, which no stream has,
+  # and sums that don't fit: warp_check checks theirs with the ones libaom makes.
+  mv "$1/int24.gen.h" "$1/int24_unchecked.gen.h"
+  cat > "$1/int24.gen.h" <<'EOF_HEADER'
+#ifdef INT24_UNCHECKED
+#include "int24_unchecked.gen.h"
+#else
+#include "../common/int24_checked.h"
+#endif
+EOF_HEADER
 }
 
 # $1: directory, $2: shader name, $3: family.
 compile_shader() {
+  ranges=
+  case "$2" in *warp*) ranges=-DINT24_UNCHECKED ;; esac
   # shellcheck disable=SC2086
-  g++ $flags -I "$1" -DSHADER_FILE="\"$2.gen.h\"" -DSHADER_ENTRY="\"$2.entry.h\"" -DSHADER_NS="ns_$2" \
+  g++ $flags $ranges -I "$1" -DSHADER_FILE="\"$2.gen.h\"" -DSHADER_ENTRY="\"$2.entry.h\"" -DSHADER_NS="ns_$2" \
     -DSHADER_NAME="\"$2.hlsl\"" -DSHADER_FAMILY="$3" -c -o "$1/$2.o" \
     "$here/shader_tu.cpp"
 }

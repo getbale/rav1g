@@ -29,7 +29,7 @@ cd "$repo"
 SHADERS='libav1/dx/shaders/'
 # What every check that turns HLSL into C++ reads: the shared headers of the shaders, the group
 # scheduler and the HLSL types.
-SHADER_COMMON="${SHADERS}*.h testing/common/group_sched.h testing/common/gs_groupshared.sed testing/sync_check/hlsl.h testing/sync_check/api.h testing/sync_check/to_cpp.py testing/sync_check/shader_tu.cpp"
+SHADER_COMMON="${SHADERS}*.h testing/common/group_sched.h testing/common/gs_groupshared.sed testing/common/int24_checked.h testing/sync_check/hlsl.h testing/sync_check/api.h testing/sync_check/to_cpp.py testing/sync_check/shader_tu.cpp"
 # libaom's C and headers, which the checks against libaom compile (the library has no C).
 LIBAOM='libav1/aom/* libav1/aom_dsp/* libav1/aom_mem/* libav1/aom_ports/* libav1/aom_scale/* libav1/aom_util/* libav1/av1/* libav1/build/*'
 RUST='*.rs Cargo.toml Cargo.lock .cargo/* rustfmt.toml crates/* tools/* third_party/*'

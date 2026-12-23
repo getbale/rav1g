@@ -16,7 +16,6 @@
  *
  * Runs on a Linux host, no GPU:  sh testing/inter_check/run.sh
  */
-#define GROUP_SCHED_IMPLEMENTATION
 #include <stdio.h>
 
 #include <algorithm>
