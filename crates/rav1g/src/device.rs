@@ -21,11 +21,11 @@ use crate::error::{Error, ErrorCode};
 use crate::gpu;
 
 /// Which pipeline states a device compiles at its creation ([`DeviceSettings::prepare`]), as a set: the
-/// bits of what a stream needs, behind [`Prepare::ONLY`]. A decoder compiles what its stream needs and
-/// the device has not prepared when it is created, and waits for those states only; every other state
-/// is compiled when a frame or a later sequence needs it (docs/integration.md, "Preparing the pipeline
-/// states"). The default, [`Prepare::ALL`] (0), compiles every state up front, as before interface
-/// version 4.
+/// bits of what a stream needs. The device compiles every state, those of the bits first; with
+/// [`Prepare::ONLY`] it compiles those only. A decoder compiles what its stream needs and the device has
+/// not prepared when it is created, and waits for those states only; every other state is compiled when
+/// a frame or a later sequence needs it (docs/integration.md, "Preparing the pipeline states"). The
+/// default, [`Prepare::ALL`] (0), names none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Prepare(pub u32);
 
@@ -47,7 +47,7 @@ impl Prepare {
     /// Inter prediction from references of another frame size, of the bit depths named.
     pub const SCALED_REFERENCES: Prepare = Prepare(128);
     /// Only the states of the bits named, and those every stream needs (the transforms, the postfilters,
-    /// the copies): without it a set is [`Prepare::ALL`].
+    /// the copies). Without it the device compiles the others behind them.
     pub const ONLY: Prepare = Prepare(0x4000_0000);
 
     /// The bits a set may have.
@@ -65,12 +65,15 @@ impl Prepare {
         self.0 & part.0 != 0
     }
 
-    /// The classes of the host's states the set names.
+    /// The classes of the host's states a device compiles at its creation.
     pub(crate) fn classes(self) -> u32 {
+        if self.has(Prepare::ONLY) { self.named() } else { crate::host::class::ALL }
+    }
+
+    /// The classes of the host's states the set names, with those every stream needs: the device compiles
+    /// them first.
+    pub(crate) fn named(self) -> u32 {
         use crate::host::class;
-        if !self.has(Prepare::ONLY) {
-            return class::ALL;
-        }
         let parts = [
             (Prepare::BIT_DEPTH_8, class::DEPTH_8),
             (Prepare::BIT_DEPTH_10, class::DEPTH_10),
@@ -108,7 +111,7 @@ pub struct DeviceSettings {
     /// those states. One worker finishes the rest at the lowest priority. With 0 the device and
     /// decoder creations compile their own states on the calling thread.
     pub pipeline_threads: u32,
-    /// Which states are compiled at the creation.
+    /// Which states are compiled at the creation, and which of them first.
     pub prepare: Prepare,
 }
 
@@ -212,8 +215,10 @@ impl Device {
         };
         let threads = settings.pipeline_threads.min(64) as i32;
         // SAFETY: a valid device, which `Inner` keeps for as long as the states live.
-        let pipelines =
-            unsafe { crate::host::create_pipeline_library(device.as_raw(), threads, settings.prepare.classes()) };
+        let pipelines = unsafe {
+            let (prepare, first) = (settings.prepare.classes(), settings.prepare.named());
+            crate::host::create_pipeline_library(device.as_raw(), threads, prepare, first)
+        };
         let Some(pipelines) = NonNull::new(pipelines) else {
             return Err(Error::new(ErrorCode::Error, "the compute pipeline states could not be created"));
         };
@@ -285,4 +290,22 @@ impl Device {
 
 fn device_error(error: gpu::Error) -> Error {
     Error::new(ErrorCode::Error, format!("{} failed ({:#010x})", error.step, error.code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::class;
+
+    #[test]
+    fn a_prepare_set_names_what_comes_first_and_only_says_whether_the_rest_follows() {
+        let film = Prepare::BIT_DEPTH_10 | Prepare::DISPLAY_PQ;
+        let states = class::CORE | class::DEPTH_10 | class::DISPLAY_PQ;
+        assert_eq!((film.classes(), film.named()), (class::ALL, states));
+        assert_eq!(((film | Prepare::ONLY).classes(), (film | Prepare::ONLY).named()), (states, states));
+        assert_eq!((Prepare::ALL.classes(), Prepare::ALL.named()), (class::ALL, class::CORE));
+        assert_eq!(Prepare::ONLY.classes(), class::CORE);
+        let scaled = Prepare::SCALED_REFERENCES | Prepare::BIT_DEPTH_8;
+        assert_eq!(scaled.named(), class::CORE | class::DEPTH_8 | class::SCALED_8);
+    }
 }

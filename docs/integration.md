@@ -273,10 +273,7 @@ output fence. Nothing has to be reset between streams.
 The decoder has 96 compute pipeline states. The driver compiles each one when it is created: on the
 console all of them take 8.5 s on 4 threads (31 s of CPU, 2026-11-28) and about 80 MiB of app memory,
 the slowest being the three display passes (2.1, 1.7 and 1.4 s) and the 64-point transforms (about 1.1 s
-each). They are compiled in this order: what every stream needs, the display passes, the 10-bit states
-and film grain, the 8-bit states, the rest; the slowest first within each kind (`compile_rank` in
-`compute.rs`), so a decoder created while the device prepares finds more of its states ready. A
-pipeline cache on disk would avoid the work but removes the device on the console
+each). A pipeline cache on disk would avoid that but removes the device on the console
 ([below](#a-pipeline-cache-on-disk-tried-and-taken-out-2026-11-18)). A stream needs far fewer than 96:
 one bit depth's states, at most one of the three display passes, film grain and super-resolution only
 when its sequence header has them, the scaled-reference inter states only when a reference has another
@@ -300,6 +297,21 @@ rav1g_peek_stream_info(unit, unit_size, &settings.stream); /* the unit with the 
 rav1g_decoder_create(device, &settings, &decoder);
 ```
 
+An application that prepares before it knows the title gives the bits of the likely ones without
+`RAV1G_PREPARE_ONLY`: every state is prepared, those first, so a decoder created meanwhile waits less.
+
+```c
+/* At the start of the application, which shows mostly 8-bit titles no larger than the display. */
+device_settings.prepare = RAV1G_PREPARE_BIT_DEPTH_8;
+```
+
+- **The order.** First what every stream needs and the kinds named, then the other display passes, the
+  10-bit states and film grain, the 8-bit states, the rest; the slowest first within each (`compile_rank`
+  in `compute.rs`). Name few kinds: those named are compiled together. The order matters to a title
+  opened in the first seconds only. On the console with 6 threads and nothing named, a 4K HDR10 title on
+  an SDR display opened 3 s after the device waits 2.0 s for its states (3.0 s in the order up to
+  v0.9.0-alpha.4), a 1080p SDR one that needs no display pass 2.1 s (0.7 s): the kinds named are for the
+  second. A library up to v0.9.0-alpha.4 ignores bits without `RAV1G_PREPARE_ONLY`.
 - **The states and their kinds.** `RAV1G_PREPARE_ONLY` with the bits of the streams: the 38 states every
   stream needs (transforms, CDEF, loop restoration, the copies and block lists) are always prepared;
   `RAV1G_PREPARE_BIT_DEPTH_8` and `_BIT_DEPTH_10` add the 17 states of a bit depth (prediction,
@@ -307,8 +319,8 @@ rav1g_decoder_create(device, &settings, &decoder);
   (`Rav1gSettings::display`: SDR is `RAV1G_DISPLAY_TRANSFORM_SCALE` and `_GAMUT`), `RAV1G_PREPARE_FILM_GRAIN`
   3 states, `RAV1G_PREPARE_SUPERRES` 2, `RAV1G_PREPARE_SCALED_REFERENCES` the 8 scaled-reference inter
   states of each bit depth named. `RAV1G_PREPARE_ALL` (0, and what `rav1g_device_create` does) prepares all
-  96 as before. A 10-bit PQ prepare is 56 states: on the console about a third less time and memory than
-  96 (the owner measures it). On an HDR display (no display pass, passthrough) no display bit is needed.
+  96 as before. A 10-bit PQ prepare is 56 states: on the console 5.8 s instead of 7.9 s on 4 threads and
+  22 instead of 35 s of CPU. On an HDR display (no display pass, passthrough) no display bit is needed.
 - **Decoder creation** waits only for the states the stream needs, whether or not preparation has
   started. These include the core and the stream's bit depth, the display pass of its transfer (when
   `Rav1gSettings::display` is on; a forced `transform` names it), film grain when
@@ -351,7 +363,8 @@ rav1g_decoder_create(device, &settings, &decoder);
   compiling state from the app's available memory. With `memory_available`, a `MEMORY pipeline states`
   line gives the count and reserve at creation when work remains.
 - **Log lines.** `PIPELINE prepare: 56 of 96 states (...)` at the creation of a device that does not
-  prepare all; `PIPELINE states: N created in X ms on T threads, Y ms in all; slowest (ms): ...` when the
+  prepare all, `PIPELINE prepare: all 96 states, first those of ...` when kinds are named without
+  `RAV1G_PREPARE_ONLY`; `PIPELINE states: N created in X ms on T threads, Y ms in all; slowest (ms): ...` when the
   prepared states are complete, possibly long after the first decoder starts. The library logs each
   batch compiled on demand in the same form ("PIPELINE on demand for the decoder creation (display PQ): ...",
   "PIPELINE on demand for frame 120 (film grain): ...",
@@ -699,6 +712,8 @@ What an application (Bale's fork) adjusts:
    `rav1g_peek_stream_info` now says), and put the `Rav1gStreamInfo` of the stream's key frame unit into
    `Rav1gSettings::stream` at every decoder creation. A decoder of a stream the device did not prepare for
    compiles its states at its creation ("PIPELINE decoder creation ... waited X ms"); it decodes the same.
+   Before the title is known: the bits of the likely titles without `RAV1G_PREPARE_ONLY`, which prepares
+   everything, those first.
 
 ## Loading the library at run time: the interface version
 

@@ -125,8 +125,8 @@ one commit each:
   default or `-Od` DXIL per shader for compiler diagnostics.
   [Shader pick](#shader-pick--shaderpick-the-dxc-package)
 - **Preparing the pipeline states**: `-prepare <list>` compiles only the named kinds of pipeline
-  states at the launch (`8,10,sdr,pq,hlg,grain,superres,scaled,core`, or `all`), the rest when a
-  decoder needs them; `-preparetest 1|2` is the test of that path.
+  states at the launch (`8,10,sdr,pq,hlg,grain,superres,scaled,core`), the rest when a decoder needs
+  them, or with `all` in the list behind those named; `-preparetest 1|2` is the test of that path.
   [Preparing the pipeline states](#preparing-the-pipeline-states--prepare--preparetest)
 - **Layers, new sequences, references of different sizes**: of a temporal unit with spatial
   layers the frame of the highest layer is output (`-alllayers` for every layer's frame,
@@ -3376,7 +3376,8 @@ to prepare ([integration.md](integration.md#preparing-the-pipeline-states-interf
 - `<list>`: words separated by commas, `RAV1G_PREPARE_ONLY` with their bits: `8`, `10` (the states of
   a bit depth), `sdr`, `pq`, `hlg` (one display pass each), `grain`, `superres`, `scaled` (the
   scaled-reference states of the depths named), `core` (none of these: only the 38 states every stream
-  needs). `all` is every state, as without the flag. An unknown word ends the launch before any task.
+  needs). `all` is every state, as without the flag; with other words (`all,10,pq`) every state, those
+  named first: the bits without `RAV1G_PREPARE_ONLY`. An unknown word ends the launch before any task.
 - A decoder creation compiles what its stream needs that is not prepared, and waits for it; the player
   passes the stream's sequence header (`Rav1gSettings::stream`). The log has `PIPELINE prepare: ...` at
   the launch, `PIPELINE states: ...` when the prepared states are complete (its wall time, threads, the

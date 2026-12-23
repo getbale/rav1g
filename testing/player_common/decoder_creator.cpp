@@ -65,15 +65,12 @@ static void Sm6LogLine(void* priv, const char* line) {
   XB_LOGI << line;
 }
 
-// -prepare <list>: 'all' (RAV1G_PREPARE_ALL), or words separated by commas, RAV1G_PREPARE_ONLY with
-// their bits: 8, 10, sdr, pq, hlg, grain, superres, scaled, core (none of these). False for a word that
-// is none of them.
+// -prepare <list>: words separated by commas, RAV1G_PREPARE_ONLY with their bits: 8, 10, sdr, pq, hlg,
+// grain, superres, scaled, core (none of these); with 'all' among them every state, those of the other
+// words first (the bits without RAV1G_PREPARE_ONLY). False for a word that is none of them.
 static bool ParsePrepare(const std::string& list, uint32_t* prepare) {
-  if (list == "all") {
-    *prepare = RAV1G_PREPARE_ALL;
-    return true;
-  }
-  uint32_t bits = RAV1G_PREPARE_ONLY;
+  uint32_t bits = 0;
+  bool every_state = false;
   size_t start = 0;
   while (true) {
     size_t end = list.find(',', start);
@@ -87,11 +84,12 @@ static bool ParsePrepare(const std::string& list, uint32_t* prepare) {
     else if (word == "grain") bits |= RAV1G_PREPARE_FILM_GRAIN;
     else if (word == "superres") bits |= RAV1G_PREPARE_SUPERRES;
     else if (word == "scaled") bits |= RAV1G_PREPARE_SCALED_REFERENCES;
+    else if (word == "all") every_state = true;
     else if (word != "core") return false;
     if (end == list.size()) break;
     start = end + 1;
   }
-  *prepare = bits;
+  *prepare = every_state ? bits : bits | RAV1G_PREPARE_ONLY;
   return true;
 }
 
@@ -214,7 +212,7 @@ int Decoders::DecodeLoop() {
   std::string shader_pick;
   // -prepare <list> and -preparetest <mode>: the same kind of flag, for the pipeline states the device
   // compiles at its creation (docs/test-player.md, "Preparing the pipeline states"): 'all' (the default),
-  // or words separated by commas, RAV1G_PREPARE_ONLY with their bits; the last one counts.
+  // or words separated by commas (ParsePrepare); the last one counts.
   bool has_prepare = false;
   std::string prepare_list;
   int prepare_test = 0;
@@ -285,12 +283,13 @@ int Decoders::DecodeLoop() {
   }
   // The decoder's device: the player's D3D12 device with the pipeline states of the decoder. The player
   // has no queue for it (PlayerWindow::Run): the decoder makes its own. With -prepare only the states it
-  // names are compiled here; a decoder creation compiles what its stream needs of the others.
+  // names are compiled here (or those first, with 'all'); a decoder creation compiles what its stream
+  // needs of the others.
   Rav1gDeviceSettings device_settings;
   memset(&device_settings, 0, sizeof(device_settings));
   device_settings.pipeline_threads = CREATE_SHADERS_THREAD_CNT;
   if (has_prepare && !ParsePrepare(prepare_list, &device_settings.prepare)) {
-    XB_LOGE << "-prepare " << prepare_list << ": all, or a list of 8, 10, sdr, pq, hlg, grain, superres, scaled, core";
+    XB_LOGE << "-prepare " << prepare_list << ": a list of all, 8, 10, sdr, pq, hlg, grain, superres, scaled, core";
     XB_LOGE << "No task was run. Bye";
     if (display_) display_->AllJobDoneNotify();
     return -1;

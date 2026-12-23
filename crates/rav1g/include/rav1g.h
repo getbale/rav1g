@@ -175,13 +175,13 @@ typedef struct av1_stage_dump av1_stage_dump;
 
 /*
  `Rav1gDeviceSettings::prepare`, the default: every pipeline state (96) is compiled at the device
- creation, as before interface version 4.
+ creation, and none is named to come first.
  */
 #define RAV1G_PREPARE_ALL 0
 
 /*
- `Rav1gDeviceSettings::prepare` with `RAV1G_PREPARE_ONLY`: the states of 8-bit streams (prediction,
- reconstruction, loop filter; 17 states).
+ A bit of `Rav1gDeviceSettings::prepare`, alone or with `RAV1G_PREPARE_ONLY`, as those below: the
+ states of 8-bit streams (prediction, reconstruction, loop filter; 17 states).
  */
 #define RAV1G_PREPARE_BIT_DEPTH_8 1
 
@@ -223,8 +223,9 @@ typedef struct av1_stage_dump av1_stage_dump;
 
 /*
  Only the states of the `RAV1G_PREPARE_*` bits next to it, and those every stream needs (the
- transforms, CDEF, loop restoration, the copies and block lists: 38 states). Without it the value is
- `RAV1G_PREPARE_ALL`, whatever else it has.
+ transforms, CDEF, loop restoration, the copies and block lists: 38 states). Without it every state is
+ compiled, those of the bits and those every stream needs first (up to v0.9.0-alpha.4 the bits did
+ nothing without it).
  */
 #define RAV1G_PREPARE_ONLY 1073741824
 
@@ -632,11 +633,12 @@ typedef struct Rav1gDeviceSettings {
    */
   uint32_t pipeline_threads;
   /*
-   Which states are compiled at the creation: `RAV1G_PREPARE_ALL` (0), or `RAV1G_PREPARE_ONLY` with
-   the `RAV1G_PREPARE_*` bits of the streams the application is going to play, for a shorter
-   creation that takes less memory. A decoder creation compiles what its stream needs that is not
-   prepared and waits only for that (`Rav1gSettings::stream`); a state a later frame needs is
-   compiled then, the frame waiting for it. No state is ever used before it exists, and the frames
+   Which states are compiled at the creation, and which first. `RAV1G_PREPARE_ALL` (0): every state.
+   The `RAV1G_PREPARE_*` bits of the streams the application is likely to play: every state, those
+   first, so a decoder created meanwhile waits less. The bits with `RAV1G_PREPARE_ONLY`: only those,
+   for a shorter creation that takes less memory. A decoder creation compiles what its stream needs
+   that is not prepared and waits only for that (`Rav1gSettings::stream`); a state a later frame needs
+   is compiled then, the frame waiting for it. No state is ever used before it exists, and the frames
    are the same either way (docs/integration.md, "Preparing the pipeline states").
    */
   uint32_t prepare;

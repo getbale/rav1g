@@ -247,7 +247,7 @@ pub struct Globals {
     pub player_smoke: String,
     /// -shaderpick <pick>
     pub shader_pick: String,
-    /// -prepare <list>: the pipeline states the device prepares; `None` is all of them.
+    /// -prepare <list>: the pipeline states the device prepares, and which first; `None` is all of them.
     pub prepare: Option<rav1g::Prepare>,
     /// -nopipelinewait
     pub no_pipeline_wait: bool,
@@ -257,13 +257,12 @@ pub struct Globals {
 
 /// -prepare <list>: words separated by commas, `RAV1G_PREPARE_ONLY` with their bits: 8, 10 (the bit
 /// depths), sdr, pq, hlg (the display pass), grain, superres, scaled; `core` for none of them (the states
-/// every stream needs only); `all` for every state.
+/// every stream needs only). With `all` among them every state, those of the other words first: the bits
+/// without `RAV1G_PREPARE_ONLY`.
 pub fn parse_prepare(list: &str) -> Result<rav1g::Prepare, String> {
     use rav1g::Prepare;
-    if list == "all" {
-        return Ok(Prepare::ALL);
-    }
-    let mut prepare = Prepare::ONLY;
+    let every_state = list.split(',').any(|word| word == "all");
+    let mut prepare = if every_state { Prepare::ALL } else { Prepare::ONLY };
     for word in list.split(',') {
         prepare = prepare
             | match word {
@@ -275,10 +274,11 @@ pub fn parse_prepare(list: &str) -> Result<rav1g::Prepare, String> {
                 "grain" => Prepare::FILM_GRAIN,
                 "superres" => Prepare::SUPERRES,
                 "scaled" => Prepare::SCALED_REFERENCES,
-                "core" => Prepare::ONLY,
+                // No bit.
+                "core" | "all" => Prepare::ALL,
                 _ => {
                     return Err(format!(
-                        "-prepare {list}: all, or a list of 8, 10, sdr, pq, hlg, grain, superres, scaled, core"
+                        "-prepare {list}: a list of all, 8, 10, sdr, pq, hlg, grain, superres, scaled, core"
                     ));
                 }
             };
@@ -446,8 +446,9 @@ pub fn usage() {
     say!("  -prepare <list>       the pipeline states the device compiles at its creation (Rav1gDeviceSettings::");
     say!("                        prepare): 'all' (the default), or words separated by commas: 8, 10 (bit depths),");
     say!("                        sdr, pq, hlg (display pass), grain, superres, scaled, core (none of these). The");
-    say!("                        others are compiled when a decoder needs them ('PIPELINE ...' lines; docs/");
-    say!("                        integration.md, \"Preparing the pipeline states\"). The output is the same");
+    say!("                        others are compiled when a decoder needs them, or with 'all' among the words");
+    say!("                        behind those named ('PIPELINE ...' lines; docs/integration.md, \"Preparing the");
+    say!("                        pipeline states\"). The output is the same");
     say!("  -nopipelinewait       start decoding without waiting for all prepared pipeline states");
     say!("  -preparetest <mode>   the test of the on-demand states: 1 the device prepares nothing (a decoder creation");
     say!("                        or a frame compiles what it needs), 2 nothing is prepared anywhere (every state at");
@@ -863,6 +864,8 @@ mod tests {
         assert_eq!(parse_prepare("all"), Ok(Prepare::ALL));
         assert_eq!(parse_prepare("core"), Ok(Prepare::ONLY));
         assert_eq!(parse_prepare("10,pq"), Ok(Prepare::ONLY | Prepare::BIT_DEPTH_10 | Prepare::DISPLAY_PQ));
+        assert_eq!(parse_prepare("all,10,pq"), Ok(Prepare::BIT_DEPTH_10 | Prepare::DISPLAY_PQ));
+        assert_eq!(parse_prepare("8,all"), Ok(Prepare::BIT_DEPTH_8));
         assert_eq!(
             parse_prepare("8,10,sdr,hlg,grain,superres,scaled"),
             Ok(Prepare::ONLY

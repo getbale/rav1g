@@ -103,10 +103,10 @@ pub const RAV1G_POISON_MODE_INFO: u32 = 1;
 pub const RAV1G_POISON_BUFFERS: u32 = 2;
 
 /// `Rav1gDeviceSettings::prepare`, the default: every pipeline state (96) is compiled at the device
-/// creation, as before interface version 4.
+/// creation, and none is named to come first.
 pub const RAV1G_PREPARE_ALL: u32 = 0;
-/// `Rav1gDeviceSettings::prepare` with `RAV1G_PREPARE_ONLY`: the states of 8-bit streams (prediction,
-/// reconstruction, loop filter; 17 states).
+/// A bit of `Rav1gDeviceSettings::prepare`, alone or with `RAV1G_PREPARE_ONLY`, as those below: the
+/// states of 8-bit streams (prediction, reconstruction, loop filter; 17 states).
 pub const RAV1G_PREPARE_BIT_DEPTH_8: u32 = 1;
 /// The states of streams of more than 8 bits (17).
 pub const RAV1G_PREPARE_BIT_DEPTH_10: u32 = 2;
@@ -124,8 +124,9 @@ pub const RAV1G_PREPARE_SUPERRES: u32 = 64;
 /// Inter prediction from references of another frame size, of the bit depths named (8 states a depth).
 pub const RAV1G_PREPARE_SCALED_REFERENCES: u32 = 128;
 /// Only the states of the `RAV1G_PREPARE_*` bits next to it, and those every stream needs (the
-/// transforms, CDEF, loop restoration, the copies and block lists: 38 states). Without it the value is
-/// `RAV1G_PREPARE_ALL`, whatever else it has.
+/// transforms, CDEF, loop restoration, the copies and block lists: 38 states). Without it every state is
+/// compiled, those of the bits and those every stream needs first (up to v0.9.0-alpha.4 the bits did
+/// nothing without it).
 pub const RAV1G_PREPARE_ONLY: u32 = 0x4000_0000;
 const _: () = {
     assert!(Prepare::ALL.0 == RAV1G_PREPARE_ALL && Prepare::ONLY.0 == RAV1G_PREPARE_ONLY);
@@ -1098,11 +1099,12 @@ pub struct Rav1gDeviceSettings {
     /// those states. One worker finishes the rest at the lowest priority. With 0 the device and
     /// decoder creations compile their own states on the calling thread.
     pub pipeline_threads: u32,
-    /// Which states are compiled at the creation: `RAV1G_PREPARE_ALL` (0), or `RAV1G_PREPARE_ONLY` with
-    /// the `RAV1G_PREPARE_*` bits of the streams the application is going to play, for a shorter
-    /// creation that takes less memory. A decoder creation compiles what its stream needs that is not
-    /// prepared and waits only for that (`Rav1gSettings::stream`); a state a later frame needs is
-    /// compiled then, the frame waiting for it. No state is ever used before it exists, and the frames
+    /// Which states are compiled at the creation, and which first. `RAV1G_PREPARE_ALL` (0): every state.
+    /// The `RAV1G_PREPARE_*` bits of the streams the application is likely to play: every state, those
+    /// first, so a decoder created meanwhile waits less. The bits with `RAV1G_PREPARE_ONLY`: only those,
+    /// for a shorter creation that takes less memory. A decoder creation compiles what its stream needs
+    /// that is not prepared and waits only for that (`Rav1gSettings::stream`); a state a later frame needs
+    /// is compiled then, the frame waiting for it. No state is ever used before it exists, and the frames
     /// are the same either way (docs/integration.md, "Preparing the pipeline states").
     pub prepare: u32,
     /// Zero.

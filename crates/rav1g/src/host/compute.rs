@@ -129,12 +129,13 @@ fn class_of(name: &str) -> u32 {
     }
 }
 
-/// The kinds of states in the order the device compiles them. What every stream needs comes first. Then
-/// the display passes: a stream needs one at most, but each takes 1.4 to 2.0 s on the console, and begun
-/// last they would keep one or two threads busy after the others are done. Then the depth of most 4K
-/// streams and film grain, then the other depth. The kinds not named here (scaled references,
-/// super-resolution) are short and few streams need them: they fill the end.
-const KINDS_FIRST: [u32; 4] = [class::CORE, class::DISPLAY, class::DEPTH_10 | class::FILM_GRAIN, class::DEPTH_8];
+/// The order in which the device compiles the kinds of states that are not among the first (those the
+/// application named and what every stream needs). The display passes: a stream needs one at most, but
+/// each takes 1.4 to 2.0 s on the console, and begun last they would keep one or two threads busy after
+/// the others are done. Then the depth of most 4K streams and film grain, then the other depth. The
+/// kinds not named here (scaled references, super-resolution) are short and few streams need them: they
+/// fill the end.
+const OTHER_KINDS: [u32; 3] = [class::DISPLAY, class::DEPTH_10 | class::FILM_GRAIN, class::DEPTH_8];
 
 /// The states that take longest to compile, the slowest first: from 2.0 s (`display_pass`) to 0.6 s on
 /// the console, the others about 0.2 s. A kind begins with them, so its end is made of short ones.
@@ -162,15 +163,17 @@ const SLOWEST_FIRST: [&str; 21] = [
     "cdef_filter_v3",
 ];
 
-/// The place of a state in the order in which states of one priority are compiled: by kind
-/// ([`KINDS_FIRST`]), then by time ([`SLOWEST_FIRST`]). States of the same rank keep the order of
-/// `create_tasks`.
-fn compile_rank(name: &str) -> (usize, usize) {
+/// The place of a state in the order in which states of one priority are compiled: the classes `first`,
+/// then the others by kind ([`OTHER_KINDS`]), both by time ([`SLOWEST_FIRST`]). States of the same rank
+/// keep the order of `create_tasks`.
+fn compile_rank(name: &str, first: u32) -> (usize, usize) {
     let class = class_of(name);
-    (
-        KINDS_FIRST.iter().position(|&kind| kind & class != 0).unwrap_or(KINDS_FIRST.len()),
-        SLOWEST_FIRST.iter().position(|&slow| slow == name).unwrap_or(SLOWEST_FIRST.len()),
-    )
+    let kind = if class & first != 0 {
+        0
+    } else {
+        1 + OTHER_KINDS.iter().position(|&kind| kind & class != 0).unwrap_or(OTHER_KINDS.len())
+    };
+    (kind, SLOWEST_FIRST.iter().position(|&slow| slow == name).unwrap_or(SLOWEST_FIRST.len()))
 }
 
 /// The test mode of the on-demand path (`av1_set_pipeline_prepare_test`, `-preparetest`), for the devices
@@ -798,17 +801,23 @@ unsafe fn release(lib: *mut compute_shader_lib) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av1_create_pipeline_cache_handle(d3d12device: *mut c_void, threads: c_int) -> *mut c_void {
     // SAFETY: the caller's contract.
-    unsafe { create_pipeline_library(d3d12device, threads, class::ALL) }
+    unsafe { create_pipeline_library(d3d12device, threads, class::ALL, class::CORE) }
 }
 
 /// The layouts of the decoder on a device, and its pipelines: the states of the classes `prepare` are
 /// compiled on `threads` threads (6 at most) while the call returns, or by the call with 0
-/// ([`av1_wait_pipeline_cache_handle`] waits for them); every other state when a decoder needs it.
+/// ([`av1_wait_pipeline_cache_handle`] waits for them), those of the classes `first` before the others
+/// ([`compile_rank`]); every state of another class when a decoder needs it.
 /// Returns null when a layout, or without threads a prepared pipeline, could not be created.
 ///
 /// # Safety
 /// `d3d12device` is null or an `ID3D12Device *` that lives until the handle is destroyed.
-pub(crate) unsafe fn create_pipeline_library(d3d12device: *mut c_void, threads: c_int, prepare: u32) -> *mut c_void {
+pub(crate) unsafe fn create_pipeline_library(
+    d3d12device: *mut c_void,
+    threads: c_int,
+    prepare: u32,
+    first: u32,
+) -> *mut c_void {
     // SAFETY: the caller's contract.
     let Some(device) = (unsafe { ID3D12Device::from_raw_borrowed(&d3d12device) }) else {
         return std::ptr::null_mut();
@@ -855,7 +864,7 @@ pub(crate) unsafe fn create_pipeline_library(d3d12device: *mut c_void, threads: 
     };
     let tasks = match tasks {
         Ok(mut tasks) => {
-            tasks.sort_by_key(|task| compile_rank(task.name));
+            tasks.sort_by_key(|task| compile_rank(task.name, first));
             tasks
         }
         Err(reason) => {
@@ -903,6 +912,8 @@ pub(crate) unsafe fn create_pipeline_library(d3d12device: *mut c_void, threads: 
                     }
                 ),
             );
+        } else if first != class::CORE {
+            log(false, &format!("PIPELINE prepare: all {count} states, first those of {}", class::names(first)));
         }
         let shader_lib = &*shader_lib;
         if shader_lib.batch.is_empty() {
@@ -1121,26 +1132,49 @@ mod tests {
         assert_eq!(class::names(0), "none");
     }
 
-    /// The order of the device's batch: 38 states of every stream, 3 display passes, 17 of 10 bits with 3
-    /// of film grain, 17 of 8 bits, the 18 others; each kind begins with those of `SLOWEST_FIRST`, in
-    /// that order.
-    #[test]
-    fn the_states_are_compiled_by_kind_then_by_time() {
+    /// The states of the library in the order in which a device compiles them, those of `first` first.
+    fn compile_order(first: u32) -> Vec<&'static str> {
         let mut names = listed_names();
-        for slow in SLOWEST_FIRST {
-            assert_eq!(names.iter().filter(|&&name| name == slow).count(), 1, "{slow} is a state of the library");
-            assert_eq!(SLOWEST_FIRST.iter().filter(|&&name| name == slow).count(), 1, "{slow} is listed once");
-        }
-        names.sort_by_key(|name| compile_rank(name));
-        let mut left = names.as_slice();
-        for (kind, states) in KINDS_FIRST.into_iter().zip([38, 3, 20, 17]) {
+        names.sort_by_key(|name| compile_rank(name, first));
+        names
+    }
+
+    /// `names` begin with the states of `kinds`, as many as named with each, and each kind with those of
+    /// `SLOWEST_FIRST`, in that order. Returns how many states are left behind them.
+    fn check_order(names: &[&str], kinds: &[(u32, usize)]) -> usize {
+        let mut left = names;
+        for &(kind, states) in kinds {
             let (of_kind, others) = left.split_at(states);
             assert!(of_kind.iter().all(|name| class_of(name) & kind != 0), "{} are together", class::names(kind));
             let slowest: Vec<&str> = SLOWEST_FIRST.into_iter().filter(|name| class_of(name) & kind != 0).collect();
             assert!(of_kind.starts_with(&slowest), "{} begin with their slowest", class::names(kind));
             left = others;
         }
-        assert_eq!(left.len(), 18);
+        left.len()
+    }
+
+    #[test]
+    fn the_states_are_compiled_by_kind_then_by_time() {
+        let names = listed_names();
+        for slow in SLOWEST_FIRST {
+            assert_eq!(names.iter().filter(|&&name| name == slow).count(), 1, "{slow} is a state of the library");
+            assert_eq!(SLOWEST_FIRST.iter().filter(|&&name| name == slow).count(), 1, "{slow} is listed once");
+        }
+        let kinds =
+            [(class::CORE, 38), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 20), (class::DEPTH_8, 17)];
+        assert_eq!(check_order(&compile_order(class::CORE), &kinds), 18);
+    }
+
+    #[test]
+    fn the_kinds_the_application_names_are_compiled_first() {
+        let first = class::CORE | class::DEPTH_8;
+        let kinds = [(first, 55), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 20)];
+        assert_eq!(check_order(&compile_order(first), &kinds), 18);
+        let first = class::CORE | class::DEPTH_10 | class::DISPLAY_PQ;
+        let others = class::DISPLAY_SDR | class::DISPLAY_HLG;
+        let kinds = [(first, 56), (others, 2), (class::FILM_GRAIN, 3), (class::DEPTH_8, 17)];
+        assert_eq!(check_order(&compile_order(first), &kinds), 18);
+        assert_eq!(compile_order(first)[0], "display_pass", "the slowest state of all is named");
     }
 
     #[test]
