@@ -364,8 +364,12 @@ mod tests {
                 let pool = pool.clone();
                 std::thread::spawn(move || pool.0.get() as usize)
             };
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            assert!(!waiter.is_finished());
+            // The wait is counted under the lock the thread gives up when it waits: from then on it waits, however
+            // long the thread took to get there.
+            while pool.0.waits() == 0 && !waiter.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(!waiter.is_finished(), "there is no buffer to take");
             pool.0.release(second);
             assert_eq!(waiter.join().unwrap(), second as usize);
             assert_eq!((*second).ref_cnt, 1);
