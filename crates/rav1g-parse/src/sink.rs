@@ -1637,6 +1637,7 @@ mod tests {
             ref_scale: [[0; 2]; 7],
             ref_step: [[0; 2]; 7],
             data_left: 0,
+            tile_bytes: 0,
             hdr: ParseHdrMetadata::default(),
             tile_tasks: true,
             slots: [ParseSlot::default(); 8],

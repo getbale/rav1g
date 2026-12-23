@@ -81,6 +81,8 @@ pub struct ParseFrame<'a> {
     /// The bytes of the data that was sent ([`Parser::send`]) from the start of the OBU that completed
     /// the frame (its last tile group) to the end of the data.
     pub data_left: usize,
+    /// The bytes of the frame's tile groups, without their headers: what its entropy decode reads.
+    pub tile_bytes: usize,
     /// The HDR metadata of the frame.
     pub hdr: ParseHdrMetadata<'a>,
     /// The tiles of the frame are parsed by the worker threads (more than one thread): each tile's
