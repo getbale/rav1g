@@ -80,8 +80,10 @@ ByteAddressBuffer wedge_mask : register(t2);
 // access violation at a switch with barriers in it.
 // 0: a chain of branches; 1: a switch, the filter blocks in it; 2: a chain of branches whose condition is each lane's own for
 // all the compiler knows; 3: a switch of that; 4: a switch behind a branch for the filter blocks.
+// From 5 on: as 2, with small blocks of an angle as a kind of their own, in other orders. 5: a chain with DC first; 6: the filter
+// first, then a tree; 7: DC and chroma from luma first, then a tree; 8: as 7 with a shorter sum in filter intra.
 #ifndef INTRA_VARIANT
-#define INTRA_VARIANT 0
+#define INTRA_VARIANT 2
 #endif
 
 #define KIND_COPY 0  // V and H without an angle delta, intra block copy
@@ -91,6 +93,7 @@ ByteAddressBuffer wedge_mask : register(t2);
 #define KIND_PAETH 4
 #define KIND_ANGLE 5  // the other directional modes
 #define KIND_FILTER 6  // filter intra: a thread group for each block, of any size
+#define KIND_ANGLE_SMALL 7  // KIND_ANGLE, blocks of up to 64 samples
 
 #define THREADS 64
 
@@ -472,7 +475,8 @@ uint2 upsample_pair(uint before, uint pair, uint behind) {
   return (uint2)(clamp((int2)uint2((sum >> 4) & 0xfff, sum >> 20), 128, 128 + PIXEL_MAX) - 128);
 }
 
-uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uint area_log, out int2 residual) {
+uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uint area_log, const bool small,
+                    out int2 residual) {
   // The angle: the steps along the row above and along the left column in 64ths of a sample a row or column, both
   // negative between 90 and 180 degrees; whether an edge is upsampled; the strengths of its filter; that of the corner.
   const int dx = ((int)angle << 21) >> 21;
@@ -481,7 +485,6 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   const uint shift_left = (angle >> 23) & 1;
   // An edge is upsampled only in blocks of w + h <= 16, and the corner is filtered only in those of 24 and more: a group
   // has blocks of one size, and never both.
-  const bool small = area_log <= 4;
 
   // The raw edges are pairs of samples, one a thread: first those of the row above, then those of the left column. More
   // threads than pairs go on with the left column. Nothing reads what they make of it, and it has words of its own.
@@ -683,9 +686,17 @@ void predict_filter(uint4 record, uint lane) {
     const int above3 = (int)gs_words[at - FILTER_ROW + 7];
     const int left0 = (int)gs_words[at - FILTER_UNIT + 3];
     const int left1 = (int)gs_words[at - FILTER_UNIT + 7];
+#if INTRA_VARIANT == 8
+    // Three sums next to each other instead of one behind the other.
+    const int sum0 = mad(i24(taps0.y), i24(above0), i24(taps0.x) * i24(corner));
+    const int sum1 = mad(i24(taps0.w), i24(above2), i24(taps0.z) * i24(above1));
+    const int sum2 = mad(i24(taps1.y), i24(left0), mad(i24(taps1.x), i24(above3), 8));
+    const int sum = mad(i24(taps1.z), i24(left1), sum0) + sum1 + sum2;
+#else
     const int sum = 8 + i24(taps0.x) * i24(corner) + i24(taps0.y) * i24(above0) + i24(taps0.z) * i24(above1) +
                     i24(taps0.w) * i24(above2) + i24(taps1.x) * i24(above3) + i24(taps1.y) * i24(left0) +
                     i24(taps1.z) * i24(left1);
+#endif
     // Round2Signed(sum, 4) with the clip behind it, which makes zero of all that is below.
     gs_words[diagonal >= column ? at + (lane & 7) : FILTER_WORDS + lane] = (uint)clamp(sum >> 4, 0, PIXEL_MAX);
     corner = left1;
@@ -708,18 +719,31 @@ void predict_filter(uint4 record, uint lane) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+// Inter-intra: 7.11.3.14 with the mask at record.w.
+uint4 blended(uint4 pixels, uint4 record, uint at, uint address) {
+  [branch] if (record.x & RECORD_BLEND) {
+    const uint masks = wedge_mask.Load((record.w << 6) + at * 4);
+    const uint4 mask = uint4(masks & 255, (masks >> 8) & 255, (masks >> 16) & 255, masks >> 24);
+    const uint4 inter = samples_of(load_unit(address));
+    pixels = ((pixels & 0xffff) * mask + inter * (64 - mask) + 32) >> 6;
+  }
+  return pixels;
+}
+
 // The work of a thread group: blocks of 1 << area_log threads each, from `first` on; those from `behind` on are not its own.
 // thread: of the thread among all threads of those blocks.
 void predict(uint kind_of_group, uint first, uint behind_list, uint thread, uint area_log, uint lane) {
   const uint number = first + (thread >> area_log);
   // The threads behind the last block of a list do the work of that block again, and store nothing.
   const uint4 record = pred_blocks.Load4(min(number, behind_list - 1) << 4);
-#if INTRA_VARIANT == 2 || INTRA_VARIANT == 3
+#if INTRA_VARIANT >= 5
+  const uint kind = (kind_of_group == KIND_ANGLE && area_log <= 4 ? KIND_ANGLE_SMALL : kind_of_group) | hold((int2)record.xy);
+#elif INTRA_VARIANT == 2 || INTRA_VARIANT == 3
   const uint kind = kind_of_group | hold((int2)record.xy);
 #else
   const uint kind = kind_of_group;
 #endif
-#if INTRA_VARIANT == 0 || INTRA_VARIANT == 2 || INTRA_VARIANT == 4
+#if INTRA_VARIANT == 0 || INTRA_VARIANT == 2 || INTRA_VARIANT == 4 || INTRA_VARIANT == 6
   [branch] if (kind == KIND_FILTER) {
     predict_filter(record, lane);
     return;
@@ -746,10 +770,54 @@ void predict(uint kind_of_group, uint first, uint behind_list, uint thread, uint
   uint4 pixels = 0;
   int2 residual = 0;
   bool stores = number < behind_list;
-#if INTRA_VARIANT & 1 || INTRA_VARIANT == 4
+#if INTRA_VARIANT == 5
+  [branch] if (kind == KIND_DC) {
+    pixels = blended(predict_dc(block, lane, at, residual), record, at, address);
+  } else [branch] if (kind == KIND_FILTER) {
+    predict_filter(record, lane);
+    stores = false;
+  } else [branch] if (kind == KIND_CFL) {
+    pixels = predict_cfl(block, flags, record.w << 2, lane, at, area_log, residual);
+  } else [branch] if (kind == KIND_SMOOTH) {
+    pixels = blended(predict_smooth(block, flags, residual), record, at, address);
+  } else [branch] if (kind == KIND_ANGLE) {
+    pixels = predict_angle(block, flags, record.w, lane, at, area_log, false, residual);
+  } else [branch] if (kind == KIND_ANGLE_SMALL) {
+    pixels = predict_angle(block, flags, record.w, lane, at, area_log, true, residual);
+  } else [branch] if (kind == KIND_PAETH) {
+    pixels = predict_paeth(block, residual);
+  } else {
+    pixels = blended(predict_copy(block, flags, record.w, residual), record, at, address);
+  }
+#elif INTRA_VARIANT >= 6
+  [branch] if (kind - KIND_DC <= KIND_CFL - KIND_DC) {
+    [branch] if (kind == KIND_DC) {
+      pixels = blended(predict_dc(block, lane, at, residual), record, at, address);
+    } else {
+      pixels = predict_cfl(block, flags, record.w << 2, lane, at, area_log, residual);
+    }
+#if INTRA_VARIANT >= 7
+  } else [branch] if (kind == KIND_FILTER) {
+    predict_filter(record, lane);
+    stores = false;
+#endif
+  } else [branch] if (kind >= KIND_ANGLE) {
+    [branch] if (kind == KIND_ANGLE) {
+      pixels = predict_angle(block, flags, record.w, lane, at, area_log, false, residual);
+    } else {
+      pixels = predict_angle(block, flags, record.w, lane, at, area_log, true, residual);
+    }
+  } else [branch] if (kind == KIND_SMOOTH) {
+    pixels = blended(predict_smooth(block, flags, residual), record, at, address);
+  } else [branch] if (kind == KIND_PAETH) {
+    pixels = predict_paeth(block, residual);
+  } else {
+    pixels = blended(predict_copy(block, flags, record.w, residual), record, at, address);
+  }
+#elif INTRA_VARIANT & 1 || INTRA_VARIANT == 4
   [branch] switch (kind) {
     case KIND_ANGLE:
-      pixels = predict_angle(block, flags, record.w, lane, at, area_log, residual);
+      pixels = predict_angle(block, flags, record.w, lane, at, area_log, block.bw + block.bh <= 16, residual);
       break;
     case KIND_PAETH:
       pixels = predict_paeth(block, residual);
@@ -781,7 +849,7 @@ void predict(uint kind_of_group, uint first, uint behind_list, uint thread, uint
   }
 #else
   [branch] if (kind == KIND_ANGLE) {
-    pixels = predict_angle(block, flags, record.w, lane, at, area_log, residual);
+    pixels = predict_angle(block, flags, record.w, lane, at, area_log, block.bw + block.bh <= 16, residual);
   } else [branch] if (kind == KIND_PAETH) {
     pixels = predict_paeth(block, residual);
   } else [branch] if (kind == KIND_CFL) {

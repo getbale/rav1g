@@ -1,2 +1,2 @@
-#define INTRA_VARIANT 1
+#define INTRA_VARIANT 5
 #include "intra_lean_hbd.hlsl"
