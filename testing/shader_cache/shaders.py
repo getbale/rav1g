@@ -80,8 +80,10 @@ REQUIRED_BYTECODE = [
 #               type DXC could take as 64 bits. The default build refuses a listing with a 64-bit
 #               value in it, so the shifts are 32-bit ones.
 #   no -O       DXC's default, -O3 (the shaders in UNOPTIMIZED would use -Od; there are none).
-#   no -Gis     the shaders have no floating point arithmetic (the listings have none), so IEEE
-#               strictness has nothing to decide.
+#   no -Gis     floating point arithmetic is in the display passes, which testing/display_pass holds to a
+#               tolerance, and in intra_pred: whole numbers up to 2046, which are exact, and a mean that
+#               stands more inaccuracy than any order of its operations gives (mean_of_edges). IEEE
+#               strictness has nothing to decide in either.
 #   nothing that strips: the container keeps its reflection part.
 DXC_PROFILE = 'cs_6_0'
 DXC_ARGUMENTS = ['-HV', '2018', '-WX', '-Wno-ambig-lit-shift']

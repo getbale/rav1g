@@ -15,6 +15,7 @@ struct IntraConsts {
   int filter[5][8][8];
   int mode_params_lut[16][7][4];
   int sm_weight_arrays[128][4];
+  unsigned smooth_rows[32][4]; /* the same weights, four to a row */
 };
 
 struct ShaderBuffers {
@@ -56,5 +57,17 @@ extern const ShaderApi intra_filter_prefetch_api;
 extern const ShaderApi intra_filter_prefetch_hbd_api;
 extern const ShaderApi intra_v2_api;
 extern const ShaderApi intra_v2_hbd_api;
+extern const ShaderApi intra_pred_api;
+extern const ShaderApi intra_pred_hbd_api;
+
+/* intra_record.h: the record of a block for intra_pred, from what gen_pred_blocks.hlsl has of it. */
+struct RecordInput {
+  uint32_t place, flags, info, height_log;
+  int plane[4], luma[4];
+  uint32_t sample_log;
+  int steps[2];
+  bool edge_filter;
+};
+void intra_pred_record(const RecordInput &in, uint32_t out[4]);
 
 #endif /* INTRA_CHECK_SHADER_API_H_ */
