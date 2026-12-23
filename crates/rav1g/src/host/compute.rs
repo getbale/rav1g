@@ -310,9 +310,9 @@ const LAYOUTS: usize =
 const _: () = {
     assert!(offset_of!(compute_shader_lib, shader_idct) == 0);
     assert!(SHADERS * size_of::<ComputeShader>() == offset_of!(compute_shader_lib, sig_idct));
-    // 20 transform pipelines, 32 shared shaders and 21 per bit depth: one slot per pipeline of
+    // 20 transform pipelines, 32 shared shaders and 20 per bit depth: one slot per pipeline of
     // `create_tasks` (the test `every_pipeline_names_its_shader_once`).
-    assert!(SHADERS == 20 + 32 + 2 * 21);
+    assert!(SHADERS == 20 + 32 + 2 * 20);
     assert!(LAYOUTS == 21);
     assert!(offset_of!(ShaderLib, lib) == 0);
 };
@@ -576,8 +576,6 @@ unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Resul
             ("inter_warp_hbd", &layouts.inter_pred, &raw mut (*lib).shaders_hbd.inter_warp),
             ("intra_lean", &layouts.intra_pred, &raw mut (*lib).shader_intra_lean),
             ("intra_lean_hbd", &layouts.intra_pred, &raw mut (*lib).shader_intra_lean_hbd),
-            ("intra_filter_prefetch", &layouts.intra_pred, &raw mut (*lib).shader_intra_filter_prefetch),
-            ("intra_filter_prefetch_hbd", &layouts.intra_pred, &raw mut (*lib).shader_intra_filter_prefetch_hbd),
             ("inter_ext_borders_hbd", &layouts.common0110, &raw mut (*lib).shaders_hbd.inter_ext_borders),
             ("reconstruct_block_hbd", &layouts.intra_pred, &raw mut (*lib).shaders_hbd.reconstruct_block),
             ("loopfilter_vert_hbd", &layouts.lf, &raw mut (*lib).shaders_hbd.loopfilter_v),

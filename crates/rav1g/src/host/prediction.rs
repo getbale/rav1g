@@ -965,12 +965,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 // The lists of the wavefront: per iteration a list for each size of a transform block (64x64 down to
                 // 4x4 by area) and each kind of prediction, then the filter intra blocks.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
-                let intra_filter = if td.is_hbd != 0 {
-                    &raw const (*lib).shader_intra_filter_prefetch_hbd
-                } else {
-                    &raw const (*lib).shader_intra_filter_prefetch
-                };
-                let mut shader: *const ComputeShader = std::ptr::null();
+                commands.set_pipeline(pipeline(intra_main));
                 // Intra step timing (step_time.rs): a timestamp in front of the first step of a timed frame.
                 let frame_type = (*cm).current_frame.frame_type as c_int;
                 super::step_time::begin(
@@ -985,10 +980,6 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     let mut sizes = [0; IntraSizes as usize];
                     let mut groups = 0;
                     let mut run = |dispatch: &mut IntraDispatch| {
-                        if shader != intra_main {
-                            shader = intra_main;
-                            commands.set_pipeline(pipeline(shader));
-                        }
                         let (constants, count) = dispatch.take();
                         commands.set_inline_constants(5, &constants, 0);
                         commands.dispatch(count, 1, 1);
@@ -996,19 +987,25 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         groups += count as c_int;
                     };
                     let mut dispatch = IntraDispatch::new();
-                    for (size, blocks) in sizes.iter_mut().enumerate() {
-                        for kind in 0..IntraKinds as usize {
-                            let (mut first, mut count) = list_range(offsets, base + size * IntraKinds as usize + kind);
-                            *blocks += count;
-                            while count != 0 {
-                                // Threads of 4x1 samples: 1024 of them in a 64x64 block down to 4 in a 4x4.
-                                let added = dispatch.add(first as u32, count as u32, 10 - size as u32, kind as u32);
-                                if added == 0 {
-                                    run(&mut dispatch);
-                                }
-                                first += added as c_int;
-                                count -= added as c_int;
+                    let mut add = |(mut first, mut count): (c_int, c_int), threads_log2: u32, kind: c_int| {
+                        while count != 0 {
+                            let added = dispatch.add(first as u32, count as u32, threads_log2, kind as u32);
+                            if added == 0 {
+                                run(&mut dispatch);
                             }
+                            first += added as c_int;
+                            count -= added as c_int;
+                        }
+                    };
+                    // The filter intra blocks, a thread group each. They take the longest of all, so they begin first.
+                    let filtered = list_range(offsets, base + IntraFilterList as usize);
+                    add(filtered, 6, IntraKinds);
+                    for (size, blocks) in sizes.iter_mut().enumerate() {
+                        for kind in 0..IntraKinds {
+                            let list = list_range(offsets, base + size * IntraKinds as usize + kind as usize);
+                            *blocks += list.1;
+                            // Threads of 4x1 samples: 1024 of them in a 64x64 block down to 4 in a 4x4.
+                            add(list, 10 - size as u32, kind);
                         }
                     }
                     if dispatch.groups() != 0 {
@@ -1016,28 +1013,13 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     }
                     td.intra_stats[2] += groups;
 
-                    let (offset, count) = list_range(offsets, base + IntraFilterList as usize);
-                    if count != 0 {
-                        if shader != intra_filter {
-                            shader = intra_filter;
-                            commands.set_pipeline(pipeline(shader));
-                        }
-                        // A thread group a block.
-                        for (first, count) in list_dispatches(count, 64) {
-                            commands.set_inline_constants(5, &[count << 3, offset + first], 0);
-                            commands.dispatch(count as u32, 1, 1);
-                            td.intra_stats[0] += 1;
-                        }
-                        td.intra_stats[2] += count;
-                    }
-
-                    assert!(count != 0 || groups != 0, "a wavefront iteration has blocks");
+                    assert!(groups != 0, "a wavefront iteration has blocks");
                     commands.write_barrier(frame_buffers);
                     td.intra_stats[1] += 1;
                     // Behind the step's barrier: its timestamp, and what it dispatched.
-                    let mut lists = [count; IntraSizes as usize + 1];
+                    let mut lists = [filtered.1; IntraSizes as usize + 1];
                     lists[..IntraSizes as usize].copy_from_slice(&sizes);
-                    super::step_time::step(dec, it, &lists, groups + count, td.intra_stats[0] - dispatched);
+                    super::step_time::step(dec, it, &lists, groups, td.intra_stats[0] - dispatched);
                 }
                 super::step_time::end(dec);
                 td.intra_stats[3] = td.intra_stats[2]; // one pass per thread group

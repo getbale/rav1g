@@ -121,8 +121,6 @@ pub struct compute_shader_lib {
     pub shader_cdef_filter_v3_sp_tex: ComputeShader,
     pub shader_intra_lean: ComputeShader,
     pub shader_intra_lean_hbd: ComputeShader,
-    pub shader_intra_filter_prefetch: ComputeShader,
-    pub shader_intra_filter_prefetch_hbd: ComputeShader,
     pub shader_filmgrain_filter: ComputeShader,
     pub shader_copy_plane: ComputeShader,
     pub shader_copy_plane_10bit10x3: ComputeShader,

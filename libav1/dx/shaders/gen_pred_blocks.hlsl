@@ -842,9 +842,8 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                         (left_available ? (dir_left_filter << 26) : 0);
               block.z = mode_info0;
               block.w = 0;
-              if (!use_filter)
-                block = intra_record(block.x, block.y, mode_info0, txh, cb_planes[0], cb_planes[0], cb_sample_log,
-                                     angle_steps(block.y), !disable_edge_filter);
+              block = intra_record(block.x, block.y, mode_info0, txh, cb_planes[0], cb_planes[0], cb_sample_log,
+                                   angle_steps(block.y), !disable_edge_filter);
               STORE_PRED(pred_blocks, Store4, dst_ptr * 16, block);
             }
           }

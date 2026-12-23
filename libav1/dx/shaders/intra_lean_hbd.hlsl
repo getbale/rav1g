@@ -8,13 +8,13 @@
  * www.aomedia.org/license/patent.
  */
 
-// Intra prediction of the blocks of one step of the wavefront (AV1 7.11.2, without filter intra and palette), chroma
-// from luma (7.11.5), the blend of an inter-intra block (7.11.3.15), intra block copy (7.11.3.2), and the residual.
+// Intra prediction of the blocks of one step of the wavefront (AV1 7.11.2, without palette), chroma from luma (7.11.5),
+// the blend of an inter-intra block (7.11.3.15), intra block copy (7.11.3.2), and the residual.
 // INTRA_8BIT (intra_lean.hlsl): frames of 8-bit samples.
 //
-// A thread predicts four samples next to each other. The steps of a frame wait for each other and most of them have
-// little work, so what a step takes is the time of its slowest thread group, and that is the number of instructions
-// one wave executes and the loads it waits for one after the other. Hence:
+// A thread predicts four samples next to each other (of filter intra one after the other). The steps of a frame wait for
+// each other and most of them have little work, so what a step takes is the time of its slowest thread group, and that is
+// the number of instructions one wave executes and the loads it waits for one after the other. Hence:
 // - A thread group is one wave of the console's GPU, and all of its blocks have one size and one kind of prediction:
 //   the lists of a step are by both, and a list begins with a thread group of its own. The kind is a branch of the
 //   whole group, and nothing of the other kinds is executed.
@@ -57,6 +57,7 @@ RWByteAddressBuffer dst_frame : register(u0);
 #define KIND_SMOOTH 3
 #define KIND_PAETH 4
 #define KIND_ANGLE 5  // the other directional modes
+#define KIND_FILTER 6  // filter intra: a thread group for each block, of any size
 
 #define THREADS 64
 
@@ -76,10 +77,15 @@ RWByteAddressBuffer dst_frame : register(u0);
 #define REPEAT(sample) ((sample) * 0x10001u)
 
 // A block of a directional mode has eight words for each of its threads: two for the raw edges, six for the prepared
-// ones. The sums of a DC and of a block of chroma from luma are in the first words of the block's first thread.
+// ones. The sums of a DC and of a block of chroma from luma are in the first words of the block's first thread. A block
+// of filter intra has all of its samples there, a word each, in units of 4x2 samples (predict_filter).
 #define RAW_WORDS 2
 #define EDGE_WORDS 6
-groupshared uint gs_words[THREADS * (RAW_WORDS + EDGE_WORDS)];
+#define FILTER_UNIT 8                       // words from a unit to the one beside it
+#define FILTER_ROW ((8 + 1) * FILTER_UNIT)  // and to the one below: up to 8 units, and one for the left column
+#define FILTER_FIRST_ROW 8                  // the rows in front of the block's first one
+#define FILTER_WORDS ((FILTER_FIRST_ROW + 16 + 7) * FILTER_ROW)
+groupshared uint gs_words[FILTER_WORDS + THREADS];
 
 struct Block {
   uint pixel;   // the address of the block's first sample
@@ -494,6 +500,114 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Filter intra
+// ---------------------------------------------------------------------------------------------------------------------
+
+void store_unit(uint address, uint4 predicted, int2 residual) {
+  const int4 sums = (int4)predicted + int4((residual.x << 16) >> 16, residual.x >> 16, (residual.y << 16) >> 16,
+                                           residual.y >> 16);
+  const uint4 pixels = (uint4)clamp(sums, 0, PIXEL_MAX);
+#ifdef INTRA_8BIT
+  dst_frame.Store(address, pixels.x | (pixels.y << 8) | (pixels.z << 16) | (pixels.w << 24));
+#else
+  dst_frame.Store2(address, uint2(PAIR(pixels.x, pixels.y), PAIR(pixels.z, pixels.w)));
+#endif
+}
+
+// 7.11.2.3, a thread group for each block. The samples of a unit are filtered from seven others: the corner, the four above
+// the unit and the two to its left. So the units of a diagonal are filtered together, one diagonal after the other: every
+// eight threads have a column of units, each of them a sample of the unit. The residuals come in at the end, as the filter
+// reads the samples without them.
+void predict_filter(uint4 record, uint lane) {
+  const uint width_log = record.z & 3;
+  const uint above = (record.z >> 3) & 63;
+  const uint left = (record.z >> 9) & 63;
+  const uint flags = record.z >> 15;
+  const uint columns = 1u << width_log;
+  const uint rows = 2u << (flags & 3);
+  const uint mode = (flags >> 2) & 7;
+  const uint quads = columns * rows * 2;  // rows of four samples
+  const uint pixel = record.x << 2;
+  const uint stride = u24((uint)cb_planes[0].x);
+  const uint residual_stride = u24((uint)cb_planes[0].z);
+  const bool none = (above | left) == 0;
+
+  // Half of the threads load a sample of the row above, the others one of the left column. Behind its end an edge goes on
+  // with its last sample; one that is not there is the first sample of the other.
+  const bool from_left = lane >= THREADS / 2;
+  const uint k = lane & (THREADS / 2 - 1);
+  const uint to_above = pixel - stride;
+  const uint to_left = pixel - SAMPLE_BYTES;
+  const uint start_above = above ? to_above : to_left;
+  const uint start_left = left ? to_left : to_above;
+  const uint last_above = max(4 * (int)above - 1, 0);
+  const uint last_left = max(4 * (int)left - 1, 0);
+  const uint sample_at = (from_left ? start_left : start_above) +
+                         (min(k, from_left ? last_left : last_above) & 31) * (from_left ? stride : SAMPLE_BYTES);
+  const uint corner_at = pixel - (above ? stride : 0) - (left ? SAMPLE_BYTES : 0);
+  // The residuals: for each thread those of up to four rows of four samples. Their loads are in branches and come first: all
+  // loads behind these are asked for together.
+  int2 residual[4];
+  [unroll] for (uint r = 0; r < 4; ++r) {
+    residual[r] = 0;
+    [branch] if ((record.y & RECORD_CODED) != 0 && quads > r * THREADS) {
+      const uint quad = min(lane + r * THREADS, quads - 1);
+      residual[r] = (int2)residuals.Load2((record.y << 3) + ((quad >> width_log) & 31) * residual_stride +
+                                          (quad & (columns - 1)) * 8);
+    }
+  }
+  const uint sample_word = load_word(sample_at);
+  const uint corner_word = load_word(corner_at);
+  const int4 taps0 = cb_filter[mode][lane & 7][0];
+  const int4 taps1 = cb_filter[mode][lane & 7][1];
+  const uint held = hold(taps0.xy | taps1.xy | residual[0] | residual[1] | residual[2] | residual[3]);
+
+  // The unit in row r and column c of the block is at (FILTER_FIRST_ROW + r) * FILTER_ROW + (c + 1) * FILTER_UNIT, its upper
+  // four samples and then the lower ones. The edges are in the units around the block.
+  const uint slot_above = (FILTER_FIRST_ROW - 1) * FILTER_ROW + FILTER_UNIT + 4 + k + (k & 28);
+  const uint slot_left = FILTER_FIRST_ROW * FILTER_ROW + 3 + (k >> 1) * FILTER_ROW + (k & 1) * 4;
+  const uint beside = none ? (from_left ? PIXEL_MID + 1 : PIXEL_MID - 1) : sample_of(sample_word, sample_at);
+  gs_words[from_left ? slot_left : slot_above] = beside | held;
+  int corner = (int)(none ? PIXEL_MID : sample_of(corner_word, corner_at));
+
+  // A thread filters its sample of the unit in row (diagonal - column). Before the first row of the block it does the same
+  // with whatever is there, and keeps the result to itself; from the row above the block it gets the corner of its first
+  // unit that way. Behind the last row and the last column nobody reads what the threads make.
+  const uint column = lane >> 3;
+  uint at = FILTER_FIRST_ROW * FILTER_ROW + FILTER_UNIT - column * (FILTER_ROW - FILTER_UNIT);
+  const uint diagonals = columns + rows - 1;
+  [loop] for (uint diagonal = 0; diagonal < diagonals; ++diagonal) {
+    GroupMemoryBarrierWithGroupSync();
+    const int above0 = (int)gs_words[at - FILTER_ROW + 4];
+    const int above1 = (int)gs_words[at - FILTER_ROW + 5];
+    const int above2 = (int)gs_words[at - FILTER_ROW + 6];
+    const int above3 = (int)gs_words[at - FILTER_ROW + 7];
+    const int left0 = (int)gs_words[at - FILTER_UNIT + 3];
+    const int left1 = (int)gs_words[at - FILTER_UNIT + 7];
+    const int sum = 8 + i24(taps0.x) * i24(corner) + i24(taps0.y) * i24(above0) + i24(taps0.z) * i24(above1) +
+                    i24(taps0.w) * i24(above2) + i24(taps1.x) * i24(above3) + i24(taps1.y) * i24(left0) +
+                    i24(taps1.z) * i24(left1);
+    // Round2Signed(sum, 4) with the clip behind it, which makes zero of all that is below.
+    gs_words[diagonal >= column ? at + (lane & 7) : FILTER_WORDS + lane] = (uint)clamp(sum >> 4, 0, PIXEL_MAX);
+    corner = left1;
+    at += FILTER_ROW;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  [unroll] for (uint n = 0; n < 4; ++n) {
+    [branch] if (quads > n * THREADS) {
+      const uint quad = min(lane + n * THREADS, quads - 1);
+      const uint row = (quad >> width_log) & 31;
+      const uint x = quad & (columns - 1);
+      const uint words =
+          FILTER_FIRST_ROW * FILTER_ROW + FILTER_UNIT + (row >> 1) * FILTER_ROW + x * FILTER_UNIT + (row & 1) * 4;
+      const uint4 predicted = uint4(gs_words[words], gs_words[words + 1], gs_words[words + 2], gs_words[words + 3]);
+      if (lane + n * THREADS < quads) store_unit(pixel + row * stride + x * UNIT_BYTES, predicted, residual[n]);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 
 [numthreads(THREADS, 1, 1)] void main(uint3 group
                                       : SV_GroupID, uint lane
@@ -519,6 +633,10 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   const uint kind = (list.x >> 20) & 7;
   const uint thread = ((group.x - (list.x & 0xffff)) << 6) + lane;
   const uint number = list.y + (thread >> area_log);
+  [branch] if (kind == KIND_FILTER) {
+    predict_filter(pred_blocks.Load4((list.y + group.x - (list.x & 0xffff)) << 4), lane);
+    return;
+  }
   // The threads behind the last block of a list do the work of that block again, and store nothing.
   const uint4 record = pred_blocks.Load4(min(number, behind_list - 1) << 4);
   const uint at = thread & ((1u << area_log) - 1);
@@ -563,14 +681,5 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
     }
   }
 
-  const int4 sums =
-      (int4)pixels + int4((residual.x << 16) >> 16, residual.x >> 16, (residual.y << 16) >> 16, residual.y >> 16);
-  pixels = (uint4)clamp(sums, 0, PIXEL_MAX);
-  if (number < behind_list) {
-#ifdef INTRA_8BIT
-    dst_frame.Store(address, pixels.x | (pixels.y << 8) | (pixels.z << 16) | (pixels.w << 24));
-#else
-    dst_frame.Store2(address, uint2(PAIR(pixels.x, pixels.y), PAIR(pixels.z, pixels.w)));
-#endif
-  }
+  if (number < behind_list) store_unit(address, pixels, residual);
 }

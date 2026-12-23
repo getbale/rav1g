@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <numeric>
 #include <vector>
 
 #include "hlsl_shim.h"
@@ -214,7 +215,7 @@ struct Coverage {
   long inter_intra, top_right, bottom_left, upsample, edge_filter, corner_filter, residual, clipped, multi_tile;
   long v1_iterations, v1_dispatches, v1_groups;
   long v2_steps, v2_dispatches, v2_groups, v2_group_passes, v2_max_passes;
-  long lean_steps, lean_dispatches, lean_groups, lean_kinds[6];
+  long lean_steps, lean_dispatches, lean_groups, lean_kinds[7];
   // Transform blocks of a directional mode between 90 and 180 degrees whose row above is only partly in
   // the frame (it crosses maxX of AV1 7.11.2), filtered with strength 3: where an edge filter that takes
   // more samples of the row above than the specification's numPx (7.11.2.4) gives other edge samples.
@@ -976,7 +977,8 @@ static RunResult run_main(const Geometry &g, const Frame &f, std::vector<uint8_t
 // The path of the decoder: intra_lean
 // ---------------------------------------------------------------------------
 
-enum { LeanCopy, LeanDc, LeanCfl, LeanSmooth, LeanPaeth, LeanAngle, LeanKinds };  // KIND_* of intra_lean_hbd.hlsl
+// KIND_* of intra_lean_hbd.hlsl. Filter intra has one list a step, for all sizes.
+enum { LeanCopy, LeanDc, LeanCfl, LeanSmooth, LeanPaeth, LeanAngle, LeanKinds, LeanFilter = LeanKinds };
 enum { LeanFilterList = 9 * LeanKinds, LeanListCount };                           // types.rs
 
 // blocks.rs: intra_kind()
@@ -1012,17 +1014,11 @@ static void lean_records(const Geometry &g, const Frame &f, LeanFrame *lean) {
     for (int k = 0; k <= b.is_uv; ++k) {
       uint32_t *at = &lean->records[4 * (size_t)next[list_of(b)]++];
       const uint32_t flags = k ? b.y2 : b.y;
-      if (b.bucket == 9) {  // filter intra has a shader and a record of its own
-        at[0] = b.x;
-        at[1] = flags;
-        at[2] = b.z;
-        continue;
-      }
       RecordInput in = {};
       in.place = b.x;
       in.flags = flags;
       in.info = b.z;
-      in.height_log = 8 - b.bucket - (flags & 7);
+      in.height_log = b.bucket == 9 ? b.z & 3 : 8 - b.bucket - (flags & 7);
       memcpy(in.plane, f.consts.planes[(flags >> 3) & 3], sizeof(in.plane));
       memcpy(in.luma, f.consts.planes[0], sizeof(in.luma));
       in.sample_log = g.hbd;
@@ -1064,6 +1060,7 @@ struct LeanDispatch {
     const uint32_t word = constants[2 * list];
     *kind = word >> 20;
     const uint32_t number = constants[2 * list + 1] + (((group - (word & 0xffff)) * 64 + lane) >> ((word >> 16) & 15));
+    if (*kind == LeanFilter) return number;  // no thread is behind its last block
     return std::min(number, constants[2 * list + (list + 1 < Lists ? 3 : 2)] - 1);
   }
 };
@@ -1073,7 +1070,6 @@ static RunResult run_lean(const Geometry &g, const Frame &f, std::vector<uint8_t
   LeanFrame lean;
   lean_records(g, f, &lean);
   const ShaderApi *api = g.hbd ? &intra_lean_hbd_api : &intra_lean_api;
-  const ShaderApi *filter_api = g.hbd ? &intra_filter_prefetch_hbd_api : &intra_filter_prefetch_api;
   ShaderBuffers buffers = {};
   buffers.pred_blocks = (const uint8_t *)lean.records.data();
   buffers.pred_blocks_size = lean.records.size() * 4;
@@ -1083,10 +1079,8 @@ static RunResult run_lean(const Geometry &g, const Frame &f, std::vector<uint8_t
   buffers.wedge_size = f.wedge.size();
   buffers.frame = pool->data();
   buffers.frame_size = pool->size();
-  for (const ShaderApi *shader : { api, filter_api }) {
-    shader->bind(&buffers);
-    shader->set_common(&f.consts);
-  }
+  api->bind(&buffers);
+  api->set_common(&f.consts);
 
   begin_run(g, 0);
   const auto run = [&](LeanDispatch *dispatch) {
@@ -1129,6 +1123,10 @@ static RunResult run_lean(const Geometry &g, const Frame &f, std::vector<uint8_t
   for (int step = 0; step < lean.steps; ++step) {
     const uint32_t *counts = &lean.counts[(size_t)step * LeanListCount];
     LeanDispatch dispatch;
+    // The filter intra blocks are behind the others and begin first.
+    const uint32_t filtered = counts[LeanFilterList];
+    if (filtered) dispatch.add(std::accumulate(counts, counts + LeanFilterList, first), filtered, 6, LeanFilter);
+    if (cov) cov->lean_kinds[LeanFilter] += filtered;
     for (int list = 0; list < LeanFilterList; ++list) {
       if (!counts[list]) continue;
       if (!dispatch.add(first, counts[list], 10 - list / LeanKinds, list % LeanKinds)) {
@@ -1139,12 +1137,7 @@ static RunResult run_lean(const Geometry &g, const Frame &f, std::vector<uint8_t
       if (cov) cov->lean_kinds[list % LeanKinds] += counts[list];
     }
     if (dispatch.lists) run(&dispatch);
-    if (const uint32_t blocks = counts[LeanFilterList]) {
-      const uint32_t filter_srt[2] = { blocks << 3, first };
-      filter_api->set_srt(filter_srt);
-      for (uint32_t group = 0; group < blocks; ++group) run_group(filter_api, group, filter_api->threads, &garbage);
-      first += blocks;
-    }
+    first += filtered;
     g_tracker.unit++;  // the UAV barrier
   }
   if (cov) cov->lean_steps += lean.steps;
@@ -1670,8 +1663,9 @@ int main(int argc, char **argv) {
     printf("  original: %ld iterations (UAV barriers), %ld dispatches, %ld thread groups\n", cov.v1_iterations,
            cov.v1_dispatches, cov.v1_groups);
     printf("  intra_lean: %ld steps, %ld dispatches, %ld thread groups; blocks: copies %ld, DC %ld, CFL %ld, smooth %ld, "
-           "Paeth %ld, angles %ld\n", cov.lean_steps, cov.lean_dispatches, cov.lean_groups, cov.lean_kinds[0],
-           cov.lean_kinds[1], cov.lean_kinds[2], cov.lean_kinds[3], cov.lean_kinds[4], cov.lean_kinds[5]);
+           "Paeth %ld, angles %ld, filter %ld\n", cov.lean_steps, cov.lean_dispatches, cov.lean_groups, cov.lean_kinds[0],
+           cov.lean_kinds[1], cov.lean_kinds[2], cov.lean_kinds[3], cov.lean_kinds[4], cov.lean_kinds[5],
+           cov.lean_kinds[6]);
     printf("  intra_v2: %ld steps (UAV barriers), %ld dispatches, %ld thread groups, %.1f passes per group, at most %ld\n",
            cov.v2_steps, cov.v2_dispatches, cov.v2_groups,
            cov.v2_groups ? (double)cov.v2_group_passes / (double)cov.v2_groups : 0.0, cov.v2_max_passes);

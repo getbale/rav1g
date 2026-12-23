@@ -34,6 +34,8 @@
 //                16: there is no edge                      is the first sample of the left column   30: the left column
 //                                                          that of the row above   31: between 90 and 180 degrees
 //                In the bits 3 to 14 an edge that is all one sample, or that the predictor does not use, has 0 units.
+// filter intra   0, 1: the logarithm of its height in      -
+//                units of four samples   2 to 4: the filter
 // inter-intra    as copy, DC, smooth                       the mask of the blend, in units of 64 bytes
 
 #define RECORD_CHROMA (1u << 30)
@@ -50,11 +52,12 @@
 
 // place: the block's column and row (in the upper half) in units of four samples of its plane. flags: the logarithm of its
 // width in those (bits 0 to 2), its plane (3, 4), whether it has residuals (5), its mode (6 to 9: the directional modes in
-// the order of 6.10.8, smooth, smooth V, smooth H, Paeth, 12 intra block copy, 14 DC, 15 chroma from luma), the units that
-// are there of the row above (10 to 15) and of the left column (16 to 21), for a directional mode the upsampling of the
-// edges (22, 23), their filters (24 to 27) and the angle delta + 3 (28 to 30), for chroma from luma alpha + 16 (22 to 27);
-// inter-intra (31). info: the motion vector of an intra block copy, the mask of inter-intra, or the ends of the luma for
-// chroma from luma. plane, luma: stride and offset, those of the residuals (bytes) of the block's plane and of luma.
+// the order of 6.10.8, smooth, smooth V, smooth H, Paeth, 12 intra block copy, 13 filter intra, 14 DC, 15 chroma from luma),
+// the units that are there of the row above (10 to 15) and of the left column (16 to 21), for a directional mode the
+// upsampling of the edges (22, 23), their filters (24 to 27) and the angle delta + 3 (28 to 30), for chroma from luma
+// alpha + 16 (22 to 27); inter-intra (31). info: the motion vector of an intra block copy, the mask of inter-intra, the ends
+// of the luma for chroma from luma, or filter_intra_mode << 4 with the logarithm of the height. plane, luma: stride and
+// offset, those of the residuals (bytes) of the block's plane and of luma.
 // sample_log: the logarithm of the bytes of a sample. steps: dx and dy of the angle. edge_filter: enable_intra_edge_filter.
 uint4 intra_record(uint place, uint flags, uint info, uint height_log, int4 plane, int4 luma, uint sample_log, int2 steps,
                    bool edge_filter) {
@@ -84,6 +87,8 @@ uint4 intra_record(uint place, uint flags, uint info, uint height_log, int4 plan
     const int units_y = (int)(info >> 18) - (y >> 1);
     special = ((flags >> 22) & 63) | ((uint)clamp(units_x, 1, 15) << 6) | ((uint)clamp(units_y, 1, 15) << 10);
     record.w = (uint)(luma.y + 2 * y * luma.x + ((2 * x) << sample_log)) >> 2;
+  } else if (mode == 13) {
+    special = (info & 3) | (((info >> 4) & 7) << 2);
   } else if (mode >= 8 && mode <= 10) {
     special = mode == 8 ? 3 : mode - 8;
   } else if (mode == 1 && ((flags >> 28) & 7) == 3) {

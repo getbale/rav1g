@@ -11,7 +11,9 @@
 //! A step has a list of blocks for each size of a transform block and each kind of prediction, one behind the
 //! other in the buffer of the block records. The shader runs in thread groups of [`GROUP_THREADS`], and every
 //! group has blocks of one list: a list begins with a group of its own, and the threads its last group has left
-//! over do nothing. A dispatch takes up to [`LISTS`] lists, whose places are its inline constants.
+//! over do nothing. A dispatch takes up to [`LISTS`] lists, whose places are its inline constants. A list's blocks
+//! end where the next list of the dispatch begins; the filter intra blocks, of which each has a group, have no
+//! use for that end and may be from any place in the buffer.
 
 use crate::gpu::MAX_GROUPS;
 
@@ -139,6 +141,22 @@ mod tests {
         let many: Vec<_> = (0..17).map(|list| (list + 1, 2 + list % 9, list % 6)).collect();
         assert_eq!(check(&many[..16]), 1);
         assert_eq!(check(&many), 2);
+    }
+
+    #[test]
+    fn filter_intra_blocks_come_from_behind_the_others() {
+        let mut dispatch = IntraDispatch::new();
+        assert_eq!(dispatch.add(40, 3, 6, 6), 3);
+        assert_eq!(dispatch.add(10, 20, 2, 1), 20);
+        assert_eq!(dispatch.add(30, 10, 7, 5), 10);
+        let (constants, groups) = dispatch.take();
+        assert_eq!(groups, 3 + 2 + 20);
+        assert_eq!(constants[..2], [6 << 16 | 6 << 20, 40]);
+        assert_eq!(block_of(&constants, 3, 0), Some((10, 0, 1)));
+        assert_eq!(block_of(&constants, 4, 15), Some((29, 3, 1)));
+        assert_eq!(block_of(&constants, 4, 16), None);
+        assert_eq!(block_of(&constants, 5, 0), Some((30, 0, 5)));
+        assert_eq!(block_of(&constants, 24, 63), Some((39, 127, 5)));
     }
 
     #[test]

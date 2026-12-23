@@ -58,6 +58,7 @@ struct int4 {
   int4() : x(0), y(0), z(0), w(0) {}
   int4(int v) : x(v), y(v), z(v), w(v) {}
   int4(int a, int b, int c, int d) : x(a), y(b), z(c), w(d) {}
+  int2 xy() const { return int2(x, y); }
   explicit int4(const uint4 &v) : x((int)v.x), y((int)v.y), z((int)v.z), w((int)v.w) {}
   explicit operator uint4() const { return uint4((uint)x, (uint)y, (uint)z, (uint)w); }
   int3 xyz() const { return int3(x, y, z); }
@@ -84,6 +85,7 @@ SHIM_OPERATOR(+)
 SHIM_OPERATOR(-)
 SHIM_OPERATOR(*)
 SHIM_OPERATOR(&)
+SHIM_OPERATOR(|)
 SHIM_OPERATOR(>>)
 SHIM_OPERATOR(<<)
 #undef SHIM_OPERATOR
