@@ -111,14 +111,10 @@ uint4 intra_record(uint place, uint flags, uint info, uint height_log, int4 plan
     record.w = ((uint)steps.x & 0x7ff) | (((uint)steps.y & 0x7ff) << 11) | (((flags >> 22) & 63) << 22) |
                (corner_filter ? ANGLE_CORNER_FILTER : 0) | (above_is_left ? ANGLE_ABOVE_IS_LEFT : 0) |
                (left_is_above ? ANGLE_LEFT_IS_ABOVE : 0) | (uses_above && uses_left ? ANGLE_BETWEEN : 0);
-    // Between 90 and 180 degrees an edge ends with the block, also when more of it is there: threads without a sample to
+    // An edge ends with the last sample the predictor uses, also when more of it is there: threads without a sample to
     // prepare load the last one, which has to be one that the block waits for.
-    if (uses_above && uses_left) {
-      above = min(above, width);
-      left = min(left, height);
-    }
-    if (!uses_above) above = 0;
-    if (!uses_left || left_is_above) left = 0;
+    above = uses_above ? min(above, uses_left ? width : width + height) : 0;
+    left = uses_left && !left_is_above ? min(left, uses_above ? height : width + height) : 0;
   }
   record.z = width_log | (above << 3) | (left << 9) | (special << 15);
   return record;

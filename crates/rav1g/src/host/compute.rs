@@ -1102,7 +1102,7 @@ mod tests {
         let names = listed_names();
         let count = |class: u32| names.iter().filter(|name| class_of(name) == class).count();
         assert_eq!(count(class::CORE), 38);
-        assert_eq!((count(class::DEPTH_8), count(class::DEPTH_10)), (17, 17));
+        assert_eq!((count(class::DEPTH_8), count(class::DEPTH_10)), (15, 15));
         assert_eq!((count(class::SCALED_8), count(class::SCALED_10)), (8, 8));
         assert_eq!((count(class::FILM_GRAIN), count(class::SUPERRES)), (3, 2));
         assert_eq!((count(class::DISPLAY_PQ), count(class::DISPLAY_SDR), count(class::DISPLAY_HLG)), (1, 1, 1));
@@ -1161,18 +1161,18 @@ mod tests {
             assert_eq!(SLOWEST_FIRST.iter().filter(|&&name| name == slow).count(), 1, "{slow} is listed once");
         }
         let kinds =
-            [(class::CORE, 38), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 20), (class::DEPTH_8, 17)];
+            [(class::CORE, 38), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 18), (class::DEPTH_8, 15)];
         assert_eq!(check_order(&compile_order(class::CORE), &kinds), 18);
     }
 
     #[test]
     fn the_kinds_the_application_names_are_compiled_first() {
         let first = class::CORE | class::DEPTH_8;
-        let kinds = [(first, 55), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 20)];
+        let kinds = [(first, 53), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 18)];
         assert_eq!(check_order(&compile_order(first), &kinds), 18);
         let first = class::CORE | class::DEPTH_10 | class::DISPLAY_PQ;
         let others = class::DISPLAY_SDR | class::DISPLAY_HLG;
-        let kinds = [(first, 56), (others, 2), (class::FILM_GRAIN, 3), (class::DEPTH_8, 17)];
+        let kinds = [(first, 54), (others, 2), (class::FILM_GRAIN, 3), (class::DEPTH_8, 15)];
         assert_eq!(check_order(&compile_order(first), &kinds), 18);
         assert_eq!(compile_order(first)[0], "display_pass", "the slowest state of all is named");
     }
