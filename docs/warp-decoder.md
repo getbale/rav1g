@@ -630,7 +630,8 @@ the test player on the same library (`rav1g-dec -playersmoke`), all in the `rust
 damage right; the stream behind it is right; with `-continue_on_error` the decoder goes on, and the
 frames before the damage and from the next key frame on are those of the reference (in the stream
 with eight tiles the key frame 11 temporal units behind the damage; for the vector, which has one
-key frame, the whole stream appended); no device is lost, and the process ends. No damaged stream is
+key frame, the whole stream appended), and every other frame that comes out is one of the reference
+too, in its order; no device is lost, and the process ends. No damaged stream is
 in the repository or in an artifact.
 
 `testing/conformance/lost_frames_check.py` damages one OBU at a time in many places of two streams (tile data

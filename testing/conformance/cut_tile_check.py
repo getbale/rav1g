@@ -12,7 +12,9 @@ library (rav1g-dec -playersmoke), all tasks in one process each:
 - the stream decoded behind it in the same process has every frame right;
 - with -continue_on_error the same decoder is given the temporal units behind the damaged one: it
   must not hang or lose the device, the frames before the damage and the frames from the next key
-  frame on must be those of the reference;
+  frame on must be those of the reference, and every frame in between is one of the reference, in its
+  order, or missing (in the vector with one key frame nothing more can come out: all of its frames depend
+  on the damaged one; its decoder goes on with the whole stream behind it);
 - no task loses the D3D12 device.
 
 The parser of the decoder is the parse pass of rav1d (docs/phase2-rav1d.md, "A damaged stream"). Its
@@ -129,6 +131,12 @@ def prepare(streams):
     return cases
 
 
+def must_go_on(case, whole):
+    """A decoder that is given the rest of the task's stream has to decode some of it: there is a key frame behind
+    the damage, or the whole stream follows the damaged one."""
+    return whole or case['resume'] is not None
+
+
 def check_continued(label, got, case, whole, problems):
     """The md5 list of a task with -continue_on_error against the reference of its stream."""
     reference = case['reference']
@@ -140,7 +148,14 @@ def check_continued(label, got, case, whole, problems):
         else:
             print('%s: %d frames out, the last %d are the frames of the stream' % (label, len(got), len(reference)))
         return
+    # A frame comes out right or not at all, in the order of the stream.
+    rest = iter(reference)
+    wrong = [index for index, md5 in enumerate(got) if md5 not in rest]
+    if wrong:
+        problems.append('%s: frame %d of the %d frames out is not one of the reference behind the frame before it' % (
+            label, wrong[0], len(got)))
     if case['resume'] is None:
+        print('%s: %d frames out of %d, no key frame behind the damage' % (label, len(got), len(reference)))
         return
     tail = reference[case['resume']:]
     head = reference[:case['unit']]
@@ -248,7 +263,7 @@ def run_tool(args, cases, problems):
                 problems.append('%s: %s ended as %s (%s) %s' % (
                     label, task, status, detail, 'without counted decode errors' if not errors else ''))
                 continue
-            if int(errors.group(2)) < 1 and not (several and kind == 'cut'):
+            if int(errors.group(2)) < 1 and must_go_on(case, whole) and not (several and kind == 'cut'):
                 problems.append('%s: %s decoded no temporal unit behind its first error' % (label, task))
             saved = os.path.join(args.streams, WORK, 'tool-%s-%s.md5' % (name, kind))
             if not os.path.isfile(saved):
@@ -318,9 +333,12 @@ def run_player(args, cases, problems):
             check_continued('%s: %s-%s with -continue_on_error' % (label, name, kind), md5_list(saved), case, whole,
                             problems)
     ends = re.findall(r'CONTINUE_ON_ERROR: (\d+) decode errors, (\d+) temporal units decoded behind the first', text)
-    if len(ends) != 2 * len(cases) or any(int(errors) < 1 or int(units) < 1 for errors, units in ends):
+    # In the order of the tasks: of every case the damaged stream, then the one with the whole stream behind it.
+    going_on = [must_go_on(case, whole) for case in cases for whole in (False, True)]
+    good = [int(errors) >= 1 and (int(units) >= 1 or not needed) for (errors, units), needed in zip(ends, going_on)]
+    if len(ends) != len(going_on) or not all(good):
         problems.append('%s: %d tasks with -continue_on_error counted their errors and went on, %d were run (%s)' % (
-            label, len([1 for errors, units in ends if int(errors) and int(units)]), 2 * len(cases), ends))
+            label, sum(good), len(going_on), ends))
     else:
         print('%s: %d tasks ended with a decode error or went on behind one (%s decode errors); %d streams behind '
               'them: MD5 is OK; the launch ended' % (label, 3 * len(cases), '+'.join(e for e, _ in ends), ok))
