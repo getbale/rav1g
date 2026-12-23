@@ -6,9 +6,9 @@ Rust host and rav1d's parse pass. These rules apply to every change in this repo
 ## Correctness first
 
 - All code is open to change: shaders, the host, the parse pass, record and buffer layouts, the scheduling
-  and the tests. The only rules are strict conformance to the specification and performance within the
-  console's limits below. Earlier design choices, the code rav1g was forked from and the layout of
-  internal data bind nothing.
+  and the tests. The only rules are strict conformance to the specification and the priorities and limits
+  below. Earlier design choices, the code rav1g was forked from and the layout of internal data bind
+  nothing.
 - Output must stay bit-exact: every frame's md5 identical to the reference. Any code may change as long
   as that holds. The reference is the AV1 specification v1.0.0 with Errata 1 and the Argon Streams AV1
   conformance set (README, "References"); dav1d is the backup. The code rav1g was forked from
@@ -46,7 +46,7 @@ is "Measured limits" in [Bale's docs/gpu-tone-map.md](https://github.com/getbale
 
 **rav1g's envelope during 4K AV1 playback in Bale** ("Now: rav1g's envelope" in
 [Bale's docs/resource-budget.md](https://github.com/getbale/bale-for-silo/blob/main/docs/resource-budget.md)).
-It is a ceiling, not a target: the goal is the smoothest playback, and at equal performance less usage.
+It is a ceiling, not a target: the goal is playback as smooth as today's or smoother with less usage.
 
 | Resource | rav1g may use at most |
 | --- | --- |
@@ -54,19 +54,20 @@ It is a ceiling, not a target: the goal is the smoothest playback, and at equal 
 | GPU | 85% of the app's slice: per frame at most 35 ms at 24 fps, 28 ms at 30, 17 ms at 50, 14 ms at 60 |
 | CPU | 3 cores, and no gain beyond 4 threads in total |
 
-Measure performance in the idle state. Spend memory only where it buys measured idle-state frame rate or
-removes stalls (for example a deeper queue that absorbs heavy hidden frames).
+Measure in the idle state. Memory or threads that buy speed need the owner's decision, with the numbers of
+both sides measured in the idle state (for example a deeper queue that absorbs heavy hidden frames).
 
 What follows from them:
 - Heavy per-frame work belongs in GPU compute. The CPU touches a whole frame at most once.
 - Move fewer bytes: copies (CPU and GPU) are what the idle state slows. Prefer writing results in place
   from compute over extra copy passes.
 - Use at most 4 CPU threads for a decoder.
-- The priority order: (1) correctness, bit-exact to the specification and Argon; (2) performance, smooth
-  real-time playback, the heaviest 4K content first, judged in the idle state on the console; (3) stay
-  within the envelope above, which is a ceiling, not a goal. Memory and bandwidth matter only where they
-  reach that ceiling or cost speed: at equal performance less is better, and memory that buys measured
-  frame rate is fine. A 4K 10-bit decoder with 4 slots is 512514816 bytes of device buffers today.
+- The priority order (since 2026-12-22): (1) correctness, bit-exact to the specification and Argon; (2)
+  today's smoothness is the floor: no change may drop frames that play today, the heaviest 4K content
+  first, judged in the idle state on the console; (3) efficiency: less CPU time, GPU time, memory and
+  bandwidth for the same smoothness. More speed than smooth playback needs is not a goal of its own: a
+  faster stage counts for the time it leaves unused. A 4K 10-bit decoder with 4 slots is 512514816 bytes
+  of device buffers today.
 - Keep the source bit depth (8-bit stays 8-bit, more than 8 becomes 10-bit, never 10 to 8).
 
 ## Repository rules
