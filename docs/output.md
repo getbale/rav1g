@@ -222,9 +222,10 @@ kind in particular:
 
 ## What cannot be had
 
-- **4:4:4 and 4:2:2 streams**: the decoder decodes 4:2:0 and monochrome only; such a stream is
-  `RAV1G_STATUS_UNSUPPORTED_BITSTREAM` at its first frame, in every output kind.
-- **12-bit streams**: not decoded (as before).
+- **4:4:4 and 4:2:2 streams, and streams of 12 bits**: the decoder decodes 4:2:0 and monochrome of 8 and 10
+  bits (Profile 0) only; such a stream is `RAV1G_STATUS_UNSUPPORTED_BITSTREAM` at its first sequence header, in
+  every output kind and whatever the decoder was created for. (Up to v0.9.0-alpha.5 a 12-bit 4:2:0 or
+  monochrome stream was decoded to wrong pictures of 10 bits, without an error.)
 - **`packed_10x3`** means nothing with the semi-planar kind.
 - **Presenting in the test player**: its display reads one texture a plane, so `-output p010` and
   `-interop` are headless (`-nopresent` is implied).

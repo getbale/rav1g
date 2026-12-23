@@ -1104,6 +1104,14 @@ impl SinkHost for SlotHost {
         unsafe {
             let state = self.state();
             let bit_depth = 8 + 2 * c_int::from(seq.hbd);
+            // Before what the decoder was created for: another one would not have the format either.
+            if !matches!(seq.layout, Rav1dPixelLayout::I420 | Rav1dPixelLayout::I400) || bit_depth > 10 {
+                state.fail(
+                    sys::AOM_CODEC_UNSUP_BITSTREAM,
+                    "Only 4:2:0 and monochrome sequences of 8 and 10 bits are decoded",
+                );
+                return Err(());
+            }
             let (mut width, mut height, mut bits) = (0, 0, 0);
             if av1_sequence_fits_decoder(
                 self.dec,
@@ -1122,10 +1130,6 @@ impl SinkHost for SlotHost {
                         seq.max_width, seq.max_height
                     ),
                 );
-                return Err(());
-            }
-            if !matches!(seq.layout, Rav1dPixelLayout::I420 | Rav1dPixelLayout::I400) {
-                state.fail(sys::AOM_CODEC_UNSUP_BITSTREAM, "Only 4:2:0 and monochrome sequences are decoded");
                 return Err(());
             }
             if new {
@@ -1993,6 +1997,7 @@ pub(crate) unsafe extern "C" fn rav1g_rav1d_decode(
 
 #[cfg(test)]
 mod tests {
+    use super::super::obu::tests::Writer;
     use super::*;
 
     #[test]
@@ -2026,6 +2031,70 @@ mod tests {
             }
             assert_eq!((*dec).output_generation.load(std::sync::atomic::Ordering::Acquire), 3);
             (*dec).rav1d = None;
+        }
+    }
+
+    /// A sequence header for frames of 64x64, alone in its temporal unit; `color_config`: the bits of the
+    /// colour configuration (AV1 5.5.2), as values and their widths.
+    fn sequence_unit(profile: u32, color_config: &[(u32, u32)]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.put(profile, 3).put(0, 2); // still_picture, reduced_still_picture_header
+        w.put(0, 1).put(0, 1).put(0, 5); // timing info, initial display delay, operating points - 1
+        w.put(0, 12).put(0, 5); // idc, level 2.0
+        w.put(5, 4).put(5, 4).put(63, 6).put(63, 6); // the size
+        w.put(0, 4); // frame ids, 128x128, filter intra, intra edge
+        w.put(0, 4); // interintra, masked, warped, dual filter
+        w.put(0, 1).put(0, 2); // order hint, screen content tools
+        w.put(0, 3); // superres, cdef, restoration
+        for &(value, count) in color_config {
+            w.put(value, count);
+        }
+        w.put(0, 1).put(1, 1); // film grain, the trailing bit
+        let mut unit = vec![0x0a, w.bytes.len() as u8];
+        unit.extend_from_slice(&w.bytes);
+        unit
+    }
+
+    /// A format the stages do not have is refused as that, also when the decoder was created for less: one
+    /// that is created again for the stream would not decode it either.
+    #[test]
+    fn a_sequence_the_stages_have_no_format_for_is_refused() {
+        // high_bitdepth, twelve_bit with it in profile 2, mono_chrome but in profile 1, no colour
+        // description, the range, what of the subsampling is coded, the chroma position of 4:2:0, and
+        // separate_uv_delta_q.
+        let (bits8, bits10, bits12) = ((0, 1), (1, 1), (3, 2));
+        let (monochrome, color) = ((1, 1), (0, 1));
+        let (no_description, range, position, delta_q) = ((0, 1), (0, 1), (0, 2), (0, 1));
+        let cases = [
+            ("8 bits", 0, vec![bits8, color, no_description, range, position, delta_q], true, true),
+            ("8 bits, monochrome", 0, vec![bits8, monochrome, no_description, range], true, true),
+            ("10 bits", 0, vec![bits10, color, no_description, range, position, delta_q], false, true),
+            ("10 bits, monochrome", 0, vec![bits10, monochrome, no_description, range], false, true),
+            ("4:4:4", 1, vec![bits8, no_description, range, delta_q], false, false),
+            ("4:2:2", 2, vec![bits8, color, no_description, range, delta_q], false, false),
+            ("12 bits", 2, vec![bits12, color, no_description, range, (3, 2), position, delta_q], false, false),
+            ("12 bits, monochrome", 2, vec![bits12, monochrome, no_description, range], false, false),
+        ];
+        for max_bitdepth in [8, 10] {
+            let mut dec = Av1Core::new().expect("memory for a decoder");
+            (dec.max_width, dec.max_height, dec.max_bitdepth) = (128, 128, max_bitdepth);
+            let dec = &raw mut *dec;
+            for (what, profile, color_config, in_8_bits, decoded) in &cases {
+                let unit = sequence_unit(*profile, color_config);
+                let mut detail = std::ptr::null();
+                // SAFETY: an empty decoder, whose parser meets no frame; the parser is released before it.
+                let status = unsafe {
+                    rav1g_rav1d_decode(dec, unit.as_ptr(), unit.len(), std::ptr::null_mut(), 0, 0, &mut detail)
+                };
+                let expected = match (decoded, *in_8_bits || max_bitdepth > 8) {
+                    (false, _) => sys::AOM_CODEC_UNSUP_BITSTREAM,
+                    (true, false) => sys::AOM_CODEC_NEEDS_RECONFIGURE,
+                    (true, true) => sys::AOM_CODEC_OK,
+                };
+                assert_eq!(status, expected, "{what}, a decoder for {max_bitdepth} bits");
+            }
+            // SAFETY: as above.
+            unsafe { (*dec).rav1d = None };
         }
     }
 

@@ -478,7 +478,7 @@ pub(crate) fn peek_stream_info(data: &[u8]) -> Result<StreamPeek, sys::aom_codec
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -533,13 +533,13 @@ mod tests {
 
     /// Writes bits, the most significant first.
     #[derive(Default)]
-    struct Writer {
-        bytes: Vec<u8>,
+    pub(in crate::host) struct Writer {
+        pub(in crate::host) bytes: Vec<u8>,
         count: usize,
     }
 
     impl Writer {
-        fn put(&mut self, value: u32, count: u32) -> &mut Self {
+        pub(in crate::host) fn put(&mut self, value: u32, count: u32) -> &mut Self {
             for bit in (0..count).rev() {
                 if self.count.is_multiple_of(8) {
                     self.bytes.push(0);
