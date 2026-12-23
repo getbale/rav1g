@@ -66,6 +66,9 @@ MAGIC_DIGEST = b"RAV1DIG2"
 HEADER_SIZE = 384
 PLANE_NAMES = ("Y", "U", "V")
 KIND_DATA = 2
+# Stages only the C++ decoder has: it filters the vertical edges in two steps, rav1g in one since 0.9.0-alpha.8
+# (AV1 7.14.1: any order of the edges gives the same samples). What both have behind them, lf_vert, is compared.
+CPP_STAGES = ("lf_vert_even",)
 # Data buffers a digest keeps as they are: small lists and constants. Of the others it keeps CRCs.
 DIGEST_KEEPS = ("lf_params", "lf_blocks", "cdef_info", "lr_info")
 
@@ -1052,6 +1055,8 @@ def cmd_compare(args):
             if db is None:
                 if da.is_data() and not args.strict_data:
                     print("  data  %-16s only in A (B was written without it: not compared)" % da.label())
+                elif args.two_parsers and da.stage in CPP_STAGES:
+                    print("  stage %-13s only in A (a stage of the C++ decoder alone: not compared)" % da.label())
                 else:
                     print("  stage %-13s only in A" % da.label())
                     all_equal = False
@@ -1107,6 +1112,8 @@ def cmd_compare(args):
             if key in map_b:
                 if db.is_data() and not args.strict_data:
                     print("  data  %-16s only in B (A was written without it: not compared)" % db.label())
+                elif args.two_parsers and db.stage in CPP_STAGES:
+                    print("  stage %-13s only in B (a stage of the C++ decoder alone: not compared)" % db.label())
                 else:
                     print("  stage %-13s only in B" % db.label())
                     all_equal = False
@@ -1261,7 +1268,8 @@ def main_with(argv):
     p.add_argument("--strict-data", action="store_true", help="require matching data stages on both sides")
     p.add_argument("--two-parsers", action="store_true",
                    help="list mode info differences for the two parsers without failing the comparison. "
-                        "List partial inter and recon differences when the completed intra stage matches. "
+                        "List partial inter and recon differences when the completed intra stage matches, and "
+                        "the stage only the C++ decoder has (lf_vert_even). "
                         "The prediction, loop filter and CDEF lists must still match")
     p.add_argument("--samples", type=int, default=12,
                    help="how many differing samples, blocks, units or records to list (default 12)")

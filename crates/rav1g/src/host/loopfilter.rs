@@ -7,8 +7,8 @@
 // www.aomedia.org/license/patent.
 
 //! The deblocking loop filter stage: two shaders list the edges of the frame from its mode info, then
-//! the vertical edges are filtered in two passes and the horizontal ones in one. From
-//! `av1_loopfilter_gpu` of `libav1/dx/loopfilters.cpp`.
+//! the vertical edges are filtered in one pass and the horizontal ones in another. From
+//! `av1_loopfilter_gpu` of `libav1/dx/loopfilters.cpp`, which took two passes for the vertical edges.
 
 use std::ffi::c_int;
 
@@ -100,6 +100,17 @@ impl LfLayout {
     }
 }
 
+/// The groups that filter the vertical edges of a plane of `area_cols` areas of 64x64 samples in a row and
+/// `mi_rows` rows of blocks: one for an area (`loopfilter_vert_main.h`).
+fn vertical_groups(area_cols: c_int, mi_rows: c_int) -> u32 {
+    (area_cols * ((mi_rows + 15) >> 4)) as u32
+}
+
+/// The groups that list them: one for four areas side by side (`gen_lf_blocks.h`).
+fn vertical_list_groups(area_cols: c_int, mi_rows: c_int) -> u32 {
+    (((area_cols + 3) >> 2) * ((mi_rows + 15) >> 4)) as u32
+}
+
 /// The edge lists of a frame, written by [`loopfilter_lists`] and filtered by [`loopfilter_gpu`]: the
 /// constants of the list shaders, which the stage dump takes.
 pub(crate) struct LfLists {
@@ -185,11 +196,10 @@ pub(crate) unsafe fn loopfilter_lists(dec: *mut Av1Core, cm: *mut AV1_COMMON, xd
         commands.set_pipeline(shader);
         for plane in (0..3).filter(|&plane| filtered[plane]) {
             let (mi_cols, mi_rows) = (mi_cols[plane], mi_rows[plane]);
-            let wicount = mi_rows * ((mi_cols + 15) >> 4);
-            // wicount, mi_cols, mi_rows, plane, dst_offset, dst_stride
-            let inline = [wicount, mi_cols, mi_rows, plane as c_int, blk_offsets[plane] * 32, blk_cols[plane] * 32];
+            // wicount (not read by this shader), mi_cols, mi_rows, plane, dst_offset, dst_stride
+            let inline = [0, mi_cols, mi_rows, plane as c_int, blk_offsets[plane] * 32, blk_cols[plane] * 32];
             commands.set_inline_constants(4, &inline, 0);
-            commands.dispatch(((wicount + 63) >> 6) as u32, 1, 1);
+            commands.dispatch(vertical_list_groups(blk_cols[plane], mi_rows), 1, 1);
         }
         commands.set_pipeline(pipeline(&raw const (*lib).shader_gen_lf_hor));
         for plane in (0..3).filter(|&plane| filtered[plane]) {
@@ -303,20 +313,12 @@ pub(crate) unsafe fn loopfilter_gpu(dec: *mut Av1Core, cm: *mut AV1_COMMON, list
         commands.bind_write(1, frame_buffers.location());
         commands.bind_constants(2, constants.location);
         commands.set_pipeline(shader);
-        // Vertical edges: the even blocks, then the odd ones, so that no two groups of a dispatch touch
-        // the same samples.
+        // Vertical edges: a group per area of 64x64 samples, all areas in one step. "Any order of filtering
+        // for the edges will give identical results" (AV1 7.14.1); loopfilter_vert_main.h says how two groups
+        // write the two halves of a word. Here wicount is the number of blocks, and the last constant is not read.
         for p in (0..3).filter(|&p| filtered(p)) {
-            let wicount = ((blk_count[p] + 1) >> 1) * 4;
-            commands.set_inline_constants(3, &[wicount, p as c_int, blk_offsets[p], blk_cols[p], 0], 0);
-            commands.dispatch(((wicount + 63) >> 6) as u32, 1, 1);
-        }
-        commands.write_barrier(frame_buffers);
-        stage_dump_fb(dec, c"lf_vert_even", td.frame_buffer, std::ptr::null());
-
-        for p in (0..3).filter(|&p| filtered(p)) {
-            let wicount = (blk_count[p] >> 1) * 4;
-            commands.set_inline_constants(3, &[wicount, p as c_int, blk_offsets[p], blk_cols[p], 1], 0);
-            commands.dispatch(((wicount + 63) >> 6) as u32, 1, 1);
+            commands.set_inline_constants(3, &[blk_count[p], p as c_int, blk_offsets[p], blk_cols[p], 0], 0);
+            commands.dispatch(vertical_groups(blk_cols[p], mi_rows(p)), 1, 1);
         }
         commands.write_barrier(frame_buffers);
         perf_gpu_mark(dec, AV1_PERF_GPU_LF_VERT);
@@ -336,5 +338,46 @@ pub(crate) unsafe fn loopfilter_gpu(dec: *mut Av1Core, cm: *mut AV1_COMMON, list
         commands.write_barrier(frame_buffers);
         perf_gpu_mark(dec, AV1_PERF_GPU_LF_HORZ);
         stage_dump_fb(dec, c"lf_horz", td.frame_buffer, std::ptr::null());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The threads of a dispatch for each block of a plane, by where a shader's thread finds its block.
+    fn threads_per_block(area_cols: c_int, mi_rows: c_int, groups: u32, block: impl Fn(u32) -> (u32, u32)) -> Vec<u32> {
+        let (cols, rows) = (area_cols as u32, mi_rows as u32);
+        let mut threads = vec![0; (cols * rows) as usize];
+        for (x, y) in (0..groups * 64).map(block).filter(|&(x, y)| x < cols && y < rows) {
+            threads[(y * cols + x) as usize] += 1;
+        }
+        threads
+    }
+
+    #[test]
+    fn the_vertical_edges_of_every_block_are_listed_once_and_filtered_by_four_threads() {
+        for area_cols in 1..=18 {
+            for mi_rows in 1..=50 {
+                // gen_lf_blocks.h: a thread is a block.
+                let groups = vertical_list_groups(area_cols, mi_rows);
+                let groups_x = (area_cols as u32).div_ceil(4);
+                let listed = threads_per_block(area_cols, mi_rows, groups, |thread| {
+                    let group = thread >> 6;
+                    (group % groups_x * 4 + ((thread >> 4) & 3), group / groups_x * 16 + (thread & 15))
+                });
+                assert!(listed.iter().all(|&threads| threads == 1), "{area_cols} areas, {mi_rows} rows");
+                // loopfilter_vert_main.h: a thread is a row of samples.
+                let groups = vertical_groups(area_cols, mi_rows);
+                let filtered = threads_per_block(area_cols, mi_rows, groups, |thread| {
+                    let area = thread >> 6;
+                    (area % area_cols as u32, area / area_cols as u32 * 16 + ((thread & 63) >> 2))
+                });
+                assert!(filtered.iter().all(|&threads| threads == 4), "{area_cols} areas, {mi_rows} rows");
+            }
+        }
+        // 3840x2160, and the largest frame of the levels (8192x4352): far below the 65,535 groups of a dispatch.
+        assert_eq!((vertical_groups(60, 540), vertical_list_groups(60, 540)), (2040, 510));
+        assert_eq!((vertical_groups(128, 1088), vertical_list_groups(128, 1088)), (8704, 2176));
     }
 }

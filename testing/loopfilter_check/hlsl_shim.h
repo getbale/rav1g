@@ -7,10 +7,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
+#include <vector>
 
 #include "../common/group_sched.h"
 
 using uint = unsigned int;
+
+// The first thread of the running group in its dispatch.
+extern uint gs_dispatch_base;
 using std::clamp;
 using std::max;
 using std::min;
@@ -60,13 +65,75 @@ struct WordAccess {
   uint64_t reader, writer;
 };
 
+inline uint64_t running_lane() { return (uint64_t(gs_state.group_epoch) << 32) | gs_state.thread; }
+
+// The words of a frame that several lanes of one dispatch may touch, in any order. A lane may store a whole word
+// only when no other lane writes it, and two lanes may change one word only by atomics, each its own bits.
+// What a lane reads of the bits of another is the value before or after that write. So a dispatch runs
+// twice: the first run finds out who writes what, and in the second (`noise`) a lane that reads bits another lane
+// writes gets garbage there. A result that is right then does not depend on the order.
+struct SharedWords {
+  struct Writer {
+    uint lane_in_dispatch, bits;
+    bool whole;
+  };
+  struct Word {
+    Writer writers[2];
+    uint count;
+  };
+  std::vector<Word> words;
+  std::mt19937 *noise = nullptr;
+  long shared = 0;
+
+  explicit SharedWords(size_t count) : words(count) {}
+
+  // The same lane in both runs: the group's first thread and the thread in the group.
+  static uint lane() { return gs_dispatch_base + gs_state.thread; }
+
+  void write(size_t word, uint bits, bool whole) {
+    if (noise) return;
+    Word &w = words[word];
+    Writer *own = nullptr;
+    for (uint i = 0; i < w.count; ++i) {
+      if (w.writers[i].lane_in_dispatch == lane()) own = &w.writers[i];
+    }
+    if (!own) {
+      if (w.count == 2) conflict(word, "three lanes write");
+      own = &w.writers[w.count++];
+      *own = {lane(), 0, false};
+      shared += w.count == 2;
+    }
+    own->bits |= bits;
+    own->whole |= whole;
+    if (w.count == 2) {
+      if (w.writers[0].whole || w.writers[1].whole) conflict(word, "a lane stores all of, and another writes,");
+      if (w.writers[0].bits & w.writers[1].bits) conflict(word, "two lanes change the same bits of");
+    }
+  }
+
+  uint read(size_t word, uint value) const {
+    if (!noise) return value;
+    uint others = 0;
+    for (uint i = 0; i < words[word].count; ++i) {
+      if (words[word].writers[i].lane_in_dispatch != lane()) others |= words[word].writers[i].bits;
+    }
+    return value ^ (uint((*noise)()) & others);
+  }
+
+  [[noreturn]] static void conflict(size_t word, const char *what) {
+    std::fprintf(stderr, "FAIL: in %s %s UAV word %zu\n", gs_state.shader, what, word);
+    std::exit(1);
+  }
+};
+
 struct RWByteAddressBuffer : ByteAddressBuffer {
   uint *writable;
   WordAccess *access = nullptr;
+  SharedWords *shared = nullptr;
 
   void note(size_t word, bool write) const {
     if (!access) return;
-    const uint64_t lane = (uint64_t(gs_state.group_epoch) << 32) | gs_state.thread;
+    const uint64_t lane = running_lane();
     auto &tag = access[word];
     if ((tag.writer && tag.writer != lane) || (write && tag.reader && tag.reader != lane)) {
       std::fprintf(stderr, "FAIL: %s has conflicting accesses to UAV word %zu\n", gs_state.shader, word);
@@ -82,7 +149,7 @@ struct RWByteAddressBuffer : ByteAddressBuffer {
   uint Load(uint address) const {
     const uint value = ByteAddressBuffer::Load(address);
     note(address / 4, false);
-    return value;
+    return shared ? shared->read(address / 4, value) : value;
   }
   uint2 Load2(uint address) const { return {Load(address), Load(address + 4)}; }
   uint4 Load4(uint address) const { return {Load(address), Load(address + 4), Load(address + 8), Load(address + 12)}; }
@@ -91,7 +158,16 @@ struct RWByteAddressBuffer : ByteAddressBuffer {
     const size_t word = address / 4;
     check_access(word, address, count);
     note(word, true);
+    if (shared) shared->write(word, ~0u, true);
     writable[word] = value;
+  }
+
+  void InterlockedXor(uint address, uint value) const {
+    const size_t word = address / 4;
+    check_access(word, address, count);
+    note(word, true);
+    if (shared) shared->write(word, value, false);
+    writable[word] ^= value;
   }
 
   void Store2(uint address, uint2 v) const {

@@ -88,11 +88,26 @@ if [ "${1:-}" = "--mutate" ]; then
   cp "$work/loopfilter_vert_main.h" "$work/loopfilter_vert_main.ref"
   sed -i 's/remaining &= remaining - 1;/remaining \&= remaining - 1; remaining \&= remaining - 1;/' "$work/loopfilter_vert_main.h"
   build loopfilter_vert_hbd
-  expect_rejected "skipped-edge" 'vertical .* (10-bit)'
+  expect_rejected "skipped-edge" 'vertical (10-bit)'
+  cp "$work/loopfilter_vert_main.ref" "$work/loopfilter_vert_main.h"
+  build loopfilter_vert_hbd
+
+  # Two groups write one word with 8 bits: a plain store of it loses what the other group wrote.
+  sed -i 's/if ((edge & 3) == 0) shared_word = .*/;/' "$work/loopfilter_vert_main.h"
+  build loopfilter_vert
+  expect_rejected "whole store of a shared word" 'in loopfilter_vert a lane stores all of'
   mv "$work/loopfilter_vert_main.ref" "$work/loopfilter_vert_main.h"
+  build loopfilter_vert
+
+  cp "$work/gen_lf_blocks.h" "$work/gen_lf_blocks.ref"
+  sed -i 's/((thread.x >> 4) & 3)/((thread.x >> 4) \& 1)/' "$work/gen_lf_blocks.h"
+  build gen_lf_blocks_vert -DGEN_SHADER
+  expect_rejected "areas of a list group" gen_lf_blocks_vert
+  mv "$work/gen_lf_blocks.ref" "$work/gen_lf_blocks.h"
+  build gen_lf_blocks_vert -DGEN_SHADER
 
   # Model the console substitution documented in the high-bit-depth vertical shader.
   sed -i 's/abs(q0.x - q0.w) <= Thresh10/abs(q0.y - q0.z) <= Thresh10/' "$work/loopfilter_vert_hbd.hlsl"
   build loopfilter_vert_hbd
-  expect_rejected "crossed-extraction" 'vertical .* (10-bit)'
+  expect_rejected "crossed-extraction" 'vertical (10-bit)'
 fi

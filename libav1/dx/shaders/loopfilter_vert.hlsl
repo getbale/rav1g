@@ -14,7 +14,12 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
-void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits, uint type) {
+// Which word of a 4-tap edge another group may write too (loopfilter_vert_main.h).
+#define LfSharedNone 0
+#define LfSharedLeft 1
+#define LfSharedRight 2
+
+void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits, uint type, uint shared_word) {
   uint4 pixels = buffer.Load4(offset - 8);
   int4 p0, p1, q0, q1;
   p0.x = (pixels.x >> 0) & 0xff;
@@ -135,6 +140,8 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits, 
     int f1 = min(f0 + 4, 127) >> 3;
     int f2 = (f0 + 3) >> 3;
 
+    const uint old_y = pixels.y;
+    const uint old_z = pixels.z;
     pixels.y &= 0x0000FFFF;
     pixels.z &= 0xFFFF0000;
 
@@ -145,7 +152,17 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits, 
 
     pixels.y |= (clamp(ps1 + f0, -128, 127) + 128) << 16;
     pixels.z |= (clamp(qs1 - f0, -128, 127) + 128) << 8;
-    buffer.Store2(offset - 4, pixels.yz);
+    // In a shared word only the two bytes of this edge are changed, whatever the other group does to the
+    // other two, before or after: the exclusive or has zeros there.
+    [branch] if (shared_word == LfSharedNone) {
+      buffer.Store2(offset - 4, pixels.yz);
+    } else if (shared_word == LfSharedLeft) {
+      buffer.InterlockedXor(offset - 4, old_y ^ pixels.y);
+      buffer.Store(offset, pixels.z);
+    } else {
+      buffer.Store(offset - 4, pixels.y);
+      buffer.InterlockedXor(offset, old_z ^ pixels.z);
+    }
   }
 }
 

@@ -111,9 +111,8 @@ def run_filter(frame, plane, direction, lists, params, console_8tap):
     if not item['on']:
         return buf, branches
     cols = item['cols']
-    # Vertical edges: the blocks with an even number, then the odd ones, as the two dispatches do.
-    order = [b for p in (0, 1) for b in range(p, item['count'], 2)] if direction == 'vert' else range(item['count'])
-    for block in order:
+    # Any order of the edges of one direction gives the same samples (AV1 7.14.1).
+    for block in range(item['count']):
         edges, _ = sd.lf_block_edges(lists.data, item, block)
         bx, by = block % cols, block // cols
         for wi in range(4):

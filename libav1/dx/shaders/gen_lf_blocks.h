@@ -146,13 +146,25 @@ EdgeMi read_edge_mi(uint address, int plane, int col, int row) {
 
 [numthreads(64, 1, 1)]
 void main(uint3 thread : SV_DispatchThreadID) {
+#if LfHorizontal
   if (thread.x >= cb_wicount) return;
-
+#endif
   const int plane = cb_plane;
   const int subsampling = plane > 0;
-  const int count_x = LfHorizontal ? cb_mi_cols : (cb_mi_cols + 15) >> 4;
+#if LfHorizontal
+  const int count_x = cb_mi_cols;
   const int block_x = thread.x % count_x;
   const int block_y = thread.x / count_x;
+#else
+  // A group lists four areas of 64x64 samples side by side, sixteen blocks of four rows in each: the
+  // lanes of a wave walk over the same transforms.
+  const uint count_x = (cb_mi_cols + 15) >> 4;
+  const uint groups_x = (count_x + 3) >> 2;
+  const uint group = thread.x >> 6;
+  const int block_x = group % groups_x * 4 + ((thread.x >> 4) & 3);
+  const int block_y = group / groups_x * 16 + (thread.x & 15);
+  if (block_x >= (int)count_x || block_y >= (int)cb_mi_rows) return;
+#endif
   const int mi_col = LfHorizontal ? block_x : block_x * 16;
   const int mi_row = LfHorizontal ? block_y * 16 : block_y;
   const int start = LfHorizontal ? mi_row : mi_col;
