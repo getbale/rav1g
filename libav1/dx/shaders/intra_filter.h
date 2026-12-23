@@ -80,7 +80,7 @@ uint add_residual_pair(uint pair, int residual) {
 
 // Four lanes per column, each predicting one adjacent pair of pixels.
 // The right pair's lane owns the entire four-pixel frame word for its row.
-[numthreads(4, 8, 1)] void main(uint3 thread : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+void predict(uint3 thread, uint3 gid) {
   if (cb_flags.y == 1 || cb_flags.y == 9) return;
   if (gid.x * 8 >= cb_wi_count) return;
 
@@ -196,5 +196,13 @@ uint add_residual_pair(uint pair, int residual) {
       const uint first = (uint)unit_pairs[pair - 1][current][col] >> 16;
       dst_frame.Store(frame_offset + 2 * row * stride, first | (output << 16));
     }
+  }
+}
+
+[numthreads(4, 8, 1)] void main(uint3 thread : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+  const int repeats = cb_flags.y > 10 ? cb_flags.y - 9 : 1;
+  [loop] for (int repeat = 0; repeat < repeats; ++repeat) {
+    if (repeat != 0) AllMemoryBarrierWithGroupSync();
+    predict(thread, gid);
   }
 }

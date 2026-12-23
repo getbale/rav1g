@@ -63,7 +63,7 @@ uint4 pack_taps(int4 lo, int4 hi) {
 
 // One lane owns two adjacent samples of a 4x2 unit, and therefore one
 // frame word. A lane visits successive unit rows in the same column.
-[numthreads(4, 8, 1)] void main(uint3 thread : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+void predict(uint3 thread, uint3 gid) {
   if (cb_flags.y == 1 || cb_flags.y == 9) return;
   if (gid.x * 8 >= cb_wi_count) return;
 
@@ -190,5 +190,13 @@ uint4 pack_taps(int4 lo, int4 hi) {
       hi = clamp(hi + (residual >> 16), 0, 1023);
     }
     dst_frame.Store(frame_offset + 2 * row * stride, lo | (hi << 16));
+  }
+}
+
+[numthreads(4, 8, 1)] void main(uint3 thread : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+  const int repeats = cb_flags.y > 10 ? cb_flags.y - 9 : 1;
+  [loop] for (int repeat = 0; repeat < repeats; ++repeat) {
+    if (repeat != 0) AllMemoryBarrierWithGroupSync();
+    predict(thread, gid);
   }
 }

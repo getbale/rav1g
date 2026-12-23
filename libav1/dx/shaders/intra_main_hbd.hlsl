@@ -408,8 +408,7 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
 }
 #endif
 
-[numthreads(WG_SIZE, 1, 1)] void main(uint3 thread
-                                      : SV_DispatchThreadID) {
+void predict(uint3 thread) {
   if (cb_flags.y == 1 || cb_flags.y == 10) return;
   int4 counts0 = cb_counts0;
   int4 counts1 = cb_counts1;
@@ -970,4 +969,13 @@ int4 cfl_luma_row(uint limits, int bx, int by, int x0, int y) {
 #else
   dst_frame.Store2(addr, pixels);
 #endif
+}
+
+// Experiment: the whole work of the group several times in a row, each behind a barrier for the frame's memory.
+[numthreads(WG_SIZE, 1, 1)] void main(uint3 thread : SV_DispatchThreadID) {
+  const int repeats = cb_flags.y > 10 ? cb_flags.y - 9 : 1;
+  [loop] for (int repeat = 0; repeat < repeats; ++repeat) {
+    if (repeat != 0) AllMemoryBarrierWithGroupSync();
+    predict(thread);
+  }
 }
