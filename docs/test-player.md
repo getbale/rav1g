@@ -597,7 +597,9 @@ In the stage table, `mean`/`p50`/`p95`/`max` are over the frames that ran the st
 and the driver's (`GetProcessTimes`, `testing/player_common/process_time.h`): the number to
 compare when a change is meant to save CPU time. The timers above it are parts, and wall time:
 a thread that waits for a processor counts in them. The line covers the whole task, its first
-frames included, but not the creation of the decoder.
+frames included, but not the creation of the decoder. A task that presents looks for a due frame
+about every millisecond. Up to `v0.9.0-alpha.8` it did so without a pause, which kept one more
+processor busy: 20 ms a frame at 50 frames a second.
 
 The `output images` line counts how the measured records put their frame into the output
 image (`av1_perf_frame::output_path`): written by the last postfilter stage (fused), by film

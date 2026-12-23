@@ -30,7 +30,8 @@ class PlayerWindow : public DisplayCallbacks {
  public:
   PlayerWindow(Windows::UI::Core::CoreWindow ^ window) : window_(window) {}
   static void InitializeLog(logging::LogPriority level);
-  int ShowFrame();
+  // Draws and presents the frame that is due; false when there is none, or it is on the screen already.
+  bool ShowFrame();
   int Run();
   void StopDecode(decodeTask stop_task);
   int isJobsDone() { return all_jobs_done_; }
