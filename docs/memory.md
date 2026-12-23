@@ -40,7 +40,8 @@ tile ends.
 | --- | --- |
 | `begin` | Frames recorded, the largest frame, the decoder (size, bit depth, slots, frames in parse). |
 | `pool mode_info_pool`, `pool idct_coefs`, `pool idct_blocks_unordered` | The three pools: chunks and size; **chunks in use at once, peak** (what a smaller pool has to hold without a wait); chunks one frame holds when it is recorded, peak and mean; the records (coefficients) one frame wrote, peak, as a share of the pool, and mean; the same at once; **fill**: records written over the room of the chunks held (what the chunk granularity costs); how often a tile **waited for a chunk of that pool**, for the GPU to finish an older frame and for a frame in parse in front of its own (the `MEMORY pools` line of a release has the sum of the three pools). A pool below the worst case of a frame says its share (`1695 chunks of 7680 coefficients (1632/2040 of the worst case of a frame)`), and its percentages are of the pool as it is. Coefficients are counted as the transform blocks take them, with the padding of their counts. |
-| `buffer gen_mi_block_indexes` | The block index list of a slot (CPU, at the parse; since the [reduction](#stage-buffers-sized-for-the-frames-candidate-3) into lists of the tiles, copied into the slot's buffer at the recording): entries of a frame against the worst case. The lines of the four buffers that grow also say what the buffer has now and how often it grew. |
+| `buffer gen_mi_block_indexes` | The block index list of a slot (CPU, at the parse; since the [reduction](#stage-buffers-sized-for-the-frames-candidate-3) into lists of the tiles, copied into the slot's buffer at the recording): entries of a frame against the worst case. The lines of the buffers that grow also say what the buffer has now and how often it grew. |
+| `buffer gen_block_map` | The counts of the lists of a slot's frame ([since 0.9.0-alpha.7](#a-slot-without-the-wavefront-grid) counted in memory of the tiles and copied at the recording): the counts of a frame against a step of the intra wavefront in every 8x8, which is no limit. |
 | `buffer prediction_blocks`, `buffer prediction_blocks_warp` | The records `gen_pred_blocks` writes on the GPU for a frame against the buffer. The counts are known on the CPU before the frame is recorded. |
 | `buffer idct_blocks` | The sorted transform blocks (GPU): as many as the frame's transform block records. |
 | `frame buffers` | The buffers of the pool that are out of it (a reference count above 0: named by a reference slot, the frame of a slot in flight, a reference such a frame still reads) at the setup of every frame, that frame's included: peak, the most frequent count, mean, and how many frames saw each count; and how often a frame found the pool empty and waited for a buffer. In a decoder whose frames take their buffer when they are recorded ([candidate 5](#the-frame-buffer-bound-at-the-recording-candidate-5)) the count is taken there: `out of the pool when a frame takes its buffer at its recording`. |
@@ -54,8 +55,8 @@ Not measured, because the stream does not change them: `idct_residuals` (24.4 Mi
 ## Defaults above 2560x1440
 
 The decoder starts with four pipeline slots, four frames in parse and four parser threads.
-At 3840x2176 10-bit it uses 487.8 MiB of device buffers. With three slots it uses
-469.7 MiB. The budget guard tries three slots with two frames in parse, then two slots
+At 3840x2176 10-bit it uses 433.9 MiB of device buffers. With three slots it uses
+429.1 MiB. The budget guard tries three slots with two frames in parse, then two slots
 with one frame in parse. The GPU builds the mode info grid, so the sink skips the grid
 writes, 1.98 MiB per 4K frame.
 
@@ -796,3 +797,52 @@ against 368.4 MiB at 8 bits). Nothing of the decoder changed for it but what `-m
 - So 4 is in the default above 1920x1088: `AV1_LOW_MEMORY_DEFAULT` is 39, every part
   (`AV1_LOW_MEMORY_PARTS`), and the default 4K 10-bit decoder takes **501.5 MiB** of device buffers
   (537.6 before candidate 5, 646.5 before the reductions of 2026-11-15).
+
+### A slot without the wavefront grid
+
+2026-12-22, since 0.9.0-alpha.7. Three buffers of every slot were laid out for the size of the frame and not for
+what a frame writes, and its constants had 1 MiB in a decoder of any size. With this alone the decoder for
+3840x2160 10-bit (four frames in parse, four slots) takes **433.9 MiB** of device buffers where it took 488.5 MiB
+(512,216,320 bytes): 54.6 MiB less, 13.7 MiB a slot.
+
+| Buffer of a slot | Before, MiB | Now, MiB |
+| --- | ---: | ---: |
+| `gen_intra_inter_grid`, the wavefront grid | 4.2 | none |
+| `gen_block_map` | 7.2 | 0.45, grows with the frames |
+| `cdef_skips` | 2.0 | none; a slot gets it with its first frame that has a stage dump |
+| `cb_alloc`, the constants of a frame | 1.0 | 0.28 |
+
+- *The wavefront grid* had an entry for every 4x4 unit, in which the parse left the step of the intra
+  wavefront for each transform block, and `gen_pred_blocks.hlsl` read one entry for each. The parse itself does
+  not need the grid since it keeps the steps along the edges of the tile
+  ([phase2-rav1d.md](phase2-rav1d.md#no-clears-by-the-cpu)). The step now stands in the block index list, as a
+  second word behind the number of the block (`push_intra` of `blocks.rs`). The CPU writes as many bytes as
+  before, one behind the other instead of spread over 4.2 MiB. The list has room for it at its worst case: two
+  words for every 4x4 unit of a plane, of which 4x4 intra transform blocks take five sixths. The shader has one
+  buffer and one load a block less.
+- *The block map* has the counts of a tile's lists, ten for every step of the wavefront. The parse wrote them into
+  the slot's buffer at a place laid out for a step in every 8x8 of the tile. A tile now counts in memory of its
+  own, which starts with 64 steps and grows with those the tile reaches (`start_block_map`, `more_iterations`),
+  and the recording copies the part that is used into the slot's buffer, as it does with the index lists. The
+  buffer grows like the others of the [section above](#stage-buffers-sized-for-the-frames-candidate-3), without
+  the wait: only the frame of the slot reads it. The heaviest 4K frame of the clips measured has 2,685 steps (0.10
+  MiB of counts).
+- *No limit on the steps.* In a frame with several tiles the old layout ended a tile's steps at a quarter of its
+  4x4 units less two: 62 for a tile of 64x64, where the longest chain of 4x4 blocks that AV1 allows is 89.
+  Blocks behind the limit shared the last step with blocks they are predicted from. No known stream has such a
+  tile. The test is `the_longest_chain_of_a_small_tile_has_a_step_for_every_block` (`waves.rs` of
+  `rav1g-parse-check`); it fails with the old layout.
+- *The skip flags of CDEF* are read by nothing but the stage dump `cdef_info`: the filter reads the masks
+  (`cdef_masks`).
+- *The constants of a frame.* It takes about 36 KiB of blocks of fixed size and 80 bytes for every tile (where its
+  transform blocks start in the sorted list). A slot has 128 KiB and 80 bytes for each tile its frames may have:
+  287 KiB at 4K. The scan orders of the transforms, up to 158 KB, were written into the constants of every frame;
+  they are uploaded once now, with the other tables (`idct_scans`, 0.16 MiB).
+- *A load behind the list.* The step that comes out of the index list says where the shader loads the start of
+  a list. The compiler makes that load unconditional, so a thread that has no such block would load at a place
+  that any other word names. The shader holds it to the last counter in use (`cb_block_map_last`).
+- *Checked:* `rav1g-parse-check` over 248 streams with one and with four threads: every list equal to the one the
+  plain loops make, and the steps of 842,545 intra transform blocks right by the specification (AV1 7.11.2 and
+  5.11.3: which samples a block reads); six deliberate errors in the fast path are found. All 244 vectors pass,
+  also in a build in which every buffer ends at memory that is not there, and the stage dumps of ten streams
+  differ from those before in nothing but `index_base`.

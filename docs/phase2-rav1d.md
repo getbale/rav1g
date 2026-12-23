@@ -2914,6 +2914,8 @@ block: 130,000 flags and half a million records of a 4K frame, read cold. With t
 the frame's command list writes them, in front of CDEF: `cdef_lists.hlsl`, one group a 64x64 block
 and one thread an 8x8 block, which loads the same grid and the same records as the loop filter's
 list shaders and stores the same words at the same places (`record_cdef_lists` of `postfilter.rs`).
+(CDEF has read masks of 32 blocks in place of the flags since 0.6.0-alpha.2. The flags are written for a stage
+dump only, and since 0.9.0-alpha.7 a slot has the buffer for them only once such a frame was on it.)
 
 - *What it writes.* `nhfb` by `nvfb` indexes and `skip_cols` by `skip_rows` flags in rows of
   `nhfb * 16`, as the loops of `cdef_filter_run` do, and no entry behind them: a thread outside that
@@ -3006,8 +3008,8 @@ record in the order of the parse, does three things:
 1. *It sorts the block's prediction blocks into lists.* A list is a kind and a size: 219 lists of
    inter blocks (by type, 24 sizes, and the 2x2 chroma lists), 24 of warped blocks, 36 of
    reconstruction blocks, with `-interfast` the lists by motion vector class, and 10 lists for every
-   wavefront iteration of intra prediction. The counter of each list is in the tile's part of
-   `gen_block_map`.
+   wavefront iteration of intra prediction. The counter of each list is in the tile's block map
+   (`gen_block_map`).
 2. *It numbers them.* A prediction block gets the value its list's counter had (`take`), which is its
    place in the list, and that number goes into the tile's index list (`gen_mi_block_indexes`), behind
    the `index_base` the function stores into the record. So the order inside a list is the order of
@@ -3020,8 +3022,8 @@ record in the order of the parse, does three things:
    and it is a chain: a block's iteration needs those of the blocks before it.
 
 **Who reads them.** The thread that records turns the counters into the starts of the lists, list by
-list over the tiles (`prediction_gen_blocks`), and copies the index lists of the tiles into the
-slot's buffer. `gen_pred_blocks.hlsl`, one thread a record, sorts the block again by itself, and
+list over the tiles (`prediction_gen_blocks`), and copies the index lists and the block maps of the
+tiles into the slot's buffers. `gen_pred_blocks.hlsl`, one thread a record, sorts the block again by itself, and
 writes each prediction block record at the start of its list plus its number. The prediction stages
 then run a dispatch a list: the inter passes over the lists that are not empty, intra prediction a
 dispatch (or two) for every iteration.
@@ -3059,7 +3061,7 @@ calls.
 | `av1_mi_push_block`, intra part | the block's record only; the wavefront is in the edges of the tile | the iteration of every transform block; writes the intra lists and the index list, the iteration behind the number | the larger half: 0.81 of 1.48 ms on the development machine |
 | `Sink::superblock_call` | one grid entry for each 64x64 area | stores the CDEF index into the record at the area's top left | 2,040 loads and stores a 4K frame, in the cache: nothing |
 | `cdef_filter_run` (`postfilter.rs`) | grid and records, four for every 8x8 block | the lists of CDEF | 3.0 ms a frame of `j4k40` on the thread that records, up to package 0.2.196; now only with `-parseopt nolfmask,tilethread` or `none` |
-| `prediction_gen_blocks` (`prediction.rs`), the thread that records | the counters and the index lists of the tiles, not the mode info | the starts of the lists; copies the index lists into the slot's buffer (0.08 MiB a frame of `j4k40`, 0.15 of `d2`) | part of the 0.5 ms a frame that thread has left |
+| `prediction_gen_blocks` (`prediction.rs`), the thread that records | the counters and the index lists of the tiles, not the mode info | the starts of the lists; copies the index lists (0.08 MiB a frame of `j4k40`, 0.15 of `d2`, before the steps of the wavefront went into them) and, since 0.9.0-alpha.7, the block maps into the slot's buffers | part of the 0.5 ms a frame that thread has left |
 | The clears | | the grid is cleared when a slot first has a frame of a size, and for no frame after it (`keep_mi_grid`) | 12 KB a frame |
 | Stage dumps (`mi_grid`, `mi_pool`) | nothing on the CPU: copies in the command list | | |
 | Loop filter, loop restoration, palette, film grain | the loop filter's lists are the GPU's (`gen_lf_blocks`); restoration units, palette maps and grain offsets come from the sink's calls, not from the mode info | | |

@@ -410,7 +410,7 @@ device_settings.prepare = RAV1G_PREPARE_BIT_DEPTH_8;
 `rav1g_peek_stream_info` on the first temporal unit with a sequence header: its largest frame size,
 `max_frame_width` and `max_frame_height`, not the size of the first frame), the output callbacks,
 `output_kind = RAV1G_OUTPUT_SEMI_PLANAR` and `shared_fence = true`. Leave `low_memory`,
-`frames_in_parse`, `frame_slots` and `threads` at their defaults. At 3840x2160 10-bit the decoder uses 488.4
+`frames_in_parse`, `frame_slots` and `threads` at their defaults. At 3840x2160 10-bit the decoder uses 433.9
 MiB of device buffers, with four frames in parse, four slots and four threads. The GPU builds the
 mode info grid by default.
 
