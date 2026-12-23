@@ -1,10 +1,10 @@
 # Checks of the testing directory
 
-## `precheck.sh`: before every push
+## `precheck.sh`: the checks a change touches
 
-A CI run takes about 25 minutes. Many of its checks run natively on Linux in seconds or minutes: the
+`main` moves only to a commit whose CI run has passed on a branch (AGENTS.md, "Repository rules"). Such a run takes about 25 minutes. Many of its checks run natively on Linux in seconds or minutes: the
 `testing/*/run.sh` scripts, which compile shaders as C++ and compare their output with CPU models, libaom, or independent shader paths. `testing/precheck.sh` runs the ones a change touches, with the flags CI gives them, so that a
-failure shows up before the push and not a CI cycle later.
+failure shows up at once and not a CI cycle later.
 
 ```sh
 sh testing/precheck.sh                # the checks for what changed against origin/main

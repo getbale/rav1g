@@ -3887,7 +3887,7 @@ jobs:
           path: out/shader-regs/
           if-no-files-found: warn
 
-  # testing/precheck.sh, the local check before a push, runs the checks of testing/*/run.sh that a change
+  # testing/precheck.sh, the check on one's own machine, runs the checks of testing/*/run.sh that a change
   # touches: each of them has to be in its mapping, so that a new check is not left out. (The checks
   # themselves run in the jobs above; CI does not run precheck.sh.)
   precheck-mapping:

@@ -74,4 +74,7 @@ What follows from them:
 
 - Never commit IP addresses, tokens, local absolute paths, media titles, test clips or Argon data.
 - Commit messages cite the specification section a fix follows.
-- Run `sh testing/precheck.sh` before each push (`testing/README.md`): it runs the checks a change touches.
+- `main` moves only to a commit whose whole CI run is green: push the commits to a branch, start the run there (`gh workflow run
+  build.yml --ref <branch>`), and fast-forward `main` to that commit when it has passed. `sh testing/precheck.sh`
+  (`testing/README.md`) runs the checks a change touches on your own machine, for a quick answer while you work; it does not
+  replace the run.
