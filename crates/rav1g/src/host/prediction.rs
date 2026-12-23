@@ -26,10 +26,10 @@ use super::tables::{
     SUB_PEL_FILTERS_8, SUB_PEL_FILTERS_8SHARP, SUB_PEL_FILTERS_8SMOOTH,
 };
 use super::types::{
-    Av1Core, CasualInter, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked, ComputeShader,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraSizes, IntraTypeCount, ObmcAbove, ObmcLeft,
-    ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data, av1_perf_inter_tile,
-    av1_stage_dump_region,
+    Av1Core, CasualInter, CompoundAvrg, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked,
+    ComputeShader, Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraSizes, IntraTypeCount, ObmcAbove,
+    ObmcLeft, PairClasses, ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, SingleClasses, Warp,
+    av1_frame_thread_data, av1_perf_inter_tile, av1_stage_dump_region, inter_list,
 };
 use crate::gpu::{BufferRef, Commands};
 use crate::sys::{
@@ -616,13 +616,15 @@ impl InterPass<'_> {
         shader: *const ComputeShader,
         offsets: *const c_int,
         lists: usize,
+        classes: usize,
         section: c_int,
         work: impl Fn(usize) -> ListWork,
     ) {
         // SAFETY: the caller's contract.
         unsafe {
             for i in 0..lists {
-                let (offset, count) = list_range(offsets, i);
+                let offset = *offsets.add(i * classes);
+                let count = *offsets.add((i + 1) * classes) - offset;
                 if count == 0 {
                     continue;
                 }
@@ -788,7 +790,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 }
             };
             // The lists of a type in the block map.
-            let lists_of = |list_type: c_int| block_map.add((list_type as usize - 1) * SIZES);
+            let lists_of = |list_type: c_int| block_map.add(inter_list(list_type, 0) as usize);
 
             commands.set_layout(pipeline_layout(&raw const (*shaders).inter_base));
             commands.bind_read(0, blocks.location());
@@ -811,14 +813,24 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 let offsets = if t == Warp { block_map_wrp } else { lists_of(t) };
                 // A thread of an unscaled compound shader writes 4x2 samples.
                 let extra_y = u32::from(!scaled && t > CasualInter);
-                pass.lists(shader_of(t), offsets, INTER_BLOCK_WIDTH_LUT.len(), SECTION_OF_TYPE[t as usize], |i| {
-                    ListWork::inter_size(i, extra_y, threads)
-                });
+                let classes = match t {
+                    CasualInter => SingleClasses,
+                    CompoundAvrg => PairClasses,
+                    _ => 1,
+                } as usize;
+                pass.lists(
+                    shader_of(t),
+                    offsets,
+                    INTER_BLOCK_WIDTH_LUT.len(),
+                    classes,
+                    SECTION_OF_TYPE[t as usize],
+                    |i| ListWork::inter_size(i, extra_y, threads),
+                );
             }
 
             // Compound blocks with a warped reference, luma and chroma: a thread per column of a 4x4.
             let warp_compound = |pass: &mut InterPass<'_>, list_type: c_int, section: c_int| {
-                pass.lists(warp_comp, lists_of(list_type), INTER_BLOCK_WIDTH_LUT.len(), section, |i| {
+                pass.lists(warp_comp, lists_of(list_type), INTER_BLOCK_WIDTH_LUT.len(), 1, section, |i| {
                     ListWork::inter_size(i, 0, 4)
                 });
             };
@@ -827,15 +839,20 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             }
 
             // The chroma of blocks under 8x8, 2x2 samples at a time.
-            pass.lists(shader_of(10), block_map.add(Inter2x2ArrOffset as usize), 1, AV1_PERF_INTER_CHROMA_2X2, |_| {
-                ListWork {
+            pass.lists(
+                shader_of(10),
+                block_map.add(Inter2x2ArrOffset as usize),
+                1,
+                1,
+                AV1_PERF_INTER_CHROMA_2X2,
+                |_| ListWork {
                     width_log2: 0,
                     height_log2: 0,
                     threads_per_record: 1 << td.scale_enable,
                     width: 2,
                     height: 2,
-                }
-            });
+                },
+            );
 
             // sync 0
             commands.write_barrier(frame_buffers);
@@ -847,6 +864,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 shader_of(CompoundDiffUv),
                 lists_of(CompoundDiffUv),
                 INTER_BLOCK_WIDTH_LUT.len(),
+                1,
                 AV1_PERF_INTER_COMP_DIFF_UV,
                 |i| ListWork::inter_size(i, u32::from(!scaled), wi_per_block),
             );
@@ -857,7 +875,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             // Overlapped prediction from the blocks above, then, behind a barrier, from the blocks to the
             // left. The place of a list is its size: (w << 2) | h above, (h << 2) | w to the left.
-            pass.lists(shader_of(ObmcAbove), lists_of(ObmcAbove), SIZES, AV1_PERF_INTER_OBMC_ABOVE, |i| {
+            pass.lists(shader_of(ObmcAbove), lists_of(ObmcAbove), SIZES, 1, AV1_PERF_INTER_OBMC_ABOVE, |i| {
                 ListWork::new((i >> 2) as u32, (i & 3) as u32, 0, wi_per_block)
             });
 
@@ -866,7 +884,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             pass.detail.sync(AV1_PERF_INTER_SYNC1);
 
             // pass 2: Obmc-left
-            pass.lists(shader_of(ObmcLeft), lists_of(ObmcLeft), SIZES, AV1_PERF_INTER_OBMC_LEFT, |i| {
+            pass.lists(shader_of(ObmcLeft), lists_of(ObmcLeft), SIZES, 1, AV1_PERF_INTER_OBMC_LEFT, |i| {
                 ListWork::new((i & 3) as u32, (i >> 2) as u32, 0, wi_per_block)
             });
 

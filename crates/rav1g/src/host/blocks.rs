@@ -66,9 +66,10 @@ use super::tables::{
     MAX_TXSIZE_RECT_LOOKUP, MI_SIZE_HIGH_LOG2, MI_SIZE_WIDE_LOG2, SS_SIZE_LOOKUP, TX_SIZE_HIGH_LOG2, TX_SIZE_WIDE_LOG2,
 };
 use super::types::{
-    CompoundAvrg, CompoundDiff, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraTypeCount, ObmcAbove, ObmcLeft,
-    ReconBlockOffset, ReconstructBlockSizes, av1_frame_thread_data, av1_perf_inter_tile,
+    CasualInter, CompoundAvrg, CompoundDiff, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp,
+    CompoundMasked, Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraTypeCount,
+    ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes, av1_frame_thread_data, av1_perf_inter_tile,
+    inter_list, motion_class, motion_class_pair,
 };
 use crate::sys::{
     AV1_COMMON, AV1_PERF_INTER_CHROMA_2X2, AV1_PERF_INTER_COMP_AVG, AV1_PERF_INTER_COMP_DIFF_UV,
@@ -863,6 +864,30 @@ impl IntraEdgeLimits {
     }
 }
 
+/// The motion vector of a reference in 1/16 samples of luma, as `gen_pred_blocks.hlsl` puts it into the record. (In chroma the
+/// vector is in that unit as it is.)
+#[inline(always)]
+fn luma_mv(mi: &MB_MODE_INFO, reference: usize) -> u32 {
+    // SAFETY: every value of the vector's two halves is one of the word.
+    (unsafe { mi.mv[reference].as_int } << 1) & 0xfffe_ffff
+}
+
+/// Whether the filter to the side and the one up and down have eight taps: the sharp one, which blocks of four samples in the
+/// direction don't have (AV1 7.11.3.4).
+#[inline(always)]
+fn sharp_filters(mi: &MB_MODE_INFO, wide: bool, high: bool) -> [bool; 2] {
+    [wide && mi.interp_filters[1] == 2, high && mi.interp_filters[0] == 2]
+}
+
+/// The class of a block with two references ([`motion_class_pair`]), in luma or in chroma.
+#[inline(always)]
+fn motion_classes(mi: &MB_MODE_INFO, luma: bool, wide: bool, high: bool) -> c_int {
+    let sharp = sharp_filters(mi, wide, high);
+    // SAFETY: as in `luma_mv`.
+    let mv = |r: usize| if luma { luma_mv(mi, r) } else { unsafe { mi.mv[r].as_int } };
+    motion_class_pair(motion_class(mv(0), sharp), motion_class(mv(1), sharp))
+}
+
 /// `av1_mi_push_block` (`dx/av1_core.h`): counts the prediction blocks of the block `xd` is at into the
 /// lists of its tile.
 ///
@@ -1008,7 +1033,11 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                 } else {
                     (CompoundAvrg, AV1_PERF_INTER_COMP_AVG)
                 };
-                let type_index = (list_type - 1) * SIZES + block_size_id_y;
+                let mut type_index = inter_list(list_type, block_size_id_y);
+                if list_type == CompoundAvrg {
+                    type_index =
+                        inter_list(CompoundAvrg, block_size_id_y) + motion_classes(mi, true, bw_log > 0, bh_log > 0);
+                }
                 push(take(map.offset(type_index as isize), 1));
                 if let Some(pc) = pc.as_deref_mut() {
                     perf_inter_count(pc, td, section, false, 4 << bw_log, 4 << bh_log, 2, mi, is_warp_compound);
@@ -1018,7 +1047,8 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                 if is_luma_warp {
                     push(take(tile.gen_block_map_wrp.offset(block_size_id_y as isize), 1));
                 } else {
-                    push(take(map.offset(block_size_id_y as isize), 1));
+                    let class = motion_class(luma_mv(mi, 0), sharp_filters(mi, bw_log > 0, bh_log > 0));
+                    push(take(map.offset((inter_list(CasualInter, block_size_id_y) + class) as isize), 1));
                 }
                 if let Some(pc) = pc.as_deref_mut() {
                     perf_inter_count(pc, td, section, false, 4 << bw_log, 4 << bh_log, 1, mi, is_luma_warp);
@@ -1105,7 +1135,11 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                     } else {
                         (CompoundAvrg, AV1_PERF_INTER_COMP_AVG)
                     };
-                    let type_index = (list_type - 1) * SIZES + block_size_id_uv;
+                    let mut type_index = inter_list(list_type, 0) + block_size_id_uv;
+                    if list_type == CompoundAvrg {
+                        type_index = inter_list(CompoundAvrg, block_size_id_uv)
+                            + motion_classes(mi, false, plane_bw > 0, plane_bh > 0);
+                    }
                     push(take(map.offset(type_index as isize), 2));
                     if let Some(pc) = pc.as_deref_mut() {
                         perf_inter_count(pc, td, section, true, 4 << plane_bw, 4 << plane_bh, 2, mi, is_warp_compound);
@@ -1115,7 +1149,8 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                     if is_chroma_warp {
                         push(take(tile.gen_block_map_wrp.offset(block_size_id_uv as isize), 2));
                     } else {
-                        push(take(map.offset(block_size_id_uv as isize), 2));
+                        let class = motion_class(mi.mv[0].as_int, sharp_filters(mi, plane_bw > 0, plane_bh > 0));
+                        push(take(map.offset((inter_list(CasualInter, block_size_id_uv) + class) as isize), 2));
                     }
                     if let Some(pc) = pc.as_deref_mut() {
                         perf_inter_count(pc, td, section, true, 4 << plane_bw, 4 << plane_bh, 1, mi, is_chroma_warp);
@@ -1148,7 +1183,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                         let above_mi = neighbour(-1, above);
                         if above_mi.ref_frame[0] > INTRA {
                             count += 1;
-                            let type_index_y = (ObmcAbove - 1) * SIZES + ((w << 2) | h);
+                            let type_index_y = inter_list(ObmcAbove, 0) + ((w << 2) | h);
                             push(take(map.offset(type_index_y as isize), 1));
                             if let Some(pc) = pc.as_deref_mut() {
                                 perf_inter_count(
@@ -1164,7 +1199,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                 );
                             }
                             if obmc_chroma {
-                                let type_index_uv = (ObmcAbove - 1) * SIZES + (((w - 1) << 2) | huv);
+                                let type_index_uv = inter_list(ObmcAbove, 0) + (((w - 1) << 2) | huv);
                                 push(take(map.offset(type_index_uv as isize), 2));
                                 if let Some(pc) = pc.as_deref_mut() {
                                     perf_inter_count(
@@ -1206,8 +1241,8 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                         if left_mi.ref_frame[0] > INTRA {
                             count += 1;
 
-                            let type_index_y = (ObmcLeft - 1) * SIZES + ((h << 2) | w);
-                            let type_index_uv = (ObmcLeft - 1) * SIZES + (((h - 1) << 2) | wuv);
+                            let type_index_y = inter_list(ObmcLeft, 0) + ((h << 2) | w);
+                            let type_index_uv = inter_list(ObmcLeft, 0) + (((h - 1) << 2) | wuv);
                             push(take(map.offset(type_index_y as isize), 1));
                             push(take(map.offset(type_index_uv as isize), 2));
                             if let Some(pc) = pc.as_deref_mut() {

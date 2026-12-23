@@ -738,10 +738,40 @@ pub const FrameThreadDataCount: c_int = 4;
 pub const FrameThreadDataDefault: c_int = 2;
 pub const HostRW: c_int = 2;
 pub const ImagePoolSize: c_int = 16;
-pub const Inter2x2ArrOffset: c_int = 216;
-pub const InterCountsAll: c_int = 219;
+pub const Inter2x2ArrOffset: c_int = inter_list(ObmcLeft + 1, 0);
+pub const InterCountsAll: c_int = Inter2x2ArrOffset + 3;
+/// The lists of a block size of the shaders for one reference ([`CasualInter`]) and of those for two ([`CompoundAvrg`]): one for
+/// every way the blocks move ([`motion_class`], [`motion_class_pair`]), one behind the other, so that a dispatch runs over all of a
+/// size, and a group of 64 threads has blocks of one kind. What a thread has to do depends on it, and a group does what any
+/// of its threads has to.
+pub const SingleClasses: c_int = 8;
+pub const PairClasses: c_int = 32;
+
+/// The first list of a type of inter blocks (`gen_pred_blocks.hlsl` has the same function) and a size.
+pub const fn inter_list(list_type: c_int, size: c_int) -> c_int {
+    match list_type {
+        CasualInter => size * SingleClasses,
+        CompoundAvrg => InterSizesAllCommon * SingleClasses + size * PairClasses,
+        _ => InterSizesAllCommon * (SingleClasses + PairClasses + list_type - CompoundDiff) + size,
+    }
+}
+
+/// How a block moves against one reference: bit 0 with a fraction of a sample to the side, bit 1 up or down, bit 2 with a
+/// filter of eight taps in such a direction. `mv` in 1/16 samples of the plane, `sharp` for the filter to the side and the other.
+#[inline(always)]
+pub fn motion_class(mv: u32, sharp: [bool; 2]) -> c_int {
+    let side = mv >> 16 & 15 != 0;
+    let down = mv & 15 != 0;
+    c_int::from(side) | c_int::from(down) << 1 | c_int::from((side && sharp[0]) || (down && sharp[1])) << 2
+}
+
+/// The class of a block with two references from those of its references.
+#[inline(always)]
+pub fn motion_class_pair(a: c_int, b: c_int) -> c_int {
+    (a & 3) * 4 + (b & 3) + (((a | b) & 4) << 2)
+}
 pub const InterSizesAllCommon: c_int = 24;
-pub const IntraBlockOffset: c_int = 264;
+pub const IntraBlockOffset: c_int = InterCountsAll + ReconstructBlockSizes + IntraSizes;
 pub const IntraSizes: c_int = 9;
 pub const IntraTypeCount: c_int = 10;
 pub const MemoryTypeCount: c_int = 6;
@@ -750,7 +780,7 @@ pub const ObmcLeft: c_int = 9;
 pub const OutputCbSize: c_int = 32768;
 pub const OutputThreadDataCount: c_int = 2;
 pub const ReadBack: c_int = 3;
-pub const ReconBlockOffset: c_int = 219;
+pub const ReconBlockOffset: c_int = InterCountsAll;
 pub const ReconstructBlockSizes: c_int = 36;
 pub const RefFrameBufferCount: c_int = 12;
 pub const RefFrameBufferCountSharedBack: c_int = 10;

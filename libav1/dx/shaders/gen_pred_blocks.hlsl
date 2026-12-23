@@ -57,9 +57,13 @@ WarpedMotionParams local_warp_params(int4 mat0, int2 mat1, int2 angles) {
 #define Inter2x2Comp 11
 #define Inter2x2CompP2 12
 #define InterSizesAllCommon 24
-#define Inter2x2ArrOffset 216
+// Lists of a block size for one reference (CasualInter) and for two (CompoundAvrg): one for every way the
+// blocks move (motion_class), as crates/rav1g/src/host/types.rs has it.
+#define SingleClasses 8
+#define PairClasses 32
+#define Inter2x2ArrOffset (InterSizesAllCommon * (SingleClasses + PairClasses + 7))
 #define Inter2x2Count 3
-#define InterCountsAll 219
+#define InterCountsAll (Inter2x2ArrOffset + 3)
 
 #define CompoundTypeAvrg 0
 #define CompoundTypeMasked 1
@@ -69,8 +73,8 @@ WarpedMotionParams local_warp_params(int4 mat0, int2 mat1, int2 angles) {
 #define IntraSizes 9
 #define ReconstructBlockSizes 36
 #define IntraTypeCount 10
-#define IntraBlockOffset 264
-#define ReconBlockOffset 219
+#define IntraBlockOffset (InterCountsAll + ReconstructBlockSizes + IntraSizes)
+#define ReconBlockOffset InterCountsAll
 
 #define DC_PRED 0
 #define V_PRED 1
@@ -248,6 +252,26 @@ uint get_mi_index(ByteAddressBuffer grid, int index, uint base) {
 
 #define STORE_PRED(buffer, method, address, value) buffer.method(address, value)
 
+int inter_list(int type, int size) {
+  if (type == CasualInter) return size * SingleClasses;
+  if (type == CompoundAvrg) return InterSizesAllCommon * SingleClasses + size * PairClasses;
+  return InterSizesAllCommon * (SingleClasses + PairClasses + type - CompoundDiff) + size;
+}
+
+// How a block moves against one reference: bit 0 with a fraction of a sample to the side, bit 1 up or down, bit 2
+// with a filter of eight taps in such a direction (InterFilterLut: 5).
+int motion_class(int mv, uint filter_type_h, uint filter_type_v) {
+  const bool side = ((mv >> 16) & 15) != 0;
+  const bool down = (mv & 15) != 0;
+  const bool eight = (side && filter_type_h == 5) || (down && filter_type_v == 5);
+  return (side ? 1 : 0) | (down ? 2 : 0) | (eight ? 4 : 0);
+}
+int motion_class_pair(uint4 block, uint filter_type_h, uint filter_type_v) {
+  const int a = motion_class(block.z, filter_type_h, filter_type_v);
+  const int b = motion_class(block.w, filter_type_h, filter_type_v);
+  return (a & 3) * 4 + (b & 3) + (((a | b) & 4) << 2);
+}
+
 int next_cpu_block(int list, inout int index_addr) {
   int number = blocks_indexes.Load(index_addr);
   index_addr += 4;
@@ -342,7 +366,8 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
       block.w = (mi.mv[1] << 1) & 0xfffeffff;
 
       const int pass_type = is_warp_compound ? 5 : ((0x3422 >> (comp_type * 4)) & 15);
-      int pass_type_index = (pass_type - 1) * InterSizesAllCommon + block_size_id_y;
+      int pass_type_index = inter_list(pass_type, block_size_id_y);
+      if (pass_type == CompoundAvrg) pass_type_index += motion_class_pair(block, filter_type_h, filter_type_v);
 
       int dst_ptr = NEXT_PRED(Main, pass_type_index, 1);
       STORE_PRED(pred_blocks, Store4, dst_ptr * 16, block);
@@ -377,7 +402,8 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
         block.z = (mi.mv[0] << 1) & 0xfffeffff;
         block.w = 0;
 
-        int dst_ptr = NEXT_PRED(Main, block_size_id_y, 1);
+        const int list = inter_list(CasualInter, block_size_id_y) + motion_class(block.z, filter_type_h, filter_type_v);
+        int dst_ptr = NEXT_PRED(Main, list, 1);
         STORE_PRED(pred_blocks, Store4, dst_ptr * 16, block);
       }
     }
@@ -517,7 +543,8 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
           block.w = mi.mv[1];
           const int pass_type =
               is_warp_compound ? (comp_type == COMPOUND_DIFFWTD ? 7 : 5) : ((0x6422 >> (comp_type * 4)) & 15);
-          int pass_type_index = (pass_type - 1) * InterSizesAllCommon + block_size_id_uv;
+          int pass_type_index = inter_list(pass_type, block_size_id_uv);
+          if (pass_type == CompoundAvrg) pass_type_index += motion_class_pair(block, filter_type_h, filter_type_v);
           int dst_ptr = NEXT_PRED(Main, pass_type_index, 2);
           dst_ptr *= 16;
           STORE_PRED(pred_blocks, Store4, dst_ptr, block);
@@ -560,7 +587,9 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
             block.z = mi.mv[0];
             block.w = 0;
 
-            int dst_ptr = NEXT_PRED(Main, block_size_id_uv, 2);
+            const int list =
+                inter_list(CasualInter, block_size_id_uv) + motion_class(block.z, filter_type_h, filter_type_v);
+            int dst_ptr = NEXT_PRED(Main, list, 2);
             dst_ptr *= 16;
             STORE_PRED(pred_blocks, Store4, dst_ptr, block);
             dst_ptr += 16;
@@ -602,7 +631,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
           block.z = (buffer_mi[mi_addr_above].mv[0] << 1) & 0xfffeffff;
           block.w = 0;
 
-          int type_index = (ObmcAbove - 1) * InterSizesAllCommon + ((w << 2) | h);  // InterBlockSizeIndexLUT[w][h];
+          int type_index = inter_list(ObmcAbove, 0) + ((w << 2) | h);  // InterBlockSizeIndexLUT[w][h];
           int dst_ptr = NEXT_PRED(Main, type_index, 1);
           STORE_PRED(pred_blocks, Store4, dst_ptr * 16, block);
 
@@ -614,7 +643,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                       (((0x84210 >> (h * 4)) & 15) << 17);
             block.z = buffer_mi[mi_addr_above].mv[0];
 
-            type_index = (ObmcAbove - 1) * InterSizesAllCommon + (((w - 1) << 2) | huv);
+            type_index = inter_list(ObmcAbove, 0) + (((w - 1) << 2) | huv);
             dst_ptr = NEXT_PRED(Main, type_index, 2);
             dst_ptr *= 16;
             STORE_PRED(pred_blocks, Store4, dst_ptr, block);
@@ -658,7 +687,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
           block.z = (buffer_mi[mi_addr_left].mv[0] << 1) & 0xfffeffff;
           block.w = 0;
 
-          int type_index = (ObmcLeft - 1) * InterSizesAllCommon + ((h << 2) | w);  // InterBlockSizeIndexLUT[w][h];
+          int type_index = inter_list(ObmcLeft, 0) + ((h << 2) | w);  // InterBlockSizeIndexLUT[w][h];
           int dst_ptr = NEXT_PRED(Main, type_index, 1);
           STORE_PRED(pred_blocks, Store4, dst_ptr * 16, block);
           filter_type_h = (InterFilterLut >> ((MI_FILTER_H(filters) << 2) + ((wuv > 0) << 4))) & 7;
@@ -668,7 +697,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
                     (((0x84210 >> (w * 4)) & 15) << 17);
           block.z = buffer_mi[mi_addr_left].mv[0];
 
-          type_index = (ObmcLeft - 1) * InterSizesAllCommon + (((h - 1) << 2) | wuv);
+          type_index = inter_list(ObmcLeft, 0) + (((h - 1) << 2) | wuv);
           dst_ptr = NEXT_PRED(Main, type_index, 2);
           dst_ptr *= 16;
           STORE_PRED(pred_blocks, Store4, dst_ptr, block);
