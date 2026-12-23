@@ -1834,6 +1834,7 @@ impl Rav1dRefmvsDSPContext {
                 return self;
             }
 
+            self.load_tmvs = load_tmvs::decl_fn!(fn rav1g_dav1d_load_tmvs_avx2);
             self.save_tmvs = save_tmvs::decl_fn!(fn rav1g_dav1d_save_tmvs_avx2);
             self.splat_mv = splat_mv::decl_fn!(fn rav1g_dav1d_splat_mv_avx2);
 
@@ -1895,5 +1896,145 @@ impl Rav1dRefmvsDSPContext {
 impl Default for Rav1dRefmvsDSPContext {
     fn default() -> Self {
         Self::default()
+    }
+}
+
+/// rav1g: the assembly of [`load_tmvs`] against its Rust version.
+#[cfg(all(test, feature = "asm", target_arch = "x86_64"))]
+mod load_tmvs_tests {
+    use std::iter;
+
+    use super::*;
+
+    /// xorshift64*: the same numbers on every machine.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: i32) -> i32 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            ((self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) % end as u64) as i32
+        }
+
+        /// From `low` to `high`, both of them included.
+        fn between(&mut self, low: i32, high: i32) -> i32 {
+            low + self.below(high - low + 1)
+        }
+    }
+
+    /// The motion vectors a frame saves: single ones and runs of the same, short ones that end near the block
+    /// and ones up to the longest there are (4095, `save_tmvs_rust`).
+    fn saved_mvs(random: &mut Random, len: usize) -> Vec<RefMvsTemporalBlock> {
+        let mut blocks = Vec::with_capacity(len + 40);
+        while blocks.len() < len {
+            let longest = [40, 600, 4095][random.below(3) as usize];
+            let block = RefMvsTemporalBlock {
+                mv: Mv {
+                    y: random.between(-longest, longest) as i16,
+                    x: random.between(-longest, longest) as i16,
+                }
+                .into_unaligned(),
+                r#ref: random.below(8) as i8,
+            };
+            let run = [1, 1, 8, 40][random.below(4) as usize];
+            blocks.extend(iter::repeat_n(block, random.between(1, run) as usize));
+        }
+        blocks.truncate(len);
+        blocks
+    }
+
+    #[test]
+    fn the_assembly_projects_as_the_rust_version_does() {
+        let sse4 = CpuFlags::SSE2 | CpuFlags::SSSE3 | CpuFlags::SSE41;
+        let avx2 = sse4 | CpuFlags::AVX2;
+        let here = CpuFlags::run_time_detect();
+        let rust = Rav1dRefmvsDSPContext::new(CpuFlags::empty());
+        let mut random = Random(0x1222);
+        let mut projected = 0;
+        for case in 0..4000 {
+            // In units of 8x8 samples: the frame, and one superblock row of a tile of it. A tile begins at a
+            // superblock; the assembly takes any column.
+            let (iw8, ih8) = (random.between(1, 100), random.between(1, 40));
+            let stride = (iw8 + 15) & !15;
+            let any_column = if random.below(4) == 0 { 0 } else { 7 };
+            let col_start8 = random.below(iw8) & !any_column;
+            let col_end8 = random.between(col_start8 + 1, iw8);
+            let row_start8 = random.below(ih8) & !7;
+            let row_end8 = row_start8 + [8, 16 - (row_start8 & 15)][random.below(2) as usize];
+            let tile_row = random.below(3);
+
+            let mut refs = [0, 1, 2, 3, 4, 5, 6];
+            for i in 0..3 {
+                refs.swap(i, random.between(i as i32, 6) as usize);
+            }
+            let mut rf = RefMvsFrame {
+                iw8,
+                ih8,
+                n_mfmvs: random.below(4),
+                mfmv_ref: [refs[0], refs[1], refs[2]],
+                rp_stride: stride as u32,
+                n_tile_threads: [1, 4][random.below(2) as usize],
+                ..Default::default()
+            };
+            for n in 0..3 {
+                rf.mfmv_ref2cur[n] = if random.below(10) == 0 {
+                    i32::MIN
+                } else {
+                    random.between(-31, 31)
+                };
+                rf.mfmv_ref2ref[n] = array_of(|| random.below(4).signum() * random.between(1, 31));
+            }
+            let rows = ((ih8 + 15) & !15) as usize;
+            let rp_ref: [_; 7] = array_of(|| {
+                Some(
+                    saved_mvs(&mut random, stride as usize * rows)
+                        .into_iter()
+                        .collect(),
+                )
+            });
+            let before = saved_mvs(&mut random, 3 * 16 * stride as usize);
+
+            let mut project = |version: &Rav1dRefmvsDSPContext| {
+                rf.rp_proj = Default::default();
+                rf.rp_proj.resize(before.len(), Default::default());
+                rf.rp_proj.index_mut(..).copy_from_slice(&before);
+                version.load_tmvs.call(
+                    &rf, &None, &rp_ref, tile_row, col_start8, col_end8, row_start8, row_end8,
+                );
+                let mut after = rf.rp_proj.index(..).to_vec();
+                for block in &mut after {
+                    // Nothing reads the reference of a place without a vector.
+                    if block.mv.into_aligned().is_invalid() {
+                        block.r#ref = 0;
+                    }
+                }
+                after
+            };
+            let wanted = project(&rust);
+            projected += wanted
+                .iter()
+                .zip(&before)
+                .filter(|(after, before)| after != before)
+                .count();
+            for (name, flags) in [("SSE4.1", sse4), ("AVX2", avx2)] {
+                if here.contains(flags) {
+                    let got = project(&Rav1dRefmvsDSPContext::new(flags));
+                    let first = got.iter().zip(&wanted).position(|(a, b)| a != b);
+                    assert_eq!(
+                        first, None,
+                        "{name}, case {case}: the first place that differs"
+                    );
+                }
+            }
+        }
+        assert!(
+            projected > 100_000,
+            "{projected} places changed: the cases project next to nothing"
+        );
+    }
+
+    fn array_of<T, const N: usize>(mut make: impl FnMut() -> T) -> [T; N] {
+        std::array::from_fn(|_| make())
     }
 }

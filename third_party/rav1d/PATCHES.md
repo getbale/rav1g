@@ -167,6 +167,15 @@ changes.
 | `f8ab763d` (master) | `src/obu.rs` | A frame wider or higher than the sequence header's `max_frame_width_minus_1 + 1` or `max_frame_height_minus_1 + 1` is an error of its frame header, both for a coded size (`frame_size_override_flag`, AV1 5.9.5) and for a size taken from a reference (`found_ref`, 5.9.7): a requirement of conformance (6.8.4). |
 | `028ea64c` (1.5.5) | `src/refmvs.rs` | The temporal candidates of `rav1d_refmvs_find` (AV1 7.10.2.5, 7.10.2.6): a run of identical records of the projected motion field is one call of `add_temporal_candidate` with the weight of the run (2 per record) instead of one call per record. The stack, its order, its count and the contexts are the same; the comment at the loop has the argument. |
 
+## From Deckard
+
+The Deckard patch series for dav1d 1.5.5 (`patches/dav1d` of https://github.com/timsoret/deckard-ffmpeg) is
+under dav1d's licence, BSD-2-Clause.
+
+| Patch | File | What |
+| --- | --- | --- |
+| `0007-x86-refmvs-load-tmvs-avx2` | `src/x86/refmvs.asm`, `src/refmvs.rs` | `load_tmvs` for AVX2 (AV1 7.9.2, 7.9.3), where dav1d has SSE4.1. Adapted to the 32-bit distances of this copy (`mfmv_ref2cur`, `mfmv_ref2ref`). The test in `refmvs.rs` holds both assembly versions against the Rust one. |
+
 ## Added
 
 - `src/parse_stats.rs`: the times of each frame of the frame-parallel parse, for `rav1g-parse-check -time

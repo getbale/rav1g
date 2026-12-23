@@ -55,7 +55,20 @@ splat_mv_shuf: db  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,  0,  1,  2,  3
                db  4,  5,  6,  7,  8,  9, 10, 11,  0,  1,  2,  3,  4,  5,  6,  7
                db  8,  9, 10, 11,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11
                db  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,  0,  1,  2,  3
+inv_mv_pat:    times 32 db 0x00, 0x80, 0x00, 0x80, 0x00
+shuf_y_012:    times 2 db -1, -1,  0,  1, -1, -1,  5,  6, -1, -1, 10, 11, -1, -1, -1, -1
+shuf_y_3:      times 2 db -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 11, 12
+shuf_x_012:    times 2 db -1, -1,  2,  3, -1, -1,  7,  8, -1, -1, 12, 13, -1, -1, -1, -1
+shuf_x_3:      times 2 db -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 13, 14
+shuf_r_012:    times 2 db  4, -1, -1, -1,  9, -1, -1, -1, 14, -1, -1, -1, -1, -1, -1, -1
+shuf_r_3:      times 2 db -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 15, -1, -1, -1
+pd_ramp8:      dd 0, 1, 2, 3, 4, 5, 6, 7
+pd_8:          times 8 dd 8
+pd_15:         times 8 dd 15
+pd_8192:       dd 8192
+pd_1032191:    dd 1032191
 %endif
+ALIGN 64
 save_pack0:    db  0,  1,  2,  3,  4,  0,  1,  2,  3,  4,  0,  1,  2,  3,  4,  0
                db  1,  2,  3,  4,  0,  1,  2,  3,  4,  0,  1,  2,  3,  4,  0,  1
 save_pack1:    db  2,  3,  4,  0,  1,  2,  3,  4,  0,  1,  2,  3,  4,  0,  1,  2
@@ -579,6 +592,484 @@ cglobal load_tmvs, 6, 15, 4, -0x50, rf, tridx, xstart, xend, ystart, yend, \
     jmp .next_y
 
 INIT_YMM avx2
+; refmvs_frame *rf, int tile_row_idx,
+; int col_start8, int col_end8, int row_start8, int row_end8
+cglobal load_tmvs, 6, 15, 16, -0xe0, rf, tridx, xstart, xend, ystart, yend
+%define base r4-shuf_y_012
+    xor           r14d, r14d
+    cmp dword [rfq+rf.n_tile_threads], 1
+    mov           r13d, [rfq+rf.ih8]
+    mov           r12d, [rfq+rf.iw8]
+    mov         tridxd, tridxd
+    mov        xstartd, xstartd
+    mov          xendd, xendd
+    mov        ystartd, ystartd
+    mov          yendd, yendd
+    cmove       tridxd, r14d
+    lea           r10d, [xstartq-8]          ; xstarti
+    lea           r11d, [xendq+8]            ; xendi
+    cmp           r13d, yendd
+    cmovs        yendd, r13d                 ; yend = min(yend, ih8)
+    test          r10d, r10d
+    cmovs         r10d, r14d                 ; xstarti = max(xstart-8, 0)
+    cmp           r12d, r11d
+    cmovs         r11d, r12d                 ; xendi = min(xend+8, iw8)
+    mov     [rsp+0x80], rfq
+    mov     [rsp+0xa8], xstartd
+    mov     [rsp+0xac], xendd
+    mov     [rsp+0xb0], r10d                 ; xstarti
+    mov     [rsp+0xb4], r11d                 ; xendi
+    lea           r12d, [r11q-8]
+    mov     [rsp+0xd4], r12d                 ; xend_m8 = xendi - 8
+    mov     [rsp+0xb8], ystartd
+    mov     [rsp+0xbc], yendd
+    mov            r6d, [rfq+rf.n_mfmvs]
+    mov     [rsp+0xc0], r6d
+    mov             r6, [rfq+rf.rp_stride]   ; stride
+    mov             r7, [rfq+rf.rp_proj]     ; rp_proj
+    mov     [rsp+0x90], r6
+    lea             r8, [r6*5]               ; stride5
+    mov     [rsp+0x98], r8
+    mov             r9, r6
+    shl             r9, 4
+    imul            r9, tridxq               ; 16 * tridx * stride
+    lea            r10, [r9*5]
+    add            r10, r7                   ; rp_proj_base
+    mov     [rsp+0x88], r10
+    mov           r11d, ystartd
+    and           r11d, 15
+    imul           r11, r6                   ; (ystart & 15) * stride
+    add            r11, xstartq
+    lea            r11, [r11*5]
+    add            r11, r10                  ; dst
+    mov           r12d, xendd
+    sub           r12d, xstartd              ; w_blocks
+    mov           r13d, yendd
+    sub           r13d, ystartd              ; h
+    lea             r4, [shuf_y_012]
+    test          r13d, r13d
+    jle .init_done
+    test          r12d, r12d
+    jle .init_done
+    mova            m0, [base+inv_mv_pat+  0]
+    mova            m1, [base+inv_mv_pat+ 32]
+    mova            m2, [base+inv_mv_pat+ 64]
+    mova            m3, [base+inv_mv_pat+ 96]
+    mova            m4, [base+inv_mv_pat+128]
+.init_row:
+    mov             r7, r11                  ; p
+    mov            r9d, r12d                 ; rem
+.init_32:
+    cmp            r9d, 32
+    jl .init_6
+    movu      [r7+  0], m0
+    movu      [r7+ 32], m1
+    movu      [r7+ 64], m2
+    movu      [r7+ 96], m3
+    movu      [r7+128], m4
+    add             r7, 160
+    sub            r9d, 32
+    jmp .init_32
+.init_6:
+    cmp            r9d, 7
+    jl .init_3
+    movu        [r7+0], m0
+    add             r7, 30
+    sub            r9d, 6
+    jmp .init_6
+.init_3:
+    cmp            r9d, 4
+    jl .init_1
+    movu        [r7+0], xm0
+    add             r7, 15
+    sub            r9d, 3
+.init_1:
+    test           r9d, r9d
+    jz .init_next_row
+.init_1_loop:
+    mov dword   [r7+0], 0x80008000
+    add             r7, 5
+    dec            r9d
+    jnz .init_1_loop
+.init_next_row:
+    add            r11, r8                   ; dst += stride5
+    dec           r13d
+    jg .init_row
+.init_done:
+    cmp dword [rsp+0xc0], 0                  ; n_mfmvs == 0?
+    jz .ret
+    vpbroadcastd   m13, [rsp+0x90]           ; stride (low 32 bits)
+    vpbroadcastd   m12, [base+pd_8192]
+    vpbroadcastd   m11, [base+pd_1032191]
+    mov            r0d, [rsp+0xb8]           ; ystart
+    imul            r0, [rsp+0x98]           ; ystart * stride5
+    mov     [rsp+0xa0], r0
+    mov dword [rsp+0xc4], 0                  ; n = 0
+.nloop:
+    mov            r0d, [rsp+0xc4]           ; n
+    mov             r1, [rsp+0x80]           ; rf
+    mov            r2d, [r1+rf.mfmv_ref2cur+r0*4]
+    cmp            r2d, 0x80000000           ; no projection
+    je .next_n
+    movzx          r3d, byte [r1+rf.mfmv_ref+r0] ; ref
+    mov            r5d, r2d
+    neg            r5d
+    cmp            r3d, 4
+    cmovl          r2d, r5d                  ; signed_ref2cur
+    imul           r5d, r0d, 7
+    lea             r6, [r1+rf.mfmv_ref2ref+r5*4]
+    mov dword [rsp+0x40], 0
+    mov dword [rsp+0x60], 0
+%assign k 1
+%rep 7
+    mov            r7d, [r6+(k-1)*4]
+    mov dword [rsp+0x40+k*4], r7d
+    movzx          r8d, word [base+mv_proj+r7*2]
+    imul           r8d, r2d
+    mov dword [rsp+0x60+k*4], r8d
+%assign k k+1
+%endrep
+    movu           m14, [rsp+0x40]           ; r2r_lut[0..7]
+    movu           m15, [rsp+0x60]           ; frac_lut[0..7]
+    mov             r7, [r1+rf.rp_ref]
+    mov            r13, [r7+r3*8]            ; rp_ref[ref]
+    add            r13, [rsp+0xa0]           ; src = rp_ref[ref] + ystart*stride5
+    mov            r0d, [rsp+0xb8]           ; y = ystart
+    cmp            r0d, [rsp+0xbc]
+    jge .next_n
+    mov           r11d, [rsp+0xb4]           ; xendi
+    mov           r12d, [rsp+0xd4]           ; xend_m8 = xendi - 8
+.yloop:
+    mov     [rsp+0xc8], r0d                  ; y
+    vpbroadcastd   m10, [rsp+0xc8]           ; m_y_cur
+    mov            r1d, r0d
+    and            r1d, ~7                   ; y_sb_align
+    mov            r2d, [rsp+0xb8]           ; ystart
+    cmp            r2d, r1d
+    cmovs          r2d, r1d
+    mov     [rsp+0xcc], r2d                  ; y_proj_start
+    dec            r2d
+    movd           xm9, r2d
+    vpbroadcastd    m9, xm9                  ; y_proj_start - 1
+    add            r1d, 8
+    mov            r2d, [rsp+0xbc]           ; yend
+    cmp            r2d, r1d
+    cmovs          r1d, r2d
+    mov     [rsp+0xd0], r1d                  ; y_proj_end
+    vpbroadcastd    m8, [rsp+0xd0]           ; y_proj_end
+    mov            r1d, [rsp+0xb0]           ; x = xstarti
+    cmp            r1d, r11d
+    jge .next_y
+    lea             r0, [r1*5]
+    add             r0, r13                  ; rb = src + x*5
+    ; --- Prologue scalar blocks until (x & 7) == 0 ---
+    test           r1b, 7
+    jz .chunk8_init
+.prolog_loop:
+    movzx         r14d, byte [r0+4]
+    mov            r6d, [rsp+0x40+r14*4]
+    test           r6d, r6d
+    jz .prolog_next
+    mov            r5d, [r0]
+    mov            r7d, [rsp+0x60+r14*4]
+    movsx          r8d, r5w
+    imul           r8d, r7d
+    lea            r9d, [r8+1040383]
+    lea           r10d, [r8+8192]
+    test           r8d, r8d
+    cmovl         r10d, r9d
+    sar           r10d, 20
+    add           r10d, [rsp+0xc8]
+    cmp           r10d, [rsp+0xcc]
+    jl .prolog_next
+    cmp           r10d, [rsp+0xd0]
+    jge .prolog_next
+    mov            r8d, r5d
+    sar            r8d, 16
+    imul           r8d, r7d
+    lea            r9d, [r8+1040383]
+    lea            r7d, [r8+8192]
+    test           r8d, r8d
+    cmovl          r7d, r9d
+    sar            r7d, 20                   ; dx
+    add            r7d, r1d                  ; xpos
+    mov            r8d, r1d
+    and            r8d, ~7
+    lea            r9d, [r8-8]
+    cmp            r9d, [rsp+0xa8]
+    cmovl          r9d, [rsp+0xa8]
+    cmp            r7d, r9d
+    jl .prolog_next
+    add            r8d, 16
+    cmp            r8d, [rsp+0xac]
+    cmovg          r8d, [rsp+0xac]
+    cmp            r7d, r8d
+    jge .prolog_next
+    and           r10d, 15
+    imul           r10, [rsp+0x90]
+    add            r10, r7
+    lea            r10, [r10*5]
+    add            r10, [rsp+0x88]
+    mov       [r10+0], r5d
+    mov  byte [r10+4], r6b
+.prolog_next:
+    add             r0, 5
+    inc            r1d
+    cmp            r1d, r11d
+    jge .next_y
+    test           r1b, 7
+    jnz .prolog_loop
+
+    ; --- Main aligned 8-block superblock loop: (x & 7) == 0, x <= xendi - 8 ---
+.chunk8_init:
+    cmp            r1d, r12d
+    jg .epilog_check
+    movd           xm7, r1d
+    vpbroadcastd    m7, xm7
+    paddd           m7, [base+pd_ramp8]      ; {x, x+1, ..., x+7}
+.chunk8_loop:
+    ; Fast check: are all 8 blocks [r0..r0+39] identical?
+    movu            m0, [r0]
+    vpcmpeqb        m1, m0, [r0+5]
+    pmovmskb       r7d, m1
+    cmp            r7d, -1
+    jne .chunk8_mixed
+    mov            r7d, [r0+31]
+    cmp            r7d, [r0+36]
+    jne .chunk8_mixed
+    ; Uniform 8-block chunk!
+    movzx         r14d, byte [r0+4]          ; b_ref
+    mov            r6d, [rsp+0x40+r14*4]     ; ref2ref
+    test           r6d, r6d
+    jz .next_chunk8
+    mov            r5d, [r0]                 ; mv.n
+    mov            r7d, [rsp+0x60+r14*4]     ; signed_frac
+    movsx          r8d, r5w
+    imul           r8d, r7d
+    lea            r9d, [r8+1040383]
+    lea           r10d, [r8+8192]
+    test           r8d, r8d
+    cmovl         r10d, r9d
+    sar           r10d, 20                   ; dy
+    add           r10d, [rsp+0xc8]           ; ypos
+    cmp           r10d, [rsp+0xcc]
+    jl .next_chunk8
+    cmp           r10d, [rsp+0xd0]
+    jge .next_chunk8
+    mov            r8d, r5d
+    sar            r8d, 16
+    imul           r8d, r7d
+    lea            r9d, [r8+1040383]
+    lea            r7d, [r8+8192]
+    test           r8d, r8d
+    cmovl          r7d, r9d
+    sar            r7d, 20                   ; dx
+    lea            r8d, [r1-8]
+    cmp            r8d, [rsp+0xa8]
+    cmovl          r8d, [rsp+0xa8]
+    sub            r8d, r7d
+    cmp            r8d, r1d
+    cmovl          r8d, r1d
+    lea            r9d, [r1+16]
+    cmp            r9d, [rsp+0xac]
+    cmovg          r9d, [rsp+0xac]
+    sub            r9d, r7d
+    lea            r2d, [r1+8]
+    cmp            r9d, r2d
+    cmovg          r9d, r2d
+    sub            r9d, r8d
+    jle .next_chunk8
+    and           r10d, 15
+    imul           r10, [rsp+0x90]
+    add            r8d, r7d
+    add            r10, r8
+    lea            r10, [r10*5]
+    add            r10, [rsp+0x88]
+    cmp            r9d, 8
+    jne .u8_partial
+    movd           xm1, r5d
+    pinsrb         xm1, r6d, 4
+    vinserti128     m1, m1, xm1, 1
+    pshufb          m1, [base+save_pack0]
+    movu       [r10+ 0], m1
+    mov        [r10+30], r5d
+    mov   byte [r10+34], r6b
+    mov        [r10+35], r5d
+    mov   byte [r10+39], r6b
+    jmp .next_chunk8
+.u8_partial:
+    mov       [r10+0], r5d
+    mov  byte [r10+4], r6b
+    add           r10, 5
+    dec           r9d
+    jnz .u8_partial
+    jmp .next_chunk8
+
+.chunk8_mixed:
+    ; xm0 already holds [r0+0..15]!
+    vinserti128     m0, [r0+20], 1           ; blocks 0,1,2 | 4,5,6
+    movu           xm1, [r0+ 4]
+    vinserti128     m1, [r0+24], 1           ; blocks 1,2,3 | 5,6,7
+    pshufb          m2, m0, [base+shuf_r_012]
+    pshufb          m3, m1, [base+shuf_r_3]
+    por             m2, m3                   ; m2 = b_ref[0..7] (uint32 in 0..7)
+    vpermd          m6, m2, m14              ; m6 = ref2ref[0..7]
+    vpermd          m5, m2, m15              ; m5 = signed_frac[0..7]
+    ; Extract mv.y -> m2 (8x int32)
+    pshufb          m2, m0, [base+shuf_y_012]
+    pshufb          m3, m1, [base+shuf_y_3]
+    por             m2, m3
+    psrad           m2, 16
+    ; Project dy -> ypos in m2
+    pmulld          m2, m5                   ; y = mv.y * signed_frac
+    psrad           m3, m2, 31
+    pand            m3, m11                  ; (y < 0) ? 1032191 : 0
+    paddd           m2, m12                  ; + 8192
+    paddd           m2, m3
+    psrad           m2, 20                   ; dy
+    paddd           m2, m10                  ; ypos = y + dy
+    ; Valid Y & ref2ref != 0 mask -> m4
+    pcmpgtd         m4, m2, m9               ; ypos >= y_proj_start
+    pcmpgtd         m3, m8, m2               ; ypos < y_proj_end
+    pand            m4, m3
+    pxor            m3, m3
+    pcmpeqd         m3, m6                   ; r2r == 0
+    pandn           m4, m3, m4               ; valid_y & (r2r != 0)
+    ptest           m4, m4
+    jz .next_chunk8
+    ; Extract mv.x -> m0 (8x int32)
+    pshufb          m0, [base+shuf_x_012]
+    pshufb          m1, [base+shuf_x_3]
+    por             m0, m1
+    psrad           m0, 16
+    ; Project dx -> xpos in m0
+    pmulld          m0, m5                   ; x = mv.x * signed_frac
+    psrad           m3, m0, 31
+    pand            m3, m11
+    paddd           m0, m12
+    paddd           m0, m3
+    psrad           m0, 20                   ; dx
+    paddd           m0, m7                   ; xpos = x_vec + dx
+    ; x_proj_start = max(x - 8, xstart), x_proj_end = min(x + 16, xend)
+    lea            r8d, [r1-8]
+    cmp            r8d, [rsp+0xa8]
+    cmovl          r8d, [rsp+0xa8]
+    dec            r8d
+    movd           xm3, r8d
+    vpbroadcastd    m3, xm3                  ; x_proj_start - 1
+    lea            r9d, [r1+16]
+    cmp            r9d, [rsp+0xac]
+    cmovg          r9d, [rsp+0xac]
+    movd           xm5, r9d
+    vpbroadcastd    m5, xm5                  ; x_proj_end
+    pcmpgtd         m3, m0, m3               ; xpos >= x_proj_start
+    pcmpgtd         m5, m0                   ; xpos < x_proj_end
+    pand            m4, m3
+    pand            m4, m5                   ; final_valid_mask
+    movmskps       r7d, m4
+    test           r7d, r7d
+    jz .next_chunk8
+    ; Compute 8 byte offsets: pos5 = ((ypos & 15) * stride + xpos) * 5, masked to 0 if invalid!
+    pand            m2, [base+pd_15]
+    pmulld          m2, m13
+    paddd           m2, m0
+    pslld           m3, m2, 2
+    paddd           m2, m3                   ; pos5[0..7]
+    pand            m2, m4                   ; invalid lanes -> pos5 = 0!
+    movu     [rsp+0x00], m2
+    movu     [rsp+0x20], m6
+    mov            r10, [rsp+0x88]           ; rp_proj_base
+    lea            r14, [rsp+0xd8]           ; 8-byte dummy scratch slot
+%assign k 0
+%rep 8
+    mov            r2d, [rsp+0x00+k*4]       ; pos5 (0 if invalid)
+    mov             r8, r14                  ; default = dummy slot
+    test           r7d, (1 << k)
+    cmovnz          r8, r10                  ; valid ? rp_proj_base : dummy
+    mov            r5d, [r0+k*5]
+    mov            r6b, [rsp+0x20+k*4]
+    mov       [r8+r2+0], r5d
+    mov  byte [r8+r2+4], r6b
+%assign k k+1
+%endrep
+.next_chunk8:
+    add             r0, 40
+    add            r1d, 8
+    paddd           m7, [base+pd_8]
+    cmp            r1d, r12d
+    jle .chunk8_loop
+
+    ; --- Epilogue scalar blocks: x < xendi ---
+.epilog_check:
+    cmp            r1d, r11d
+    jge .next_y
+.epilog_loop:
+    movzx         r14d, byte [r0+4]
+    mov            r6d, [rsp+0x40+r14*4]
+    test           r6d, r6d
+    jz .epilog_next
+    mov            r5d, [r0]
+    mov            r7d, [rsp+0x60+r14*4]
+    movsx          r8d, r5w
+    imul           r8d, r7d
+    lea            r9d, [r8+1040383]
+    lea           r10d, [r8+8192]
+    test           r8d, r8d
+    cmovl         r10d, r9d
+    sar           r10d, 20
+    add           r10d, [rsp+0xc8]
+    cmp           r10d, [rsp+0xcc]
+    jl .epilog_next
+    cmp           r10d, [rsp+0xd0]
+    jge .epilog_next
+    mov            r8d, r5d
+    sar            r8d, 16
+    imul           r8d, r7d
+    lea            r9d, [r8+1040383]
+    lea            r7d, [r8+8192]
+    test           r8d, r8d
+    cmovl          r7d, r9d
+    sar            r7d, 20
+    add            r7d, r1d
+    mov            r8d, r1d
+    and            r8d, ~7
+    lea            r9d, [r8-8]
+    cmp            r9d, [rsp+0xa8]
+    cmovl          r9d, [rsp+0xa8]
+    cmp            r7d, r9d
+    jl .epilog_next
+    add            r8d, 16
+    cmp            r8d, [rsp+0xac]
+    cmovg          r8d, [rsp+0xac]
+    cmp            r7d, r8d
+    jge .epilog_next
+    and           r10d, 15
+    imul           r10, [rsp+0x90]
+    add            r10, r7
+    lea            r10, [r10*5]
+    add            r10, [rsp+0x88]
+    mov       [r10+0], r5d
+    mov  byte [r10+4], r6b
+.epilog_next:
+    add             r0, 5
+    inc            r1d
+    cmp            r1d, r11d
+    jl .epilog_loop
+.next_y:
+    add            r13, [rsp+0x98]           ; src += stride5
+    mov            r0d, [rsp+0xc8]           ; y
+    inc            r0d
+    cmp            r0d, [rsp+0xbc]           ; yend
+    jl .yloop
+.next_n:
+    mov            r0d, [rsp+0xc4]           ; n
+    inc            r0d
+    mov     [rsp+0xc4], r0d
+    cmp            r0d, [rsp+0xc0]           ; n_mfmvs
+    jl .nloop
+.ret:
+    RET
+
 ; refmvs_temporal_block *rp, ptrdiff_t stride,
 ; refmvs_block **rr, uint8_t *ref_sign,
 ; int col_end8, int row_end8, int col_start8, int row_start8
