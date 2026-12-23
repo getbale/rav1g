@@ -258,6 +258,8 @@ pub struct av1_frame_thread_data {
     pub loop_rest_types: *mut GpuBufferObject,
     pub loop_rest_wiener: *mut GpuBufferObject,
     pub cdef_indexes: *mut GpuBufferObject,
+    /// The skip flag of every 8x8 block, only for a stage dump: null until the slot has a frame that is dumped
+    /// (`postfilter::cdef_skips_for_dump`).
     pub cdef_skips: *mut GpuBufferObject,
     /// Packed 32-bit active masks per 64x32 CDEF v3 group (`cdef_lists_v2.hlsl`, `cdef_filter_v3.hlsl`).
     pub cdef_masks: *mut GpuBufferObject,
@@ -586,7 +588,7 @@ pub struct Av1Core {
     pub device_bytes: usize,
     /// The switches of that parser (`aom_codec_dec_cfg_t::parser_options`).
     pub parser_options: c_int,
-    /// The two lists CDEF reads (`cdef_indexes` and `cdef_skips` of every slot) are written by a pass of
+    /// The two lists CDEF reads (`cdef_indexes` and `cdef_masks` of every slot) are written by a pass of
     /// the frame's command list (`cdef_lists.hlsl`) and not by the thread that records it
     /// (`AV1_PARSER_OPTION_GPU_CDEF_LISTS`): the two are then buffers a command list may write.
     pub gpu_cdef_lists: c_int,

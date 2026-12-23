@@ -15,7 +15,7 @@ use std::ffi::{c_int, c_void};
 use super::core::{
     alloc_constants, buffer, commands, perf_gpu_mark, pipeline, stage_dump_active, stage_dump_data, stage_dump_fb,
 };
-use super::types::{Av1Core, av1_stage_dump_region};
+use super::types::{Av1Core, DeviceUpload, HostRW, av1_frame_thread_data, av1_stage_dump_region};
 use crate::gpu::d3d12::{com_ref, wrapped_ref};
 use crate::gpu::{BufferState, Device, PlaneViews};
 use crate::sys::{
@@ -188,14 +188,39 @@ const _: () = {
     assert!(size_of::<crate::sys::MiGridEntry>() == 4);
 };
 
-/// Whether the frame needs the full skip table (`cdef_lists.hlsl`): only a stage dump of `cdef_info`
-/// reads it; CDEF reads the masks.
+/// Whether the frame of `td` has the full skip table (`cdef_lists.hlsl`), behind [`cdef_skips_for_dump`].
+fn has_cdef_skips(td: &av1_frame_thread_data) -> bool {
+    td.dump_active != 0 && !td.cdef_skips.is_null()
+}
+
+/// The slot's buffer for the full skip table: only a stage dump of `cdef_info` reads the table, CDEF reads the masks, so
+/// the slot gets the buffer with its first frame that is dumped. (Until 0.9.0-alpha.6 every slot had one, 2 MiB at 4K.)
+/// Without memory for it, which the allocator logs, the dump of the frame has no `cdef_info`.
 ///
 /// # Safety
-/// `dec` is the decoder while it records a frame.
-unsafe fn cdef_needs_skips(dec: *mut Av1Core) -> bool {
+/// `dec` is the decoder while it records the frame of `td`.
+unsafe fn cdef_skips_for_dump(dec: *mut Av1Core, td: &mut av1_frame_thread_data) {
+    if td.dump_active == 0 || !td.cdef_skips.is_null() {
+        return;
+    }
     // SAFETY: the caller's contract.
-    unsafe { stage_dump_active(dec) }
+    unsafe {
+        // A row of the table is as long as the 4x4 blocks of the frame are wide, and the dump has as many rows.
+        let flags = ((*dec).max_width / 64 * ((*dec).max_height / 64)) as usize * 16 * 16;
+        // As the other lists of CDEF (`allocate_buffers`).
+        let by_gpu = (*dec).gpu_cdef_lists != 0;
+        let kind = if by_gpu { HostRW } else { DeviceUpload };
+        let _memory = (*dec).memory_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device);
+        td.cdef_skips = (*(*dec).memory).create_buffer(
+            device,
+            size_of::<c_int>() * flags,
+            kind,
+            c"cdef_skips",
+            td.slot_index,
+            by_gpu,
+        );
+    }
 }
 
 /// The lists of CDEF by the GPU (`Av1Core::gpu_cdef_lists`, `AV1_PARSER_OPTION_GPU_CDEF_LISTS`):
@@ -230,7 +255,8 @@ unsafe fn record_cdef_lists_begin(dec: *mut Av1Core, cm: &AV1_COMMON, sizes: [c_
         let mi_grid = buffer(td.mode_info_grid).location();
 
         // The full skip table only when -dumpstages dumps cdef_info.
-        let need_skips = cdef_needs_skips(dec);
+        cdef_skips_for_dump(dec, td);
+        let need_skips = has_cdef_skips(td);
         // The transitions first, one barrier, then the dispatches: nothing between two dispatches of the
         // step.
         commands.transition(indexes, BufferState::Read, BufferState::ReadWrite);
@@ -275,7 +301,7 @@ unsafe fn record_cdef_lists_end(dec: *mut Av1Core) {
         let td = &*(*dec).curr_frame_data;
         let commands = commands(dec);
         commands.transition(buffer(td.cdef_masks), BufferState::ReadWrite, BufferState::Read);
-        if cdef_needs_skips(dec) {
+        if has_cdef_skips(td) {
             commands.transition(buffer(td.cdef_skips), BufferState::ReadWrite, BufferState::Read);
         }
         commands.transition(buffer(td.cdef_indexes), BufferState::ReadWrite, BufferState::Read);
@@ -346,8 +372,9 @@ unsafe fn cdef_filter_run(
         let [nhfb, nvfb, skip_cols, skip_rows] = cdef_list_sizes(cm);
         let gpu_lists = (*dec).gpu_cdef_lists != 0;
         if !gpu_lists {
+            cdef_skips_for_dump(dec, td);
             let cdef_indexes = (*td.cdef_indexes).host_ptr.cast::<c_int>();
-            let cdef_skips = (*td.cdef_skips).host_ptr.cast::<c_int>();
+            let cdef_skips = has_cdef_skips(td).then(|| (*td.cdef_skips).host_ptr.cast::<c_int>());
             let cdef_masks = (*td.cdef_masks).host_ptr.cast::<u32>();
             let mode_info = |row: c_int, col: c_int| {
                 &*crate::sys::mi_grid_record(cm.mi, *cm.mi_grid_visible.offset((row * cm.mi_stride + col) as isize))
@@ -359,14 +386,13 @@ unsafe fn cdef_filter_run(
                 }
             }
             std::ptr::write_bytes(cdef_masks, 0, (2 * nvfb * nhfb) as usize);
-            let write_skips = stage_dump_active(dec);
             for r in 0..skip_rows {
                 for c in 0..skip_cols {
                     let skipped = mode_info(r * 2, c * 2).skip != 0
                         && mode_info(r * 2, c * 2 + 1).skip != 0
                         && mode_info(r * 2 + 1, c * 2).skip != 0
                         && mode_info(r * 2 + 1, c * 2 + 1).skip != 0;
-                    if write_skips {
+                    if let Some(cdef_skips) = cdef_skips {
                         *cdef_skips.offset((r * nhfb * 16 + c) as isize) = c_int::from(skipped);
                     }
                     if !skipped {
@@ -444,7 +470,7 @@ unsafe fn cdef_filter_run(
         // The lists by the GPU are in the merged front of the frame (`cdef_lists_front`).
         debug_assert!(!gpu_lists || td.cdef_lists_front != 0);
 
-        if stage_dump_active(dec) {
+        if has_cdef_skips(td) {
             let indexes = &*td.cdef_indexes;
             let skips = &*td.cdef_skips;
             let regions = [

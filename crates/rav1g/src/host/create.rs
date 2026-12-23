@@ -636,17 +636,6 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         );
         request!(
             assign,
-            td.cdef_skips,
-            mem.buffer_for(
-                size_of::<i32>() * cdef_blocks as usize * 16 * 16,
-                cdef_kind,
-                c"cdef_skips",
-                i,
-                cdef_writable
-            )
-        );
-        request!(
-            assign,
             td.cdef_masks,
             mem.buffer_for(size_of::<u32>() * 2 * cdef_blocks as usize, cdef_kind, c"cdef_masks", i, cdef_writable)
         );
