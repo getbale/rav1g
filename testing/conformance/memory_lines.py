@@ -32,7 +32,8 @@ The two are not the same lines; what must hold:
     frame buffers are the same;
   - the decoder with pools says what its pools are, and each has a chunk for every 64x64 area of the
     decoder size (the mode info pool half of them and the coefficient pool four fifths with the low
-    memory parts 2 and 4), the coefficient pool a thirty-second more;
+    memory parts 2 and 4), the coefficient pool a thirty-second more. A decoder with both parts has these as its
+    second set, and begins with a quarter, a third and half of the areas (docs/memory.md, "Small pools first");
   - with the same slots it takes no more device memory than the decoder with shares.
 A case where the slots differ (the library gives a decoder for frames above 2560x1440 two frames in
 parse and four slots) is reported and its sizes are not compared.
@@ -155,6 +156,7 @@ CREATED = re.compile(r'^MEMORY decoder created: (\d+)x(\d+) (\d+)-bit, slots (\d
                      r'buffers? of (\d+) bytes .*?; (\d+) device buffers, (\d+) bytes')
 POOLS = re.compile(r'^MEMORY decoder created pools: mode info (\d+) chunks of 256 records, [0-9.]+ MiB; coefficients '
                    r'(\d+) chunks of 7680, [0-9.]+ MiB; transform block records (\d+) chunks of 384, ')
+SECOND_SET = re.compile(r' moves to a second set of (\d+), (\d+) and (\d+) chunks')
 # The C++ decoder's line starts with its intra_v2 buffers; rav1g's since 0.8.0-alpha.3 with the low memory parts.
 LOW_MEMORY = re.compile(r'^MEMORY decoder created options: (?:.*; )?low memory (\d+) ')
 
@@ -197,10 +199,13 @@ def pools(args):
             parts = int(low.group(1))
             expected = [(cells + 1) // 2 if parts & 2 else cells,
                         ((cells * 4 + 4) // 5 if parts & 4 else cells) + max(1, cells // 32), cells]
-            chunks = '%s, %s, %s' % line.groups()
-            if [int(n) for n in line.groups()] != expected:
+            sets = [expected] if parts & 6 != 6 else [[(cells + part - 1) // part for part in (4, 3, 2)], expected]
+            said = [[int(n) for n in match.groups()] for match in (line, SECOND_SET.search(line.string)) if match]
+            words = lambda totals: ', then '.join(', '.join(map(str, total)) for total in totals)
+            chunks = words(said)
+            if said != sets:
                 problems.append('the pools have %s chunks; %d cells and the low memory parts %d give %s' % (
-                    chunks, cells, parts, ', '.join(map(str, expected))))
+                    chunks, cells, parts, words(sets)))
         if same_slots and b[8] > a[8]:
             problems.append('the decoder with pools takes %d bytes of device memory, %d more than the decoder with '
                             'shares' % (b[8], b[8] - a[8]))

@@ -410,9 +410,11 @@ device_settings.prepare = RAV1G_PREPARE_BIT_DEPTH_8;
 `rav1g_peek_stream_info` on the first temporal unit with a sequence header: its largest frame size,
 `max_frame_width` and `max_frame_height`, not the size of the first frame), the output callbacks,
 `output_kind = RAV1G_OUTPUT_SEMI_PLANAR` and `shared_fence = true`. Leave `low_memory`,
-`frames_in_parse`, `frame_slots` and `threads` at their defaults. At 3840x2160 10-bit the decoder uses 409.7
-MiB of device buffers, with four frames in parse, four slots and four threads. The GPU builds the
-mode info grid by default.
+`frames_in_parse`, `frame_slots` and `threads` at their defaults. At 3840x2160 10-bit the decoder begins with
+362.1 MiB of device buffers, with four frames in parse, four slots and four threads. A stream that needs more
+(very large key frames, about 100 Mbps at 60 frames a second) moves it once to larger pools, 409.7 MiB from then
+on and up to 447.6 for the few frames in between ([memory.md](memory.md#small-pools-first)): leave it that much
+room. The GPU builds the mode info grid by default.
 
 Four frames in parse on four threads is what makes high-bitrate 4K real time: these streams have one
 tile, whose entropy decode is serial, so the frames in parse are what use the cores. On the console in

@@ -55,6 +55,22 @@
 //! it and need growth, where alone it would have fit. A frame whose cells are no more than the pool is held
 //! against its cells, as ever. The waits are counted by pool (`-memstats`, [`Pools::take_stat_waits`]).
 //!
+//! **Two sets of pools.** A decoder for 4K is created with a set of pools of half the size a heavy stream needs
+//! (`create::first_pool_chunks`), which holds what films use several times over. Whether a stream needs more shows in
+//! time and not in chunks: a tile that waits costs nothing as long as the recording has a parsed frame to go on
+//! with. So the pools count for how long tiles waited for a chunk while the recording waited for the parse of its
+//! next frame ([`Pools::recording_waits`]), and take a twentieth of the other time off. At [`HELD_UP_LIMIT`] the thread that
+//! waits, which has nothing else to do, allocates the second set ([`Growth::Set`]) without the lock of the pools, and the
+//! frames that begin from then on take their pieces there. The frames in flight stay in the first set, whose
+//! buffers go with the last of them. That happens once in the life of a decoder, and nothing is copied for it. The two
+//! sets have nothing to do with each other: a frame waits for frames of its own set only, and those are in
+//! front of it, so the rules above hold in each.
+//!
+//! A frame that is too large for the first set would have to let its pool grow, which takes a buffer for the worst
+//! case and a copy. How much a frame needs shows when it begins, in its compressed size ([`BYTES_A_CHUNK`]) and in the
+//! number of its tiles, of which each has chunks of its own: with a frame that may not fit, the change comes at once
+//! ([`Pools::make_room`]).
+//!
 //! **The test switch** (`AV1_PARSER_OPTION_TEST_POOL_WAIT`, `-parseopt poolwait`). A pool that holds
 //! the worst case is exhausted only by streams made for it, so the switch makes every stream a test
 //! of the waits: a frame's first piece of a pool is given as always, and every piece after it counts
@@ -64,6 +80,7 @@
 
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The pools.
 pub(crate) const KINDS: usize = 3;
@@ -136,12 +153,51 @@ pub(crate) const CHUNK_ITEMS: [usize; KINDS] = [MODE_INFO_CHUNK, COEF_CHUNK, TXB
 pub(crate) const PIECE_CHUNKS: [usize; KINDS] = [16, 16, 64];
 /// The pipeline slots a decoder has at most (`FrameThreadDataCount`): the frames that hold pieces.
 const SLOTS: usize = 4;
+/// The sets of pools a decoder can have: the one it is created with, and a larger one (see the module).
+pub(crate) const SETS: usize = 2;
+/// For how long tiles that wait for a chunk may hold up the recording before the decoder changes to its second set
+/// of pools. The first frames of a stream come to 10 ms on the console's times (film, four frames in parse, nothing
+/// recorded yet), a stream that is too heavy for the first set to 20 ms within the first five frames.
+const HELD_UP_LIMIT: Duration = Duration::from_millis(20);
+/// What the time without such a wait takes off: this part of it.
+const HELD_UP_DECAY: u32 = 20;
+/// The bytes of a frame's tiles that fill a chunk of coefficients, at the least: eight coefficients a byte. In the
+/// streams measured, frames of more than 150 KB have 2.2 to 8.3, and those of more than 400 KB 2.9 to 5.3
+/// (docs/memory.md).
+const BYTES_A_CHUNK: usize = COEF_CHUNK / 8;
+
+/// The sizes of a set of pools, by [`Kind`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolChunks {
+    /// The chunks of each pool that the frames in parse share under the rule of [`Pools::take_growing`] (at most the
+    /// total; what is above it is for the oldest frame in parse alone).
+    pub rule: [usize; KINDS],
+    /// All of them.
+    pub total: [usize; KINDS],
+}
+
+/// The buffer of a pool a piece is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub set: usize,
+    /// The buffer that took the place of the set's own when its pool ran out of chunks.
+    pub grown: bool,
+}
+
+/// What a take asks its caller to allocate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Growth {
+    /// A buffer of `chunks` chunks for a pool of the set that ran out. Under the lock of the pools.
+    Pool { set: usize, kind: Kind, chunks: usize },
+    /// The buffers of the second set. Without the lock of the pools.
+    Set,
+}
 
 /// What [`Pools::take_growing`] gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Take {
     /// Chunks `first..first + chunks`.
-    Piece { first: usize, chunks: usize, grown: bool },
+    Piece { first: usize, chunks: usize, place: Place },
     /// The frame does not fit the pool.
     Full,
     /// The replacement buffer did not fit the memory budget or could not be allocated.
@@ -241,10 +297,33 @@ impl Chunks {
     }
 }
 
+/// The pools of a set.
+struct Set {
+    chunks: [Chunks; KINDS],
+    /// The pools that have grown, a bit each, and those of them whose first buffer is still in use.
+    grown: u8,
+    retiring: u8,
+}
+
+/// Where a decoder is between its two sets of pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// There is no second set, or not any more: the frames of the first one are through, or there was no memory.
+    None,
+    /// In the first set; the second one is there for the asking.
+    Open,
+    /// A thread allocates the second set.
+    Allocating,
+    /// Frames begin in the second set, and frames of the first one are in flight.
+    Leaving,
+}
+
 /// The frame of a pipeline slot, as the pools see it.
 struct Frame {
     /// Its place in decode order among the frames that hold pieces; 0: the slot has no frame.
     order: u64,
+    /// The set of pools it takes its pieces from.
+    set: usize,
     /// Its parse has not ended.
     in_parse: bool,
     /// The chunks it holds.
@@ -274,7 +353,17 @@ impl Frame {
 }
 
 struct State {
-    chunks: [Chunks; KINDS],
+    sets: [Set; SETS],
+    /// The set of the frames that begin.
+    current: usize,
+    change: Change,
+    /// The recording waits for the parse of the next frame.
+    recording_waits: bool,
+    /// The threads that wait for a chunk.
+    tiles_waiting: u32,
+    /// How long the two came together, up to `counted` ([`State::count`]). Only while the change is open.
+    held_up: Duration,
+    counted: Instant,
     frames: [Frame; SLOTS],
     /// The frames that have begun.
     begun: u64,
@@ -285,8 +374,6 @@ struct State {
     flushing: bool,
     /// The test switch: see the module.
     test_wait: bool,
-    grown: u8,
-    retiring: u8,
     /// The takes that waited, by [`Kind`]: for a chunk to come back from the GPU, and for a frame in
     /// front.
     waits: [[u64; 2]; KINDS],
@@ -294,9 +381,60 @@ struct State {
     stat_waits: [[u64; 2]; KINDS],
 }
 
+impl State {
+    /// Brings `held_up` up to `now`, before anything it depends on changes.
+    fn count(&mut self, now: Instant) {
+        let passed = now.saturating_duration_since(self.counted);
+        self.counted = now;
+        self.held_up = if self.recording_waits && self.tiles_waiting != 0 {
+            self.held_up + passed
+        } else {
+            self.held_up.saturating_sub(passed / HELD_UP_DECAY)
+        };
+    }
+
+    /// How much longer a tile that waits now may hold up the recording; `None`: it does not, or there is no other
+    /// set to change to.
+    fn change_due(&mut self) -> Option<Duration> {
+        if self.change != Change::Open || !self.recording_waits {
+            return None;
+        }
+        self.count(Instant::now());
+        Some(HELD_UP_LIMIT.saturating_sub(self.held_up))
+    }
+
+    /// A thread begins to wait for a chunk, or has what it waited for.
+    fn tile_waits(&mut self, waits: bool) {
+        if self.change == Change::Open {
+            self.count(Instant::now());
+        }
+        self.tiles_waiting = if waits { self.tiles_waiting + 1 } else { self.tiles_waiting - 1 };
+    }
+
+    /// Gives the buffers of the first set to `retire`, once, when frames begin in the second one and none of the first is
+    /// left.
+    fn leave_first_set(&mut self, mut retire: impl FnMut(Kind, Place)) {
+        if self.change == Change::Leaving && self.frames_of(0).next().is_none() {
+            self.change = Change::None;
+            for kind in Kind::ALL {
+                // A pool that has grown has retired its first buffer with the last frame that used it.
+                retire(kind, Place { set: 0, grown: self.sets[0].grown & (1 << kind as usize) != 0 });
+            }
+        }
+    }
+
+    /// The frames of a set that hold pieces of it or are recorded with its buffers.
+    fn frames_of(&self, set: usize) -> impl Iterator<Item = &Frame> {
+        self.frames.iter().filter(move |frame| frame.order != 0 && frame.set == set)
+    }
+}
+
 /// What the pools did, for the "MEMORY pools" line of a decoder's release.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
+    /// The set in which frames begin, and the sizes of its pools now.
+    pub set: usize,
+    pub rule: [usize; KINDS],
     pub total: [usize; KINDS],
     /// The most chunks in use at once.
     pub peak: [usize; KINDS],
@@ -315,23 +453,28 @@ pub(crate) struct Pools {
     waiting: AtomicUsize,
     /// The cells of a slot's frame that are not parsed yet.
     remaining: [AtomicI32; SLOTS],
-    /// The chunks of each pool.
-    total: [usize; KINDS],
+    /// The chunks each pool of the sets is created with.
+    total: [[usize; KINDS]; SETS],
 }
 
 impl Pools {
-    /// Pools of `total` chunks each. `rule`: the chunks of each that frames in parse share under the
-    /// rule of [`Pools::take_growing`] (at most the total; what is above it is for the oldest frame in parse
-    /// alone).
+    /// One set of pools of `total` chunks each, of which the frames in parse share `rule`.
     #[cfg(test)]
     pub(crate) fn new(total: [usize; KINDS], rule: [usize; KINDS]) -> Pools {
-        Self::with_test_wait(total, rule, false)
+        Self::with_sets(PoolChunks { rule, total }, None, false)
     }
 
-    /// [`Pools::new`], with the test switch (see the module).
-    pub(crate) fn with_test_wait(total: [usize; KINDS], rule: [usize; KINDS], test_wait: bool) -> Pools {
+    /// The pools of a decoder: the set it is created with, and the one it may change to. `test_wait`: the test
+    /// switch (see the module).
+    pub(crate) fn with_sets(first: PoolChunks, second: Option<PoolChunks>, test_wait: bool) -> Pools {
+        let set = |sizes: PoolChunks| Set {
+            chunks: [0, 1, 2].map(|kind| Chunks::new(sizes.total[kind], sizes.rule[kind])),
+            grown: 0,
+            retiring: 0,
+        };
         let frame = || Frame {
             order: 0,
+            set: 0,
             in_parse: false,
             held: [0; KINDS],
             bound: [0; KINDS],
@@ -343,21 +486,25 @@ impl Pools {
         };
         Pools {
             state: Mutex::new(State {
-                chunks: [0, 1, 2].map(|kind| Chunks::new(total[kind], rule[kind])),
+                sets: [set(first), set(second.unwrap_or_default())],
+                current: 0,
+                change: if second.is_some() { Change::Open } else { Change::None },
+                recording_waits: false,
+                tiles_waiting: 0,
+                held_up: Duration::ZERO,
+                counted: Instant::now(),
                 frames: [frame(), frame(), frame(), frame()],
                 begun: 0,
                 stop: false,
                 flushing: false,
                 test_wait,
-                grown: 0,
-                retiring: 0,
                 waits: [[0; 2]; KINDS],
                 stat_waits: [[0; 2]; KINDS],
             }),
             changed: Condvar::new(),
             waiting: AtomicUsize::new(0),
             remaining: [const { AtomicI32::new(0) }; SLOTS],
-            total,
+            total: [first.total, second.unwrap_or_default().total],
         }
     }
 
@@ -365,29 +512,89 @@ impl Pools {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The chunks a tile asks for when it needs room in a pool: a piece, an eighth of a pool that is
+    /// The chunks a tile asks for when it needs room in a pool of the set: a piece, an eighth of a pool that is
     /// smaller than eight pieces (the frames of a small decoder are small), and never more than the
     /// cells of the tile that are not parsed yet (a chunk is the worst case of a cell).
-    pub(crate) fn piece(&self, kind: Kind, cells_left: usize) -> usize {
-        PIECE_CHUNKS[kind as usize].min(self.total[kind as usize] / 8).min(cells_left).max(1)
+    pub(crate) fn piece(&self, set: usize, kind: Kind, cells_left: usize) -> usize {
+        PIECE_CHUNKS[kind as usize].min(self.total[set][kind as usize] / 8).min(cells_left).max(1)
+    }
+
+    /// A frame of `cells` cells in `tiles` tiles of `bytes` bytes together is about to begin ([`Pools::begin`]; the same
+    /// thread): if it may not fit the first set, the frames begin in the second one from here on. `make` allocates that,
+    /// without the lock of the pools, and says whether it did; `retire` gets the buffers of the first set if no
+    /// frame is in it.
+    pub(crate) fn make_room(
+        &self,
+        cells: usize,
+        tiles: usize,
+        bytes: usize,
+        make: impl FnOnce() -> bool,
+        retire: impl FnMut(Kind, Place),
+    ) {
+        let mut state = self.state();
+        let fits = |kind: Kind, chunks: usize| chunks <= state.sets[0].chunks[kind as usize].rule;
+        // Coefficients are what a large frame has most of, against the size of its pool. And a tile has at least one
+        // block, whose record is in a chunk no other tile has.
+        if fits(Kind::Coefs, (bytes / BYTES_A_CHUNK).min(cells)) && fits(Kind::ModeInfo, tiles) {
+            return;
+        }
+        // A tile that waits may be making the second set at the moment.
+        while state.change == Change::Allocating && !state.stop {
+            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.change == Change::Open {
+            self.change_set(state, make).leave_first_set(retire);
+        }
+    }
+
+    /// The second set for the frames that begin from here on, if `make` finds the memory; it runs without the lock.
+    fn change_set<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        make: impl FnOnce() -> bool,
+    ) -> MutexGuard<'a, State> {
+        state.change = Change::Allocating;
+        drop(state);
+        let made = make();
+        let mut state = self.state();
+        (state.change, state.current) = if made { (Change::Leaving, 1) } else { (Change::None, 0) };
+        // A frame that is about to begin may wait for this.
+        self.changed.notify_all();
+        state
     }
 
     /// The parse of a frame of `cells` cells begins on the slot: the frame is the youngest of those that
-    /// hold pieces. Frames begin in decode order.
-    pub(crate) fn begin(&self, slot: usize, cells: usize) {
+    /// hold pieces. Frames begin in decode order. Returns the set of pools it takes its pieces from.
+    pub(crate) fn begin(&self, slot: usize, cells: usize) -> usize {
         let mut state = self.state();
         state.begun += 1;
-        let order = state.begun;
-        let rules = [0, 1, 2].map(|kind| state.chunks[kind].rule);
+        let (order, set) = (state.begun, state.current);
+        let rules = [0, 1, 2].map(|kind| state.sets[set].chunks[kind].rule);
         let frame = &mut state.frames[slot];
         debug_assert!(frame.pieces.is_empty(), "the slot's last frame gave its pieces back");
         frame.order = order;
+        frame.set = set;
         frame.in_parse = true;
         frame.held = [0; KINDS];
         frame.cells = cells;
         frame.refused = 0;
         frame.bound = rules.map(|rule| frame.can_need(cells, rule));
         self.remaining[slot].store(cells as i32, Ordering::Release);
+        set
+    }
+
+    /// The thread that records frames begins to wait for the parse of the next one, or has it. A decoder with one
+    /// frame in parse says it once: the thread that waits for a chunk is the one that records.
+    pub(crate) fn recording_waits(&self, waits: bool) {
+        let mut state = self.state();
+        if state.change == Change::Open {
+            state.count(Instant::now());
+        }
+        state.recording_waits = waits;
+        if waits && state.change == Change::Open && state.tiles_waiting != 0 {
+            // From now on their wait has an end.
+            self.changed.notify_all();
+        }
     }
 
     /// `cells` more cells of the slot's frame are parsed. A tile's thread.
@@ -403,17 +610,24 @@ impl Pools {
     }
 
     /// The parse of the slot's frame has ended: it takes no more, and the frames behind it are held
-    /// against the next frame in parse, or against none.
-    pub(crate) fn finish_parse(&self, slot: usize, ok: bool, mut copy: impl FnMut(Kind, usize, usize)) -> u8 {
+    /// against the next frame in parse, or against none. Returns the buffer of each pool the frame is recorded with;
+    /// `copy` gets every piece that is not in it (its set, kind, first chunk and chunks).
+    pub(crate) fn finish_parse(
+        &self,
+        slot: usize,
+        ok: bool,
+        mut copy: impl FnMut(usize, Kind, usize, usize),
+    ) -> [Place; KINDS] {
         let mut state = self.state();
-        let grown = state.grown;
+        let set = state.frames[slot].set;
+        let grown = state.sets[set].grown;
         let frame = &mut state.frames[slot];
         frame.in_parse = false;
         if ok {
             if grown != 0 {
                 for piece in &frame.pieces {
                     if !piece.grown && grown & (1 << piece.kind as usize) != 0 {
-                        copy(piece.kind, piece.first as usize, piece.chunks as usize);
+                        copy(set, piece.kind, piece.first as usize, piece.chunks as usize);
                     }
                 }
             }
@@ -422,18 +636,19 @@ impl Pools {
         self.remaining[slot].store(0, Ordering::Release);
         drop(state);
         self.changed.notify_all();
-        grown
+        [0, 1, 2].map(|kind| Place { set, grown: grown & (1 << kind) != 0 })
     }
 
     /// Up to `want` chunks that follow each other for the frame of the slot; waits until the frame may
-    /// take a chunk and one is free (see the module).
+    /// take a chunk and one is free (see the module). `grow` allocates what the pools need then, and says whether it
+    /// did.
     pub(crate) fn take_growing(
         &self,
         slot: usize,
         kind: Kind,
         want: usize,
         worst: usize,
-        mut grow: impl FnMut(usize) -> bool,
+        mut grow: impl FnMut(Growth) -> bool,
     ) -> Take {
         let k = kind as usize;
         let bit = 1 << k;
@@ -449,58 +664,57 @@ impl Pools {
             if state.frames[slot].refused & bit != 0 {
                 break Take::Refused;
             }
-            let order = state.frames[slot].order;
-            let grown = state.grown & bit != 0;
+            let (order, set) = (state.frames[slot].order, state.frames[slot].set);
+            let grown = state.sets[set].grown & bit != 0;
+            let rule = state.sets[set].chunks[k].rule;
             // What the frames in parse in front of this one leave it.
             let mut allowed = want;
             for other in 0..SLOTS {
                 let front = &state.frames[other];
-                if !front.in_parse || front.order == 0 || front.order >= order {
+                if !front.in_parse || front.order == 0 || front.order >= order || front.set != set {
                     continue;
                 }
                 let bound = if grown {
                     front.cells
                 } else {
                     let remaining = usize::try_from(self.remaining[other].load(Ordering::SeqCst)).unwrap_or(0);
-                    front.bound[k].min(front.held[k] + front.can_need(remaining, state.chunks[k].rule))
+                    front.bound[k].min(front.held[k] + front.can_need(remaining, rule))
                 };
                 let front_order = front.order;
                 state.frames[other].bound[k] = bound;
                 let behind: usize =
-                    state.frames.iter().filter(|frame| frame.order > front_order).map(|frame| frame.held[k]).sum();
-                allowed = allowed.min(state.chunks[k].rule.saturating_sub(bound + behind));
+                    state.frames_of(set).filter(|frame| frame.order > front_order).map(|frame| frame.held[k]).sum();
+                allowed = allowed.min(rule.saturating_sub(bound + behind));
             }
-            let in_front =
-                state.frames.iter().any(|frame| frame.order != 0 && frame.order < order && frame.held[k] != 0);
+            let in_front = state.frames_of(set).any(|frame| frame.order < order && frame.held[k] != 0);
             // The test switch: behind its first piece the frame finds the pool empty while a frame in
             // front holds something.
             let empty = state.test_wait && in_front && state.frames[slot].held[k] != 0;
             let why = usize::from(allowed == 0);
             if allowed != 0 {
-                let taken = if empty { None } else { state.chunks[k].take(allowed) };
+                let taken = if empty { None } else { state.sets[set].chunks[k].take(allowed) };
                 if let Some((first, chunks)) = taken {
                     let remaining = usize::try_from(self.remaining[slot].load(Ordering::Acquire)).unwrap_or(0);
-                    let rule = state.chunks[k].rule;
                     let frame = &mut state.frames[slot];
                     frame.bound[k] = frame.bound[k].min(frame.held[k] + frame.can_need(remaining, rule));
                     frame.held[k] += chunks;
                     frame.pieces.push(Piece { kind, first: first as u32, chunks: chunks as u32, grown });
-                    break Take::Piece { first, chunks, grown };
+                    break Take::Piece { first, chunks, place: Place { set, grown } };
                 }
                 // No chunk is free. The frames in front give theirs back by themselves; when none of
                 // them holds one, nothing ever comes back to this frame.
                 if !in_front {
                     // The smaller pool let younger frames take pieces against a proportional bound.
                     // Keep their offsets and add room for the oldest frame's full bound.
-                    let behind = state.chunks[k].total - state.frames[slot].held[k];
-                    let total = worst + behind;
-                    if !grown && worst != 0 && total > state.chunks[k].total {
-                        if grow(total) {
-                            state.chunks[k].grow(total);
-                            state.grown |= bit;
-                            state.retiring |= bit;
+                    let had = state.sets[set].chunks[k].total;
+                    let total = worst + had - state.frames[slot].held[k];
+                    if !grown && worst != 0 && total > had {
+                        if grow(Growth::Pool { set, kind, chunks: total }) {
+                            state.sets[set].chunks[k].grow(total);
+                            state.sets[set].grown |= bit;
+                            state.sets[set].retiring |= bit;
                             for frame in &mut state.frames {
-                                if !frame.in_parse && frame.order != 0 {
+                                if !frame.in_parse && frame.order != 0 && frame.set == set {
                                     frame.old_bindings |= bit;
                                 }
                             }
@@ -518,13 +732,21 @@ impl Pools {
                 // look once more at what is parsed.
                 self.waiting.fetch_add(1, Ordering::SeqCst);
                 announced = true;
+                state.tile_waits(true);
                 continue;
             }
             waited[why] = true;
-            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = match state.change_due() {
+                None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                // The waits have held up the recording for long enough: a larger set for the frames that begin
+                // from here on. This thread would only wait; the others take and give meanwhile.
+                Some(Duration::ZERO) => self.change_set(state, || grow(Growth::Set)),
+                Some(left) => self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0,
+            };
         };
         if announced {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
+            state.tile_waits(false);
         }
         for why in 0..2 {
             state.waits[k][why] += u64::from(waited[why]);
@@ -553,54 +775,57 @@ impl Pools {
             frame.pieces[at].chunks = keep as u32;
         }
         frame.held[kind as usize] -= chunks - keep;
-        state.chunks[kind as usize].give(first + keep, chunks - keep);
+        let set = frame.set;
+        state.sets[set].chunks[kind as usize].give(first + keep, chunks - keep);
         self.changed.notify_all();
     }
 
     /// The frame of the slot is through, on the GPU or because it failed: its pieces are free again.
-    /// `each` gets every piece first (kind, first chunk, chunks), under the lock of the pools.
+    /// `each` gets every piece first (kind, first chunk, chunks, the buffer it is in), and `retire` every buffer no
+    /// frame can use any more, under the lock of the pools.
     pub(crate) fn release_with(
         &self,
         slot: usize,
-        mut each: impl FnMut(Kind, usize, usize, bool),
-        mut retire: impl FnMut(Kind),
+        mut each: impl FnMut(Kind, usize, usize, Place),
+        mut retire: impl FnMut(Kind, Place),
     ) {
         let mut state = self.state();
         let state = &mut *state;
         let frame = &mut state.frames[slot];
+        let set = frame.set;
         for piece in frame.pieces.drain(..) {
             let grown = piece.grown || frame.new_bindings & (1 << piece.kind as usize) != 0;
-            each(piece.kind, piece.first as usize, piece.chunks as usize, grown);
-            state.chunks[piece.kind as usize].give(piece.first as usize, piece.chunks as usize);
+            each(piece.kind, piece.first as usize, piece.chunks as usize, Place { set, grown });
+            state.sets[set].chunks[piece.kind as usize].give(piece.first as usize, piece.chunks as usize);
         }
         frame.order = 0;
         frame.in_parse = false;
         frame.held = [0; KINDS];
         frame.old_bindings = 0;
         frame.new_bindings = 0;
-        if state.retiring != 0 {
-            for kind in Kind::ALL {
-                let bit = 1 << kind as usize;
-                if state.retiring & bit != 0
-                    && !state.frames.iter().any(|frame| {
-                        frame.old_bindings & bit != 0 || frame.pieces.iter().any(|p| p.kind == kind && !p.grown)
-                    })
-                {
-                    retire(kind);
-                    state.retiring &= !bit;
-                }
+        for kind in Kind::ALL {
+            let bit = 1 << kind as usize;
+            if state.sets[set].retiring & bit != 0
+                && !state.frames_of(set).any(|frame| {
+                    frame.old_bindings & bit != 0 || frame.pieces.iter().any(|p| p.kind == kind && !p.grown)
+                })
+            {
+                retire(kind, Place { set, grown: false });
+                state.sets[set].retiring &= !bit;
             }
         }
+        state.leave_first_set(retire);
         self.remaining[slot].store(0, Ordering::Release);
         self.changed.notify_all();
     }
 
-    /// The chunks of a pool that the frames behind the frame of the slot hold: what a frame that does
-    /// not fit ([`Take::Full`]) did not have for itself.
-    pub(crate) fn held_behind(&self, slot: usize, kind: Kind) -> usize {
+    /// The chunks of the pool the frame of the slot takes its pieces from, and those the frames behind it hold:
+    /// what a frame that does not fit ([`Take::Full`]) did not have for itself.
+    pub(crate) fn held_behind(&self, slot: usize, kind: Kind) -> (usize, usize) {
         let state = self.state();
-        let order = state.frames[slot].order;
-        state.frames.iter().filter(|frame| frame.order > order).map(|frame| frame.held[kind as usize]).sum()
+        let Frame { order, set, .. } = state.frames[slot];
+        let behind = state.frames_of(set).filter(|frame| frame.order > order);
+        (state.sets[set].chunks[kind as usize].total, behind.map(|frame| frame.held[kind as usize]).sum())
     }
 
     /// The chunks the frame of the slot holds, by [`Kind`].
@@ -609,11 +834,12 @@ impl Pools {
     }
 
     /// The most chunks of each pool that were in use at once since the last call; the count starts
-    /// over with what is in use now. For the statistics of `mem_stats.rs`.
+    /// over with what is in use now. Of the set in which frames begin. For the statistics of `mem_stats.rs`.
     pub(crate) fn take_stat_peak(&self) -> [usize; KINDS] {
         let mut state = self.state();
+        let set = state.current;
         [0, 1, 2].map(|kind| {
-            let chunks = &mut state.chunks[kind];
+            let chunks = &mut state.sets[set].chunks[kind];
             std::mem::replace(&mut chunks.stat_peak, chunks.total - chunks.free_count)
         })
     }
@@ -634,15 +860,24 @@ impl Pools {
     /// and it is dropped anyway) and the takes that wait return. Off again when the parser's threads
     /// have parked and the frames have ended.
     pub(crate) fn set_flushing(&self, flushing: bool) {
-        self.state().flushing = flushing;
+        let mut state = self.state();
+        state.flushing = flushing;
+        // The first frames behind a flush are parsed at once, as those of a stream are: they start from nothing. A
+        // wait the flush ends does not count either.
+        (state.held_up, state.counted) = (Duration::ZERO, Instant::now());
+        drop(state);
         self.changed.notify_all();
     }
 
+    /// The numbers of the set in which frames begin.
     pub(crate) fn stats(&self) -> Stats {
         let state = self.state();
+        let chunks = &state.sets[state.current].chunks;
         Stats {
-            total: [0, 1, 2].map(|kind| state.chunks[kind].total),
-            peak: [0, 1, 2].map(|kind| state.chunks[kind].peak),
+            set: state.current,
+            rule: [0, 1, 2].map(|kind| chunks[kind].rule),
+            total: [0, 1, 2].map(|kind| chunks[kind].total),
+            peak: [0, 1, 2].map(|kind| chunks[kind].peak),
             waits_for_gpu: state.waits.iter().map(|waits| waits[0]).sum(),
             waits_for_frame: state.waits.iter().map(|waits| waits[1]).sum(),
         }
@@ -656,11 +891,11 @@ impl Pools {
     }
 
     fn parsed(&self, slot: usize) {
-        self.finish_parse(slot, true, |_, _, _| unreachable!());
+        self.finish_parse(slot, true, |_, _, _, _| unreachable!());
     }
 
     fn release(&self, slot: usize, mut each: impl FnMut(Kind, usize, usize)) {
-        self.release_with(slot, |kind, first, chunks, _| each(kind, first, chunks), |_| unreachable!());
+        self.release_with(slot, |kind, first, chunks, _| each(kind, first, chunks), |_, _| unreachable!());
     }
 }
 
@@ -672,6 +907,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// The own buffer of a pool of the first set, and the one that takes its place.
+    const FIRST: Place = Place { set: 0, grown: false };
+    const GROWN: Place = Place { set: 0, grown: true };
 
     fn piece(take: Take) -> (usize, usize) {
         match take {
@@ -712,6 +951,8 @@ mod tests {
         pools.shrink(0, Kind::ModeInfo, 19, 0);
         assert_eq!(piece(pools.take(0, Kind::ModeInfo, 40)), (68, 32));
         assert_eq!(piece(pools.take(0, Kind::ModeInfo, 40)), (19, 13));
+        // What went back is not held any more: the size a pool grows to depends on it.
+        assert_eq!(pools.held(0), [100, 4, 0]);
         // Nothing is free, and no frame in front holds anything: the frame does not fit.
         assert_eq!(pools.take(0, Kind::ModeInfo, 1), Take::Full);
         let stats = pools.stats();
@@ -832,7 +1073,7 @@ mod tests {
         assert_eq!(pools.take(0, Kind::ModeInfo, 1), Take::Stopped);
         // The dropped frames end and give back what they hold; the pools serve the next frame as ever.
         for slot in 0..2 {
-            pools.finish_parse(slot, false, |_, _, _| unreachable!("a dropped frame copies nothing"));
+            pools.finish_parse(slot, false, |_, _, _, _| unreachable!("a dropped frame copies nothing"));
             pools.release(slot, |_, _, _| {});
         }
         pools.set_flushing(false);
@@ -880,8 +1121,8 @@ mod tests {
         assert_eq!(piece(handle.join().unwrap()), (5, 15));
         // The frame in front does not fit now, and the pools say what was not its own.
         assert_eq!(pools.take(0, Kind::ModeInfo, 1), Take::Full);
-        assert_eq!(pools.held_behind(0, Kind::ModeInfo), 19);
-        assert_eq!(pools.held_behind(1, Kind::ModeInfo), 0);
+        assert_eq!(pools.held_behind(0, Kind::ModeInfo), (20, 19));
+        assert_eq!(pools.held_behind(1, Kind::ModeInfo), (20, 0));
         let stats = pools.stats();
         assert_eq!((stats.waits_for_gpu, stats.waits_for_frame), (0, 2));
     }
@@ -889,31 +1130,43 @@ mod tests {
     #[test]
     fn growth_keeps_younger_pieces_and_pending_bindings_live() {
         let kind = Kind::ModeInfo;
-        let pools = Pools::new([8; KINDS], [8; KINDS]);
-        pools.begin(0, 16);
-        // Even a recording with no pieces can bind the initial buffer.
-        pools.parsed(0);
-        pools.begin(1, 16);
-        assert_eq!(piece(pools.take(1, kind, 2)), (0, 2));
-        pools.begin(2, 16);
-        pools.progress(1, 8);
-        assert_eq!(piece(pools.take(2, kind, 2)), (2, 2));
-        assert_eq!(piece(pools.take(1, kind, 4)), (4, 4));
-        assert_eq!(
-            pools.take_growing(1, kind, 10, 16, |total| {
-                assert_eq!(total, 16 + 2);
-                true
-            }),
-            Take::Piece { first: 8, chunks: 10, grown: true }
-        );
-        let mut copies = Vec::new();
-        assert_eq!(pools.finish_parse(1, true, |kind, first, chunks| copies.push((kind, first, chunks))), 1);
-        assert_eq!(copies, [(kind, 0, 2), (kind, 4, 4)]);
-        pools.release_with(1, |_, _, _, grown| assert!(grown), |_| panic!("slot 2 is parsing"));
-        pools.release_with(2, |_, _, _, grown| assert!(!grown), |_| panic!("slot 0 is recorded"));
-        let mut retired = Vec::new();
-        pools.release_with(0, |_, _, _, _| unreachable!(), |kind| retired.push(kind));
-        assert_eq!(retired, [kind]);
+        // The first buffer goes with the last frame that uses it: the one recorded with it, or the one behind the
+        // frame that grew the pool, whose tiles still write to it.
+        for order in [[1, 2, 0], [1, 0, 2]] {
+            let pools = Pools::new([8; KINDS], [8; KINDS]);
+            pools.begin(0, 16);
+            // Even a recording with no pieces can bind the initial buffer.
+            pools.parsed(0);
+            pools.begin(1, 16);
+            assert_eq!(piece(pools.take(1, kind, 2)), (0, 2));
+            pools.begin(2, 16);
+            pools.progress(1, 8);
+            assert_eq!(piece(pools.take(2, kind, 2)), (2, 2));
+            assert_eq!(piece(pools.take(1, kind, 4)), (4, 4));
+            assert_eq!(
+                pools.take_growing(1, kind, 10, 16, |growth| {
+                    assert_eq!(growth, Growth::Pool { set: 0, kind, chunks: 16 + 2 });
+                    true
+                }),
+                Take::Piece { first: 8, chunks: 10, place: GROWN }
+            );
+            let mut copies = Vec::new();
+            let places =
+                pools.finish_parse(1, true, |set, kind, first, chunks| copies.push((set, kind, first, chunks)));
+            assert_eq!(places, [GROWN, FIRST, FIRST]);
+            assert_eq!(copies, [(0, kind, 0, 2), (0, kind, 4, 4)]);
+            let mut retired = Vec::new();
+            for slot in order {
+                assert_eq!(retired, [], "{order:?}: slot {slot} still uses it");
+                let expected = if slot == 1 { GROWN } else { FIRST };
+                pools.release_with(
+                    slot,
+                    |_, _, _, place| assert_eq!(place, expected),
+                    |kind, place| retired.push((kind, place)),
+                );
+            }
+            assert_eq!(retired, [(kind, FIRST)]);
+        }
     }
 
     #[test]
@@ -925,16 +1178,293 @@ mod tests {
         assert_eq!(pools.take_growing(0, kind, 1, 24, |_| false), Take::Refused);
         assert_eq!(pools.take_growing(0, kind, 1, 24, |_| unreachable!()), Take::Refused);
         assert_eq!(pools.stats().total, [8; KINDS]);
-        pools.release_with(0, |_, _, _, grown| assert!(!grown), |_| unreachable!());
+        pools.release_with(0, |_, _, _, place| assert_eq!(place, FIRST), |_, _| unreachable!());
         pools.begin(0, 16);
         assert_eq!(piece(pools.take(0, kind, 8)), (0, 8));
-        assert_eq!(pools.take_growing(0, kind, 1, 24, |_| true), Take::Piece { first: 8, chunks: 1, grown: true });
+        assert_eq!(pools.take_growing(0, kind, 1, 24, |_| true), Take::Piece { first: 8, chunks: 1, place: GROWN });
+    }
+
+    /// Two sets, of 8 chunks a pool and of 20.
+    fn two_sets() -> Arc<Pools> {
+        let sizes = |chunks| PoolChunks { rule: [chunks; KINDS], total: [chunks; KINDS] };
+        Arc::new(Pools::with_sets(sizes(8), Some(sizes(20)), false))
+    }
+
+    /// The buffer of the second set.
+    const SECOND: Place = Place { set: 1, grown: false };
+
+    /// A take of `want` mode info chunks on another thread, which answers a question for the second set with
+    /// `answer`, and how often it was asked. Nobody has the lock of the pools then.
+    fn take_that_may_change(
+        pools: &Arc<Pools>,
+        slot: usize,
+        want: usize,
+        answer: bool,
+    ) -> (thread::JoinHandle<Take>, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (pools, count) = (pools.clone(), asked.clone());
+        let handle = thread::spawn(move || {
+            pools.take_growing(slot, Kind::ModeInfo, want, 0, |growth| {
+                assert_eq!(growth, Growth::Set);
+                drop(pools.state());
+                count.fetch_add(1, Ordering::Release);
+                answer
+            })
+        });
+        // Several times the limit.
+        thread::sleep(HELD_UP_LIMIT * 5);
+        (handle, asked)
+    }
+
+    /// Until the change is through or given up.
+    fn change_is(pools: &Pools, change: Change) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pools.state().change != change {
+            assert!(Instant::now() < deadline, "no {change:?}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn waits_that_hold_up_the_recording_change_the_set_for_the_frames_that_begin_later() {
+        let kind = Kind::ModeInfo;
+        let pools = two_sets();
+        assert_eq!(pools.begin(0, 8), 0);
+        assert_eq!(piece(pools.take(0, kind, 8)), (0, 8));
+        pools.parsed(0);
+        // The next frame waits for the first one, but the recording has something to do: nothing changes.
+        assert_eq!(pools.begin(1, 8), 0);
+        let (handle, asked) = take_that_may_change(&pools, 1, 4, true);
+        assert_eq!((asked.load(Ordering::Acquire), handle.is_finished()), (0, false));
+        // It waits for the frame of that tile now.
+        pools.recording_waits(true);
+        change_is(&pools, Change::Leaving);
+        assert_eq!(asked.load(Ordering::Acquire), 1);
+        // The frame stays in the first set, and goes on waiting there. The next one begins in the second set, and
+        // no frame of the first one is in its way.
+        assert!(!handle.is_finished());
+        assert_eq!(pools.begin(2, 20), 1);
+        assert_eq!(pools.take(2, kind, 16), Take::Piece { first: 0, chunks: 16, place: SECOND });
+        assert_eq!(pools.held_behind(1, kind), (8, 0));
+        assert_eq!(pools.held_behind(2, kind), (20, 0));
+        // The buffers of the first set go with the last frame of it, each once.
+        pools.release_with(0, |_, _, _, place| assert_eq!(place, FIRST), |_, _| panic!("slot 1 is in the first set"));
+        assert_eq!(handle.join().unwrap(), Take::Piece { first: 0, chunks: 4, place: FIRST });
+        assert_eq!(pools.finish_parse(1, true, |_, _, _, _| unreachable!()), [FIRST; KINDS]);
+        let mut retired = Vec::new();
+        pools.release_with(1, |_, _, _, place| assert_eq!(place, FIRST), |kind, place| retired.push((kind, place)));
+        assert_eq!(retired, Kind::ALL.map(|kind| (kind, FIRST)));
+        assert_eq!(pools.finish_parse(2, true, |_, _, _, _| unreachable!()), [SECOND; KINDS]);
+        pools.release_with(2, |_, _, _, place| assert_eq!(place, SECOND), |_, _| panic!("the second set stays"));
+        // There is no third one: a wait is a wait from here on.
+        assert_eq!(pools.begin(0, 20), 1);
+        assert_eq!(piece(pools.take(0, kind, 20)), (0, 20));
+        pools.parsed(0);
+        assert_eq!(pools.begin(1, 20), 1);
+        let (handle, asked) = take_that_may_change(&pools, 1, 4, true);
+        assert_eq!((asked.load(Ordering::Acquire), handle.is_finished()), (0, false));
+        pools.release(0, |_, _, _| {});
+        assert_eq!(handle.join().unwrap(), Take::Piece { first: 0, chunks: 4, place: SECOND });
+        let stats = pools.stats();
+        assert_eq!((stats.set, stats.rule, stats.total, stats.waits_for_gpu), (1, [20; KINDS], [20; KINDS], 2));
+    }
+
+    #[test]
+    fn a_second_set_there_is_no_memory_for_is_asked_for_once() {
+        let pools = two_sets();
+        pools.recording_waits(true);
+        pools.begin(0, 8);
+        assert_eq!(piece(pools.take(0, Kind::ModeInfo, 8)), (0, 8));
+        pools.parsed(0);
+        pools.begin(1, 8);
+        let (handle, asked) = take_that_may_change(&pools, 1, 4, false);
+        change_is(&pools, Change::None);
+        thread::sleep(HELD_UP_LIMIT * 5);
+        assert_eq!((asked.load(Ordering::Acquire), handle.is_finished()), (1, false));
+        pools.release(0, |_, _, _| {});
+        assert_eq!(piece(handle.join().unwrap()), (0, 4));
+        // The decoder goes on in the first set, whose buffers stay.
+        assert_eq!(pools.begin(0, 8), 0);
+        pools.parsed(1);
+        pools.release(1, |_, _, _| {});
+        assert_eq!((pools.stats().set, pools.stats().total), (0, [8; KINDS]));
+    }
+
+    /// Bytes that may fill `chunks` chunks of coefficients.
+    const fn bytes_of(chunks: usize) -> usize {
+        chunks * BYTES_A_CHUNK
+    }
+
+    #[test]
+    fn a_frame_that_may_not_fit_the_first_set_begins_in_the_second_one() {
+        let pools = two_sets();
+        // As many bytes as fill the pool, and more in a frame that has no more cells than the pool has chunks.
+        pools.make_room(20, 1, bytes_of(9) - 1, || panic!("it fits"), |_, _| unreachable!());
+        pools.make_room(8, 1, bytes_of(100), || panic!("a cell needs a chunk at most"), |_, _| unreachable!());
+        assert_eq!(pools.begin(0, 20), 0);
+        pools.parsed(0);
+        // The next one may not fit. The buffers of the first set are still in use.
+        let mut asked = 0;
+        let make = || {
+            drop(pools.state());
+            asked += 1;
+            true
+        };
+        pools.make_room(20, 1, bytes_of(9), make, |_, _| panic!("slot 0 is in the first set"));
+        assert_eq!((asked, pools.begin(1, 20)), (1, 1));
+        assert_eq!(pools.take(1, Kind::Coefs, 20), Take::Piece { first: 0, chunks: 20, place: SECOND });
+        let mut retired = Vec::new();
+        pools.release_with(0, |_, _, _, _| unreachable!(), |kind, place| retired.push((kind, place)));
+        assert_eq!(retired, Kind::ALL.map(|kind| (kind, FIRST)));
+        // The decoder has one set from here on.
+        pools.make_room(20, 1, bytes_of(20), || panic!("there is no third set"), |_, _| unreachable!());
+        assert_eq!(pools.begin(0, 20), 1);
+    }
+
+    #[test]
+    fn a_frame_of_more_tiles_than_the_first_set_has_chunks_begins_in_the_second_one() {
+        let pools = two_sets();
+        // Each tile has a chunk of mode info, however few bytes it has.
+        pools.make_room(20, 8, 8, || panic!("a chunk for every tile"), |_, _| unreachable!());
+        let mut retired = 0;
+        pools.make_room(20, 9, 9, || true, |_, _| retired += 1);
+        assert_eq!((retired, pools.begin(0, 20)), (KINDS, 1));
+    }
+
+    #[test]
+    fn the_first_set_goes_at_once_when_no_frame_is_in_it() {
+        let pools = two_sets();
+        // A frame that is through, so that the set has been in use.
+        pools.begin(0, 20);
+        assert_eq!(piece(pools.take(0, Kind::Coefs, 8)), (0, 8));
+        pools.parsed(0);
+        pools.release(0, |_, _, _| {});
+        let mut retired = Vec::new();
+        pools.make_room(20, 1, bytes_of(9), || true, |kind, place| retired.push((kind, place)));
+        assert_eq!(retired, Kind::ALL.map(|kind| (kind, FIRST)));
+        assert_eq!(pools.begin(0, 20), 1);
+        pools.parsed(0);
+        pools.release(0, |_, _, _| {});
+    }
+
+    #[test]
+    fn a_large_frame_without_memory_for_the_second_set_begins_in_the_first() {
+        let pools = two_sets();
+        pools.make_room(20, 1, bytes_of(9), || false, |_, _| unreachable!());
+        assert_eq!(pools.begin(0, 20), 0);
+        // It may grow the pool as any frame does, and nobody asks for the second set again.
+        assert_eq!(piece(pools.take(0, Kind::Coefs, 8)), (0, 8));
+        let grown = Take::Piece { first: 8, chunks: 4, place: GROWN };
+        assert_eq!(pools.take_growing(0, Kind::Coefs, 4, 20, |growth| growth != Growth::Set), grown);
+        pools.make_room(20, 1, bytes_of(9), || panic!("asked for once"), |_, _| unreachable!());
+        assert_eq!(pools.begin(1, 20), 0);
+    }
+
+    #[test]
+    fn a_large_frame_waits_for_the_second_set_a_tile_makes() {
+        let kind = Kind::ModeInfo;
+        let pools = two_sets();
+        pools.recording_waits(true);
+        pools.begin(0, 8);
+        assert_eq!(piece(pools.take(0, kind, 8)), (0, 8));
+        pools.parsed(0);
+        pools.begin(1, 8);
+        thread::scope(|scope| {
+            // The tile of the frame behind waits, and makes the second set until it is told to go on.
+            let (go, told) = std::sync::mpsc::channel::<()>();
+            let tile = scope.spawn({
+                let pools = pools.clone();
+                move || pools.take_growing(1, kind, 4, 0, |_| told.recv().is_ok())
+            });
+            change_is(&pools, Change::Allocating);
+            let next = scope.spawn(|| {
+                pools.make_room(20, 1, bytes_of(9), || panic!("a tile makes it"), |_, _| unreachable!());
+                pools.begin(2, 20)
+            });
+            thread::sleep(Duration::from_millis(100));
+            assert!(!next.is_finished());
+            go.send(()).unwrap();
+            assert_eq!(next.join().unwrap(), 1);
+            pools.release_with(0, |_, _, _, _| {}, |_, _| panic!("slot 1 is in the first set"));
+            assert_eq!(piece(tile.join().unwrap()), (0, 4));
+        });
+        // The end of the decoder ends such a wait too.
+        let pools = two_sets();
+        pools.state().change = Change::Allocating;
+        thread::scope(|scope| {
+            let next = scope.spawn(|| pools.make_room(20, 1, bytes_of(9), || unreachable!(), |_, _| unreachable!()));
+            thread::sleep(Duration::from_millis(50));
+            assert!(!next.is_finished());
+            pools.stop();
+            next.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_grown_pool_of_the_first_set_goes_with_the_set() {
+        let kind = Kind::ModeInfo;
+        let pools = two_sets();
+        pools.recording_waits(true);
+        pools.begin(0, 16);
+        assert_eq!(piece(pools.take(0, kind, 8)), (0, 8));
+        let grown = Take::Piece { first: 8, chunks: 8, place: GROWN };
+        assert_eq!(pools.take_growing(0, kind, 8, 16, |growth| growth != Growth::Set), grown);
+        assert_eq!(pools.finish_parse(0, true, |_, _, _, _| {}), [GROWN, FIRST, FIRST]);
+        pools.begin(1, 16);
+        let (handle, _) = take_that_may_change(&pools, 1, 4, true);
+        change_is(&pools, Change::Leaving);
+        let mut retired = Vec::new();
+        pools.release_with(0, |_, _, _, place| assert_eq!(place, GROWN), |kind, place| retired.push((kind, place)));
+        assert_eq!(retired, [(kind, FIRST)]);
+        assert_eq!(handle.join().unwrap(), Take::Piece { first: 0, chunks: 4, place: GROWN });
+        pools.finish_parse(1, false, |_, _, _, _| unreachable!());
+        retired.clear();
+        pools.release_with(1, |_, _, _, _| {}, |kind, place| retired.push((kind, place)));
+        assert_eq!(retired, [(Kind::ModeInfo, GROWN), (Kind::Coefs, FIRST), (Kind::Txb, FIRST)]);
+    }
+
+    #[test]
+    fn the_time_waits_have_held_up_the_recording() {
+        let pools = two_sets();
+        let ms = Duration::from_millis;
+        let mut state = pools.state();
+        let start = state.counted;
+        // A tile waits, and the recording does not; then both.
+        state.tiles_waiting = 1;
+        state.count(start + ms(1000));
+        assert_eq!(state.held_up, Duration::ZERO);
+        state.recording_waits = true;
+        state.count(start + ms(1012));
+        assert_eq!(state.held_up, ms(12));
+        // A twentieth of the time without a wait goes off again, down to nothing.
+        state.tiles_waiting = 0;
+        state.count(start + ms(1112));
+        assert_eq!(state.held_up, ms(7));
+        state.tiles_waiting = 2;
+        state.count(start + ms(1117));
+        assert_eq!(state.held_up, ms(12));
+        state.recording_waits = false;
+        state.count(start + ms(1417));
+        assert_eq!(state.held_up, Duration::ZERO);
+        // A flush starts over, and the wait it ends is not counted when the tile is awake.
+        state.held_up = ms(15);
+        state.recording_waits = true;
+        state.counted = Instant::now().checked_sub(ms(10_000)).unwrap();
+        drop(state);
+        pools.set_flushing(true);
+        let mut state = pools.state();
+        state.tile_waits(false);
+        assert!(state.held_up < ms(5_000), "{:?}", state.held_up);
+        drop(state);
+        pools.set_flushing(false);
+        assert_eq!(pools.state().held_up, Duration::ZERO);
     }
 
     #[test]
     fn the_share_of_a_frame_in_a_pool() {
         let frame = |cells| Frame {
             order: 1,
+            set: 0,
             in_parse: true,
             held: [0; KINDS],
             bound: [0; KINDS],
@@ -1005,7 +1535,7 @@ mod tests {
         // The oldest frame in parse takes what is free, the chunks above the rule too.
         assert_eq!(piece(pools.take(0, Kind::Coefs, 2000)), (1120, 575));
         assert_eq!(pools.take(0, Kind::Coefs, 1), Take::Full);
-        assert_eq!(pools.held_behind(0, Kind::Coefs), 800);
+        assert_eq!(pools.held_behind(0, Kind::Coefs), (1695, 800));
         pools.stop();
         assert_eq!(handle.join().unwrap(), Take::Stopped);
         // The waits are counted by pool.
@@ -1018,7 +1548,8 @@ mod tests {
 
     #[test]
     fn the_test_switch_makes_a_frame_wait_behind_its_first_piece() {
-        let pools = Arc::new(Pools::with_test_wait([100, 100, 100], [100, 100, 100], true));
+        let sizes = PoolChunks { rule: [100; KINDS], total: [100; KINDS] };
+        let pools = Arc::new(Pools::with_sets(sizes, None, true));
         pools.begin(0, 100);
         assert_eq!(piece(pools.take(0, Kind::ModeInfo, 4)), (0, 4));
         // Nothing in front: the oldest frame takes as always.
@@ -1037,11 +1568,15 @@ mod tests {
 
     #[test]
     fn the_piece_a_tile_asks_for() {
-        let pools = Pools::new([2040, 36, 4], [2040, 36, 4]);
-        assert_eq!(pools.piece(Kind::ModeInfo, 500), 16);
-        assert_eq!(pools.piece(Kind::ModeInfo, 3), 3);
-        assert_eq!(pools.piece(Kind::ModeInfo, 0), 1);
-        assert_eq!(pools.piece(Kind::Coefs, 30), 4);
-        assert_eq!(pools.piece(Kind::Txb, 4), 1);
+        let set = |total| PoolChunks { rule: total, total };
+        let pools = Pools::with_sets(set([2040, 36, 4]), Some(set([2040, 72, 2040])), false);
+        assert_eq!(pools.piece(0, Kind::ModeInfo, 500), 16);
+        assert_eq!(pools.piece(0, Kind::ModeInfo, 3), 3);
+        assert_eq!(pools.piece(0, Kind::ModeInfo, 0), 1);
+        assert_eq!(pools.piece(0, Kind::Coefs, 30), 4);
+        assert_eq!(pools.piece(0, Kind::Txb, 4), 1);
+        // The pools of the second set are larger, and so are the pieces.
+        assert_eq!(pools.piece(1, Kind::Coefs, 30), 9);
+        assert_eq!(pools.piece(1, Kind::Txb, 400), 64);
     }
 }

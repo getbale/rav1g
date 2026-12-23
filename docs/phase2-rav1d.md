@@ -2318,10 +2318,12 @@ left. What would close the gap is under "Left" below.
   cell, the second frame waited until the first was half parsed ([memory.md](memory.md#the-wait-of-the-second-frame-in-parse-in-a-pool-at-half-candidate-2)).
   Since then the mode info pool at half is the default for a decoder above 1920x1088: 1020 chunks and
   537.6 MiB of device buffers at 4K (the numbers of this section are those of the pool of the worst
-  case, `-lowmemparts 1`).
+  case, `-lowmemparts 1`). Since 0.9.0-alpha.8 such a decoder begins with smaller pools still, and a frame
+  waits only for the frames of its own set ([memory.md](memory.md#small-pools-first)).
 - *A frame that does not fit* (only with a pool made smaller, `AV1_LOW_MEMORY_MODE_INFO` and
-  `_COEFS`) is a decode error of that frame when it is the oldest, nothing in front of it holds a
-  chunk and none is free: `MEMORY FAILED frame n: its blocks do not fit the mode info pool`.
+  `_COEFS`) was a decode error of that frame when it is the oldest, nothing in front of it holds a
+  chunk and none is free. Now the pool grows then ([memory.md](memory.md#small-pools-first)), and the frame is an
+  error only without the memory for that.
 - *Slots and grids.* A slot keeps what is laid out by the position of a tile in the frame and is
   read by address: the mode info grid (4.0 MiB at 4K), the wavefront grid (4.2), the block maps
   (7.2), the block index list (6.0), CDEF and loop restoration lists (2.3), the constants (1.0):

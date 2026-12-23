@@ -487,18 +487,15 @@ pub(crate) unsafe fn summary(dec: *mut Av1Core) {
         ));
         // The pools.
         let pool_names = ["mode_info_pool", "idct_coefs", "idct_blocks_unordered"];
-        let totals = (*dec).pools.as_deref().map_or((*dec).pool_total, |pools| pools.stats().total);
+        let sizes = (*dec).pools.as_deref().map(|pools| pools.stats()).unwrap_or_default();
         for pool in Kind::ALL {
             let kind = pool as usize;
-            let total = totals[kind];
+            let total = sizes.total[kind];
             // A pool below the worst case of a frame (the low memory parts) says so.
             let cells = (((*dec).max_width >> 6) * ((*dec).max_height >> 6)).max(1) as usize;
-            let rule = (*dec).pool_rule[kind];
-            let share = if total == (*dec).pool_total[kind] && rule < cells {
-                format!(" ({rule}/{cells} of the worst case of a frame)")
-            } else {
-                String::new()
-            };
+            let rule = sizes.rule[kind];
+            let share =
+                if rule < cells { format!(" ({rule}/{cells} of the worst case of a frame)") } else { String::new() };
             let bytes = (total * super::pool_buffers::chunk_bytes(pool)) as f64;
             let chunk_mib = mib(bytes) / total.max(1) as f64;
             let capacity = (total * CHUNK_ITEMS[kind]) as f64;

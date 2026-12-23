@@ -29,11 +29,12 @@ use crate::{Display, DisplayTransform, OutputKind, Settings, ToneCurve, Transfer
 
 /// The shared back buffer: one back buffer for all pipeline slots and a pool of 10 frame buffers.
 pub const RAV1G_LOW_MEMORY_SHARED_BACK_BUFFER: u32 = 1;
-/// A mode info pool of half the worst case of a frame: 55.8 MiB less for 3840x2160. A frame that needs
-/// more than the pool is a decode error.
+/// A mode info pool of half the worst case of a frame: 23.9 MiB less for 3840x2160. It grows when a frame
+/// needs more.
 pub const RAV1G_LOW_MEMORY_MODE_INFO: u32 = 2;
-/// A coefficient pool of four fifths of the worst case of a frame, likewise. In the default above
-/// 1920x1088.
+/// A coefficient pool of four fifths of the worst case of a frame, likewise: 12.0 MiB less for 3840x2160.
+/// A decoder with both parts, as it is by default above 1920x1088, begins with less than half of what they
+/// leave, another 47.7 MiB less, and moves to pools of these sizes when a stream needs them.
 pub const RAV1G_LOW_MEMORY_COEFS: u32 = 4;
 /// The three memory reductions above.
 pub const RAV1G_LOW_MEMORY_ALL: u32 = 7;
@@ -848,9 +849,12 @@ pub struct Rav1gSettings {
     /// going to allocate itself (output images that do not exist yet), or a negative value when that is
     /// not known. A creation whose device buffers would leave less than `RAV1G_MEMORY_GUARD_MARGIN` is
     /// refused (`Rav1gStatus::Memory`, a "MEMORY REFUSED" log line), and so is a palette buffer that would
-    /// leave less than a third of that (a decode error). It is called with `memory_available_context` on
-    /// the threads that create, use and destroy the decoder and on the decoder's own threads (a buffer that
-    /// grows while frames are parsed or recorded), for one decoder never by two threads at a time.
+    /// leave less than a third of that (a decode error). A decoder that begins with small pools
+    /// (`RAV1G_LOW_MEMORY_MODE_INFO` with `RAV1G_LOW_MEMORY_COEFS`, part of the default above 1920x1088) is counted
+    /// with the larger ones a stream may move it to, here and for `memory_headroom`. The callback is called with
+    /// `memory_available_context` on the threads that create, use and destroy the decoder and on the decoder's own
+    /// threads (a buffer that grows while frames are parsed or recorded), for one decoder never by two threads at a
+    /// time.
     pub memory_available: Option<unsafe extern "C" fn(context: *mut c_void) -> i64>,
     pub memory_available_context: *mut c_void,
     /// With `memory_available`: the bytes a creation should leave of what the callback returns, behind
@@ -926,9 +930,9 @@ pub struct Rav1gMemoryRequirements {
     /// `rav1g_decoder_configuration`).
     pub device_size: usize,
     /// Bytes of the device buffers that are only created when a stream needs them: one palette buffer per
-    /// pipeline slot, and what the buffers of the stages that are created with a part of their worst case
-    /// grow by on a frame that writes more blocks. An estimate, not a limit: what a frame needs is held against
-    /// `Rav1gSettings::memory_available` when it needs it.
+    /// pipeline slot, what the buffers of the stages that are created with a part of their worst case
+    /// grow by on a frame that writes more blocks, and larger pools. An estimate, not a limit: what a frame needs is
+    /// held against `Rav1gSettings::memory_available` when it needs it.
     pub device_size_deferred: usize,
 }
 
