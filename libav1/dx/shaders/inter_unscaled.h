@@ -18,12 +18,14 @@
 #define InterPixelMax 1023
 #define InterOffsetBits 21
 #define InterFilterLine filter_line_hbd
+#define InterFilterLine6 filter_line6_hbd
 #define InterLineBias (FilterLineAdd10bit >> FilterLineShift)
 #else
 #define InterSampleBytes 1
 #define InterPixelMax 255
 #define InterOffsetBits 19
 #define InterFilterLine filter_line
+#define InterFilterLine6 filter_line6
 #define InterLineBias (FilterLineAdd8bit >> FilterLineShift)
 #endif
 
@@ -56,28 +58,53 @@ int4 inter_load_row(int offset) {
 
 // One load/filter per input row, reused across the output rows whose eight-tap
 // windows overlap it. Unroll both loops to keep just the output accumulators
-// and the current input row live. The callers specialize horizontal at compile time.
+// and the current input row live. The callers specialize horizontal and outer at compile time. Without
+// |outer| the first and the last of the eight taps are zero, in both directions: two rows and a quarter
+// of the products less.
 InterPrediction inter_vertical(int column, int stride, int y, int height, int4 h0, int4 h1, int4 v0, int4 v1,
-                               bool horizontal) {
+                               bool horizontal, bool outer) {
   const int taps[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
   InterPrediction result;
   [unroll] for (int i = 0; i < InterRows; ++i) {
     result.row[i] = int4(0, 0, 0, 0);
   }
-  [unroll] for (int input_row = 0; input_row < InterRows + 7; ++input_row) {
+  const int first = outer ? 0 : 1;
+  [unroll] for (int input_row = first; input_row < InterRows + 7 - first; ++input_row) {
     const int address = column + stride * bits24(clamp(y + input_row, 0, height));
     int4 row;
-    if (horizontal) {
+    if (horizontal && outer) {
       row = InterFilterLine(dst_frame, address, h0, h1);
+    } else if (horizontal) {
+      row = InterFilterLine6(dst_frame, address, h0, h1);
     } else {
       row = inter_load_row(address);
     }
     [unroll] for (int output_row = 0; output_row < InterRows; ++output_row) {
       const int tap = input_row - output_row;
-      if (tap >= 0 && tap < 8) {
+      if (tap >= first && tap < 8 - first) {
         result.row[output_row] += row * taps[tap];
       }
     }
+  }
+  return result;
+}
+
+// The rows of the block alone: the identity vertical tap leaves four bits after the horizontal round.
+InterPrediction inter_horizontal(int column, int stride, int y, int height, int4 h0, int4 h1, bool outer) {
+  InterPrediction result;
+  [unroll] for (int i = 0; i < InterRows; ++i) {
+    const int address = column + stride * bits24(clamp(y + i, 0, height));
+    int4 row;
+    if (outer) {
+      row = InterFilterLine(dst_frame, address, h0, h1);
+    } else {
+      row = InterFilterLine6(dst_frame, address, h0, h1);
+    }
+#ifdef INTER_COMPOUND
+    result.row[i] = InterCompoundOffset + row;
+#else
+    result.row[i] = clamp(((8 - InterLineBias) + row) >> 4, 0, InterPixelMax);
+#endif
   }
   return result;
 }
@@ -109,16 +136,12 @@ InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, in
 #endif
       }
     } else {
-      // The identity vertical tap leaves four bits after the horizontal round.
       const int4 h0 = filter_taps(filter_h, 0);
       const int4 h1 = filter_taps(filter_h, 1);
-      [unroll] for (int i = 0; i < InterRows; ++i) {
-        const int4 row = InterFilterLine(dst_frame, column + stride * bits24(clamp(ref_y + 3 + i, 0, dims.y)), h0, h1);
-#ifdef INTER_COMPOUND
-        prediction.row[i] = InterCompoundOffset + row;
-#else
-        prediction.row[i] = clamp(((8 - InterLineBias) + row) >> 4, 0, InterPixelMax);
-#endif
+      [branch] if ((h0.x | h1.w) == 0) {
+        prediction = inter_horizontal(column, stride, ref_y + 3, dims.y, h0, h1, false);
+      } else {
+        prediction = inter_horizontal(column, stride, ref_y + 3, dims.y, h0, h1, true);
       }
     }
   } else {
@@ -126,7 +149,11 @@ InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, in
     const int4 v1 = filter_taps(filter_v, 1);
     [branch] if (phase_x == 0) {
       const int4 unused = int4(0, 0, 0, 0);
-      prediction = inter_vertical(center, stride, ref_y, dims.y, unused, unused, v0, v1, false);
+      [branch] if ((v0.x | v1.w) == 0) {
+        prediction = inter_vertical(center, stride, ref_y, dims.y, unused, unused, v0, v1, false, false);
+      } else {
+        prediction = inter_vertical(center, stride, ref_y, dims.y, unused, unused, v0, v1, false, true);
+      }
       // The identity horizontal tap scales samples by 16. The vertical taps
       // sum to 128, so the line bias is constant after the vertical round.
       [unroll] for (int i = 0; i < InterRows; ++i) {
@@ -137,8 +164,13 @@ InterPrediction inter_predict(int x, int y, int mv, uint flags, int refplane, in
 #endif
       }
     } else {
-      prediction = inter_vertical(column, stride, ref_y, dims.y, filter_taps(filter_h, 0), filter_taps(filter_h, 1),
-                                  v0, v1, true);
+      const int4 h0 = filter_taps(filter_h, 0);
+      const int4 h1 = filter_taps(filter_h, 1);
+      [branch] if ((h0.x | h1.w | v0.x | v1.w) == 0) {
+        prediction = inter_vertical(column, stride, ref_y, dims.y, h0, h1, v0, v1, true, false);
+      } else {
+        prediction = inter_vertical(column, stride, ref_y, dims.y, h0, h1, v0, v1, true, true);
+      }
       [unroll] for (int i = 0; i < InterRows; ++i) {
 #ifdef INTER_COMPOUND
         prediction.row[i] = ((64 + (1 << InterOffsetBits)) + prediction.row[i]) >> InterCompoundShift;
