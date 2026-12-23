@@ -45,7 +45,7 @@ tile ends.
 | `buffer prediction_blocks`, `buffer prediction_blocks_warp` | The records `gen_pred_blocks` writes on the GPU for a frame against the buffer. The counts are known on the CPU before the frame is recorded. |
 | `buffer idct_blocks` | The sorted transform blocks (GPU): as many as the frame's transform block records. |
 | `frame buffers` | The buffers of the pool that are out of it (a reference count above 0: named by a reference slot, the frame of a slot in flight, a reference such a frame still reads) at the setup of every frame, that frame's included: peak, the most frequent count, mean, and how many frames saw each count; and how often a frame found the pool empty and waited for a buffer. In a decoder whose frames take their buffer when they are recorded ([candidate 5](#the-frame-buffer-bound-at-the-recording-candidate-5)) the count is taken there: `out of the pool when a frame takes its buffer at its recording`. |
-| `references` | How many different frames the 8 reference slots name at the setup of a frame, the same way. |
+| `references` | How many different frames a frame refers to (the seven references of its header), the same way. The eight reference slots may hold more: frames this one does not refer to, kept for later ones. |
 | `palette` | Palette buffers created; frames that allow screen content tools (each binds a palette buffer of the size of a frame buffer); frames that have palette blocks; the bytes of the palette blocks of a frame (what a palette buffer really holds), peak and mean, and at once. |
 | `cpu bytes written` | CPU writes per frame into memory the GPU reads, mean and peak for all writes and for each part. It counts the mode info records (96 bytes each, down from 224 in the measurements below), the grid (4 bytes per 4x4 unit, down from 8), coefficients (an upper bound of 4 bytes per value up to the last nonzero one), transform block records (16 bytes), the block index list, CDEF lists, stage constants and palette blocks. This line leaves out the block-list counters, loop restoration units, film grain offsets and clears. The clears are reported by `-gputime`. |
 
@@ -102,10 +102,10 @@ with two frames in flight 78 %, 100 % and 100 %.
 | `j1080` | 4.2 % | 5.9 % | 0.0 % | 4.9 % |
 | conformance vectors, the most | 39.1 % | 55.5 % | 13.8 % | 93.8 % |
 
-**Frame buffers** (11 in the pool and 2 back buffers at 4K, 24.2 MiB each at 10 bits) and the frames
-the reference slots name:
+**Frame buffers** (11 in the pool and 2 back buffers at 4K, 24.2 MiB each at 10 bits) and the
+different frames a frame refers to:
 
-| Stream | Out of the pool: peak, typical, mean | Reference slots: peak, typical, mean |
+| Stream | Out of the pool: peak, typical, mean | References of a frame: peak, typical, mean |
 | --- | --- | --- |
 | `j4k40` | 9, 8, 7.7 | 3, 2, 2.1 |
 | `a1_8b4k_300` | 11, 11, 9.7 | 5, 5, 4.6 |
@@ -116,11 +116,13 @@ the reference slots name:
 | `j1080` (10 in the pool) | 8, 8, 7.4 | 3, 2, 2.2 |
 | conformance vectors, the most | 9 | 7 |
 
-No stream here has more than 5 different frames in its reference slots (7 in a conformance vector), yet
-three of the six 4K runs empty the pool: with two frames in parse on three slots, up to three frames
-are in flight with their own buffer and the references they read, which the reference slots have
-dropped by then. That part depends on how far the GPU is behind, so the console will show less; the
-reference counts are the stream's.
+No frame here refers to more than 5 different frames (7 in a conformance vector), yet three of the six
+4K runs empty the pool. Two things hold more. The eight reference slots keep frames that a frame does
+not refer to, for later ones: in two films they hold eight different frames nearly always (counted on
+2026-12-22; this page took the 5 for what the slots hold until then). And with two frames in parse on
+three slots, up to three frames are in flight with their own buffer and the references they read, which
+the reference slots may have dropped by then. That part depends on how far the GPU is behind, so the
+console will show less; the reference counts are the stream's.
 
 **Palette.** None of the 4K clips and not `j1080` has a frame that allows screen content tools: no
 palette buffer is created (0 of the 72.5 MiB). Three conformance vectors have palette blocks; the most
@@ -187,7 +189,7 @@ slots 74.1). By MiB, with the risk; the numbers above are local and from seven s
 | 2 | **Done at half, the default above 1920x1088**, [below](#the-wait-of-the-second-frame-in-parse-in-a-pool-at-half-candidate-2). Mode info pool at half, or a quarter, of the worst case | 55.8 or 83.7 MiB | At once at most 22.3 % (`d2`), 9 to 11 % elsewhere; one frame at most 12.9 %. The wait for the GPU exists and is tested (`poolwait`); a pool at half exists as `-lowmemparts 2`. | Low at half, medium at a quarter. A frame that alone does not fit is a decode error (`MEMORY FAILED`): at half an average block below 8x4 over a whole frame, at a quarter below 8x8; the low quantizer vectors reach 58 % at 352x288. A fallback would be a second buffer created on that frame, under the budget guard. More waits cost speed, not frames. |
 | 3 | **Done**, [below](#stage-buffers-sized-for-the-frames-candidate-3) (the index list without a pool). Stage buffers at a quarter, grown on the frame that needs more: `prediction_blocks`, `prediction_blocks_warp`, `idct_blocks`, and the block index list as a fourth pool | 33.7 MiB (0.75 x 44.9) and 13.5 MiB (0.75 x 18.0) | A frame's peak is 15.8 %, 3.6 %, 26.1 % and 11.5 % (`d2`), a few percent elsewhere. | Medium. The three GPU buffers are used by one command list at a time and their counts are known before the frame is recorded, so a frame that needs more can get a larger buffer first (the guard may refuse: then a decode error). The index list is written at the parse: a pool with a piece for a whole block ([step 5, "Left"](phase2-rav1d.md#step-5-the-pools)). |
 | 4 | **Done**, [below](#the-mode-info-record-field-by-field-candidate-4). Mode info record of 96 bytes | 31.9 MiB (of the 55.8 the pool has since 2) | The sink clears and fills 96 bytes a block where it used 224. | The shared layout changed for the sink, the block lists and the shader readers. The stage dumps hold the lists they produce equal. |
-| 5 | **Done as part 32 of the low memory parts, in the default above 1920x1088**, [below](#the-frame-buffer-bound-at-the-recording-candidate-5). The frame buffer bound at the recording | 24.2 MiB (11 to 10 in the pool) | The reference slots name at most 5 frames in these streams; the pool is emptied by the frames in flight. | Medium: the references of a frame in parse are resolved at the recording, through every error path of step 4. The floor stays 10 (8 references, a failed frame, the next frame): the measured 5 do not allow less, a stream may use 8. |
+| 5 | **Done as part 32 of the low memory parts, in the default above 1920x1088**, [below](#the-frame-buffer-bound-at-the-recording-candidate-5). The frame buffer bound at the recording | 24.2 MiB (11 to 10 in the pool) | A frame refers to at most 5 frames in these streams; the pool is emptied by the frames in flight and by what the slots keep for later frames. | Medium: the references of a frame in parse are resolved at the recording, through every error path of step 4. The floor stays 10 (8 references, a failed frame, the next frame): the measured 5 do not allow less, a stream may use 8. |
 | 6 | **Done as the part that exists (4, four fifths), in the default above 1920x1088**, [below](#the-coefficient-pool-at-four-fifths-candidate-6). Coefficient pool at three quarters | 15.0 MiB at three quarters, 12.0 at four fifths (the pool has 63 chunks for the ends of pieces that stay) | 62.4 % at once in `d2`, 10 to 26 % elsewhere. | Low, and little: `d2` would be near its waits, and half is not possible for it. A frame that needs more than the pool is a decode error. |
 | 7 | Palette blocks from a pool instead of a buffer of the size of a frame a slot | 0 MiB for film (no clip allows screen content tools); 72.5 MiB less on the first frame of a stream that does | 36 KB a frame at most where a buffer is 3.2 MiB. | Medium: the shaders address the palette buffer like the frame buffer. It removes a growth of 72.5 MiB that the budget guard can only refuse. |
 
