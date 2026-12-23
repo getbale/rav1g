@@ -304,6 +304,18 @@ pub const BLOCK_MAP_WARP: c_int = 32;
 /// The iterations a tile has lists for from its start on.
 const FIRST_ITERATIONS: c_int = 64;
 
+/// The list has at least `len` entries, the new ones of the default value. False if the process has no memory for them,
+/// where a plain `resize` would end it.
+pub fn ensure_list_len<T: Default>(list: &mut Vec<T>, len: usize) -> bool {
+    if list.len() < len {
+        if list.try_reserve(len - list.len()).is_err() {
+            return false;
+        }
+        list.resize_with(len, T::default);
+    }
+    true
+}
+
 /// The counters of a block map with the lists of `iterations` iterations of the wavefront. The last counter is behind the
 /// last list: where that ends.
 pub const fn block_map_len(iterations: c_int) -> usize {
@@ -329,6 +341,7 @@ pub unsafe fn start_block_map(tile: &mut av1_tile_data, store: *mut Vec<c_int>) 
 }
 
 /// The block map of the tile has lists for `iterations` iterations, the new ones empty. The map may lie elsewhere then.
+/// Without memory for them the thread panics, which ends the decoder with an error.
 ///
 /// # Safety
 /// `tile` has its `gen_block_map_store` ([`start_block_map`]), on the thread that counts its lists.
@@ -336,7 +349,8 @@ unsafe fn lists_for(tile: &mut av1_tile_data, iterations: c_int) {
     // SAFETY: the caller's contract.
     unsafe {
         let store = &mut *tile.gen_block_map_store.cast::<Vec<c_int>>();
-        store.resize(block_map_len(iterations), 0);
+        let enough = ensure_list_len(store, block_map_len(iterations));
+        assert!(enough, "no memory for the lists of {iterations} iterations of a tile");
         tile.gen_block_map_wrp = store.as_mut_ptr();
         tile.gen_block_map = tile.gen_block_map_wrp.add(BLOCK_MAP_WARP as usize);
     }

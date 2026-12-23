@@ -20,7 +20,7 @@ use std::ffi::{c_int, c_void};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 
-use super::blocks::{WaveColumn, WaveEdges};
+use super::blocks::{WaveColumn, WaveEdges, ensure_list_len};
 use super::completion::start_completion_thread;
 use super::create::to_mib;
 use super::log::log;
@@ -687,7 +687,7 @@ pub(crate) unsafe fn rav1g_setup_frame_begin(pbi: *mut AV1Decoder, cm: *mut AV1_
 }
 
 /// [`rav1g_setup_frame_begin`], which is this with `current`. Returns the slot of the frame, and 0 or
-/// what the setup failed with: [`SETUP_NO_PALETTE`], [`SETUP_NO_EDGES`], or [`SETUP_STOPPED`], then maybe
+/// what the setup failed with: [`SETUP_NO_PALETTE`], [`SETUP_NO_LISTS`], or [`SETUP_STOPPED`], then maybe
 /// without a slot (null).
 ///
 /// `current`: the frame is the frame of the decoder, as it is with one frame in parse at a time: a
@@ -761,11 +761,20 @@ pub(crate) unsafe fn setup_frame_begin(
 
         td.tile_count = cm.tile_cols * cm.tile_rows;
         td.thread_count = (*pbi).max_threads.min(td.tile_count);
+        // The lists the parse fills. Without memory for one of them the frame is an error, below.
+        let tiles = usize::try_from(td.tile_count).unwrap_or(0);
+        let (cols, rows) = super::residual::areas(buf.crop_widths[0], buf.crop_heights[0]);
+        td.residual_areas.clear();
+        let has_lists = ensure_list_len(&mut td.pieces, tiles)
+            && ensure_list_len(&mut td.index_lists, tiles)
+            && ensure_list_len(&mut td.block_maps, tiles)
+            && ensure_list_len(&mut td.residual_areas, (cols * rows) as usize)
+            && wave_edges_for_frame(cm, td);
+        td.tile_residual_areas = td.residual_areas.as_mut_ptr();
+        td.residual_cols = cols;
         if let Some(pools) = (*dec).pools.as_deref() {
             // The frame is the youngest of those that hold pieces of the pools; its tiles take theirs as
             // they are parsed.
-            let tiles = usize::try_from(td.tile_count).unwrap_or(0);
-            td.pieces.resize_with(tiles.max(td.pieces.len()), TilePieces::default);
             for pieces in &mut td.pieces {
                 pieces.mode_info.clear();
                 pieces.txb.clear();
@@ -777,9 +786,7 @@ pub(crate) unsafe fn setup_frame_begin(
                 pieces.failure = None;
             }
             td.tile_pieces = td.pieces.as_mut_ptr();
-            td.index_lists.resize_with(tiles.max(td.index_lists.len()), Vec::new);
             td.tile_index_lists = td.index_lists.as_mut_ptr();
-            td.block_maps.resize_with(tiles.max(td.block_maps.len()), Vec::new);
             td.tile_block_maps = td.block_maps.as_mut_ptr();
             pools.begin(td.slot_index as usize, frame_cells(cm));
         }
@@ -789,7 +796,6 @@ pub(crate) unsafe fn setup_frame_begin(
         if td.perf_inter_mode != 0 {
             // Zeroed counters for the tiles of this frame; the vector keeps its memory from frame to
             // frame of the slot. Without memory for them the frame has no breakdown.
-            let tiles = usize::try_from(td.tile_count).unwrap_or(0);
             let counters = &mut td.perf_inter_tiles;
             counters.clear();
             if counters.try_reserve(tiles).is_ok() {
@@ -805,7 +811,6 @@ pub(crate) unsafe fn setup_frame_begin(
 
         td.intra_stats = [0; 4];
         td.intra_push_loops = 0;
-        let has_edges = wave_edges_for_frame(cm, td);
 
         td.is_hbd = c_int::from(buf.bit_depth > 8);
         let lib = (*dec).shader_lib;
@@ -816,11 +821,6 @@ pub(crate) unsafe fn setup_frame_begin(
         td.layout = std::mem::zeroed();
         td.layout.size = (*dec).fb_size as usize;
         layout_frame_buffer(&mut td.layout, buf.crop_widths[0], buf.crop_heights[0], td.is_hbd);
-        let (cols, rows) = super::residual::areas(buf.crop_widths[0], buf.crop_heights[0]);
-        td.residual_areas.clear();
-        td.residual_areas.resize((cols * rows) as usize, 0);
-        td.tile_residual_areas = td.residual_areas.as_mut_ptr();
-        td.residual_cols = cols;
 
         // A frame that is a value takes its frame buffer when it is recorded, in a decoder that was
         // created for that (`bind_frame_for_record`).
@@ -909,8 +909,8 @@ pub(crate) unsafe fn setup_frame_begin(
 
         // From here on the slot is in a state the next setup can take back (the frame's buffers and
         // references are counted), so a failure below is reported as a decode error of this frame.
-        let failure = if !has_edges {
-            SETUP_NO_EDGES
+        let failure = if !has_lists {
+            SETUP_NO_LISTS
         } else if !palette_buffer_for_frame(dec, cm, td) {
             SETUP_NO_PALETTE
         } else {
@@ -925,8 +925,8 @@ pub(crate) const SETUP_NO_PALETTE: c_int = 1;
 /// [`setup_frame_begin`]: a thread of the decoder has ended with a panic, and the slot or frame buffer the
 /// frame waited for never comes back (`Frames::abandon`).
 pub(crate) const SETUP_STOPPED: c_int = 2;
-/// [`setup_frame_begin`]: no memory for the edges of the frame's intra wavefront.
-pub(crate) const SETUP_NO_EDGES: c_int = 3;
+/// [`setup_frame_begin`]: no memory for the lists the parse of the frame fills, or for the edges of its intra wavefront.
+pub(crate) const SETUP_NO_LISTS: c_int = 3;
 
 /// The back buffers the frames share (`back_buffer0` with the shared back buffer, `back_buffer1`) get
 /// the description of the frame on `td`, which is reconstructed into a back buffer.
@@ -1779,6 +1779,18 @@ mod tests {
         assert_eq!((ybf.crop_widths[0], ybf.crop_heights[0], ybf.strides, ybf.flags), (352, 288, [416, 224], 8));
         assert_eq!(ybf.frame_size, 2 * (384 * 416 + 2 * 192 * 224));
         assert!(ybf.hw_buffer.is_null());
+    }
+
+    #[test]
+    fn a_list_the_process_has_no_memory_for_is_reported() {
+        let mut list = vec![7u64];
+        assert!(!ensure_list_len(&mut list, usize::MAX / 8));
+        assert_eq!(list, [7]);
+        // The entries that are there stay, also those behind the length that is asked for.
+        assert!(ensure_list_len(&mut list, 3));
+        assert_eq!(list, [7, 0, 0]);
+        assert!(ensure_list_len(&mut list, 1));
+        assert_eq!(list.len(), 3);
     }
 
     #[test]

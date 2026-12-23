@@ -443,6 +443,7 @@ impl av1_frame_thread_data {
     /// `room` entries behind the ones the tile has written: the list is the tile's own memory
     /// (`index_lists`), which grows here, and `av1_tile_data::gen_indexes` follows it. `tile` is the
     /// record the block lists have (`rav1g_parse::sink`: a copy of the host's while they are counted).
+    /// Without memory for them the thread panics, which ends the decoder with an error.
     ///
     /// # Safety
     /// The thread that counts the tile's block lists (the tile's thread, or the one that holds the claim
@@ -454,7 +455,7 @@ impl av1_frame_thread_data {
             let written = tile.gen_index_ptr.max(0) as usize;
             if written + room > indexes.capacity() {
                 indexes.set_len(written);
-                indexes.reserve(room);
+                assert!(indexes.try_reserve(room).is_ok(), "no memory for {room} more block indexes of a tile");
                 tile.gen_indexes = indexes.as_mut_ptr();
             }
         }

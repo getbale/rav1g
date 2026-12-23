@@ -69,7 +69,7 @@ use rav1g_parse::sink::{FrameFailure, FrameMemory, ModeInfoPiece, Sink, SinkHost
 
 use super::completion::{rav1g_decode_sef_begin, rav1g_decode_sef_submit, start_completion_thread};
 use super::frame::{
-    PaletteMap, SETUP_NO_EDGES, SETUP_NO_PALETTE, SETUP_NO_PIPELINE, SETUP_STOPPED, av1_reallocate_frame_buffer,
+    PaletteMap, SETUP_NO_LISTS, SETUP_NO_PALETTE, SETUP_NO_PIPELINE, SETUP_STOPPED, av1_reallocate_frame_buffer,
     av1_sequence_fits_decoder, describe_frame_without_buffer, more_coefs, more_mode_info, more_transform_blocks,
     rav1g_decode_frame_record, rav1g_decode_frame_submit, rav1g_setup_frame_begin, rav1g_setup_frame_end,
     release_frame, release_unsubmitted_frame, setup_frame_begin, setup_frame_end, setup_tile, superblock_parsed,
@@ -535,7 +535,7 @@ fn setup_failure(code: c_int) -> Option<&'static str> {
     match code {
         0 => None,
         SETUP_NO_PALETTE => Some("No palette buffer for a frame that allows screen content tools"),
-        SETUP_NO_EDGES => Some("No memory for the edges of the frame's intra wavefront"),
+        SETUP_NO_LISTS => Some("No memory for the lists the parse of the frame fills"),
         SETUP_STOPPED => Some("The decoder has stopped"),
         SETUP_NO_PIPELINE => Some("A compute pipeline state of the frame could not be created"),
         _ => Some("Failed to start GPU completion thread."),
