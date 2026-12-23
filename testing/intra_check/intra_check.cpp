@@ -892,9 +892,9 @@ static RunResult run_main(const Geometry &g, const Frame &f, std::vector<uint8_t
     srt[9] = offset;
     if (wi_count) {
       main_api->set_srt(srt);
-      const uint32_t groups = (wi_count + 255) >> 8;
+      const uint32_t groups = (wi_count + main_api->threads - 1) / main_api->threads;
       for (uint32_t group = 0; group < groups; ++group)
-        run_group(main_api, group, 256, &garbage);  // all threads of the group, as on a GPU
+        run_group(main_api, group, main_api->threads, &garbage);  // all threads of the group, as on a GPU
       if (cov) {
         cov->v1_dispatches++;
         cov->v1_groups += groups;

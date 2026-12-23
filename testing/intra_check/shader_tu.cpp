@@ -101,7 +101,7 @@ static void scramble(uint64_t *state) {
 
 static void run(uint32_t group, uint32_t thread) {
 #if SHADER_KIND == 0
-  shader_main(uint3(group * 256 + thread, 0, 0)); /* numthreads(256, 1, 1), SV_DispatchThreadID */
+  shader_main(uint3(group * WG_SIZE + thread, 0, 0)); /* numthreads(WG_SIZE, 1, 1), SV_DispatchThreadID */
 #elif defined(SHADER_FILTER_LEGACY)
   /* numthreads(8, 8, 1): SV_DispatchThreadID, SV_GroupID */
   shader_main(uint3(group * 8 + (thread & 7), thread >> 3, 0), uint3(group, 0, 0));
@@ -116,7 +116,7 @@ static void run(uint32_t group, uint32_t thread) {
 }  // namespace SHADER_NS
 
 #if SHADER_KIND == 0
-#define SHADER_THREADS 256
+#define SHADER_THREADS WG_SIZE
 #elif defined(SHADER_FILTER_LEGACY)
 #define SHADER_THREADS 64
 #elif SHADER_KIND == 1
