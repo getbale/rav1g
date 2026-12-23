@@ -39,9 +39,9 @@ call that sends the data, ends the parse instead of leaving the sender waiting, 
 panic and the way the data is read are on a path that is taken.
 
 `upstream_diff.sh <checkout of rav1d at the commit>` holds the directory against upstream: every file
-is upstream's byte for byte, or one of the sixteen changed files below, or one of the five files of
+is upstream's byte for byte, or one of the seventeen changed files below, or one of the five files of
 rav1g (`PATCHES.md`, `UPSTREAM`, `upstream_diff.sh`, `src/parse.rs`, `src/parse_stats.rs`). It writes the diff of the changed
-files (+1624 −5352 lines at this commit) for a review. CI runs it (job `rav1d`).
+files (+2289 −5369 lines) for a review. CI runs it (job `rav1d`), and so does `testing/precheck.sh`.
 
 Size: 68 files, 1.5 MB, 40,000 lines here; upstream has 1,364 files (296 under `src`, 329,000 lines
 there).
