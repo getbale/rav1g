@@ -35,6 +35,40 @@ struct IdctFrameData {
 
 const _: () = assert!(TX_TYPES == 20);
 
+/// Where the scans of each transform size start in `Av1Core::idct_scans` (three orders of 32-bit positions,
+/// at a multiple of 256 bytes, as a constant block needs it), and the bytes of all of them at the end.
+const SCAN_STARTS: [usize; TX_SIZES_ALL as usize + 1] = {
+    let mut starts = [0; TX_SIZES_ALL as usize + 1];
+    let mut size = 0;
+    while size < TX_SIZES_ALL as usize {
+        let bytes = (TX_SIZE_WIDE[size] * TX_SIZE_HIGH[size]) as usize * 3 * 4;
+        starts[size + 1] = starts[size] + ((bytes + 255) & !255);
+        size += 1;
+    }
+    starts
+};
+pub(crate) const SCAN_BYTES: usize = SCAN_STARTS[TX_SIZES_ALL as usize];
+
+/// The three scan orders of every transform size, as the shaders index them. A transform 64 wide has
+/// coefficients in its left half only; its scans count in rows of 32 and become rows of 64. A transform with a
+/// side of 64 has coefficients in 32 of them only, and its scan is that of the 32: shorter than the block. The
+/// positions behind the scan are never reached; they are 0.
+pub(crate) fn fill_scans(bytes: &mut [u8]) {
+    bytes.fill(0);
+    for (tx_size, scans) in super::libaom::IDCT_SCANS.iter().enumerate() {
+        let (block_w, block_h) = (TX_SIZE_WIDE[tx_size] as usize, TX_SIZE_HIGH[tx_size] as usize);
+        for (order, &scan) in scans.iter().enumerate() {
+            let start = SCAN_STARTS[tx_size] + order * block_w * block_h * 4;
+            let (entries, _) = bytes[start..start + block_w * block_h * 4].as_chunks_mut::<4>();
+            for (entry, &position) in entries.iter_mut().zip(scan) {
+                let position = c_int::from(position);
+                let index = if block_w > 32 { (position & 31) + (position / 32) * 64 } else { position };
+                *entry = index.to_ne_bytes();
+            }
+        }
+    }
+}
+
 /// The front of `av1_idct_run` of the C++: the residual buffer is cleared and the transform blocks of
 /// the tiles are sorted by type. Neither reads anything another stage of the frame writes, so with the
 /// merged front (`frame::record_front`) both run in the step of gen_pred_blocks and the list passes, and
@@ -130,6 +164,7 @@ pub(crate) unsafe fn idct_run(dec: *mut Av1Core) {
         let commands = commands(dec);
         let residuals = buffer((*dec).idct_residuals);
         let blocks = buffer((*dec).idct_blocks);
+        let scans = buffer((*dec).idct_scans);
         let frame_buffer = &*td.frame_buffer;
 
         let frame = alloc_constants::<IdctFrameData>(&mut td.command_buffer);
@@ -168,34 +203,10 @@ pub(crate) unsafe fn idct_run(dec: *mut Av1Core) {
             let tx_size = if tx_type == TX_SIZES_ALL as usize { TX_4X4 as usize } else { tx_type };
             let block_w = TX_SIZE_WIDE[tx_size] as usize;
             let block_h = TX_SIZE_HIGH[tx_size] as usize;
-            let block_size = block_w * block_h;
             let work_items_per_block = block_w.min(block_h) as c_int;
-
-            // The three scan orders of the size, as the shader indexes them. A transform 64 wide has
-            // coefficients in its left half only; its scans count in rows of 32 and become rows of 64.
-            let scans = alloc_constant_bytes(&mut td.command_buffer, block_size * 3 * 4);
-            let gpu_scans = scans.data.cast::<c_int>();
-            for (order, &scan) in super::libaom::IDCT_SCANS[tx_size].iter().enumerate() {
-                let dst = std::slice::from_raw_parts_mut(gpu_scans.add(order * block_size), block_size);
-                // A transform with a side of 64 has coefficients in 32 of them only, and its scan is that
-                // of the 32: shorter than the block. The positions behind the scan are never reached
-                // (the C read them from whatever followed the table); they are 0 here.
-                dst.fill(0);
-                if block_w > 32 {
-                    for (dst, &position) in dst.iter_mut().zip(scan) {
-                        let position = c_int::from(position);
-                        *dst = (position & 31) + (position / 32) * 64;
-                    }
-                } else {
-                    for (dst, &position) in dst.iter_mut().zip(scan) {
-                        *dst = c_int::from(position);
-                    }
-                }
-            }
-
             let inline = [offset, work_items_per_block * count];
             commands.set_pipeline(shader);
-            commands.bind_constants(3, scans.location);
+            commands.bind_constants(3, scans.location().offset(SCAN_STARTS[tx_size] as u64));
             commands.set_inline_constants(5, &inline, 0);
             commands.dispatch(((inline[1] + 63) / 64) as u32, 1, 1);
         }

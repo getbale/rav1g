@@ -477,6 +477,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     let (wedge_mask_bytes, warped_filter_bytes) =
         (super::libaom::WEDGE_MASK_BUF_BYTES, size_of_val(&super::libaom::WARPED_FILTER));
     request!(assign, dec.inter_mask_lut, mem.buffer(wedge_mask_bytes * 2, DeviceOnlyConst, c"inter_mask_lut", -1));
+    request!(assign, dec.idct_scans, mem.buffer(super::transform::SCAN_BYTES, DeviceOnlyConst, c"idct_scans", -1));
     request!(
         assign,
         dec.inter_warp_filter,

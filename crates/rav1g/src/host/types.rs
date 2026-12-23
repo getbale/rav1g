@@ -476,6 +476,8 @@ pub struct Av1Core {
     pub idct_blocks: *mut GpuBufferObject,
     pub idct_residuals: *mut GpuBufferObject,
     pub frame_buffer_pool: *mut GpuBufferObject,
+    /// The scan orders of the transform sizes (`transform::fill_scans`).
+    pub idct_scans: *mut GpuBufferObject,
     pub inter_mask_lut: *mut GpuBufferObject,
     pub inter_warp_filter: *mut GpuBufferObject,
     pub mode_info_pool: *mut GpuBufferObject,

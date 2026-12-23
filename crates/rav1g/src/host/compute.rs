@@ -1063,7 +1063,9 @@ pub(crate) unsafe fn upload_luts(dec: *mut Av1Core) -> i32 {
     let buffer = |object: *mut GpuBufferObject| unsafe {
         object.as_ref().and_then(|object| Some((BufferRef::from_raw(&object.dev)?, object.size)))
     };
-    let (Some(masks), Some(warp)) = (buffer(dec.inter_mask_lut), buffer(dec.inter_warp_filter)) else {
+    let (Some(masks), Some(warp), Some(scans)) =
+        (buffer(dec.inter_mask_lut), buffer(dec.inter_warp_filter), buffer(dec.idct_scans))
+    else {
         return E_POINTER.0;
     };
 
@@ -1077,6 +1079,7 @@ pub(crate) unsafe fn upload_luts(dec: *mut Av1Core) -> i32 {
     let mut uploads = [
         Upload { dst: masks.0, size: masks.1, fill: &mut fill_masks },
         Upload { dst: warp.0, size: warp.1, fill: &mut fill_warp },
+        Upload { dst: scans.0, size: scans.1, fill: &mut super::transform::fill_scans },
     ];
     match Device::new(device).upload(Queue::new(queue), &mut uploads) {
         Ok(()) => 0,
