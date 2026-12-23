@@ -237,10 +237,10 @@ impl FramePoolGuard<'_> {
     }
 }
 
-/// Starts a thread of the decoder (the pipeline workers, the completion thread). An error when the
-/// system has no thread to give: `std::thread::spawn` would panic then, and a panic in a function the C
-/// calls ends the process.
-pub(crate) fn spawn_thread<F>(run: F) -> std::io::Result<std::thread::JoinHandle<()>>
+/// Starts a thread of the decoder (the pipeline workers, the completion thread) with a name that debuggers
+/// and profilers show. An error when the system has no thread to give: `std::thread::spawn` would panic
+/// then, and a panic in a function the C calls ends the process.
+pub(crate) fn spawn_thread<F>(name: &str, run: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: FnOnce() + Send + 'static,
 {
@@ -248,7 +248,7 @@ where
     if spawn_test::FAIL.get() {
         return Err(std::io::Error::other("no thread (the test asked for this failure)"));
     }
-    std::thread::Builder::new().spawn(run)
+    std::thread::Builder::new().name(name.into()).spawn(run)
 }
 
 /// For the tests of what a caller does without a thread.
