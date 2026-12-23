@@ -207,6 +207,105 @@ int4 filter_line_hbd(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fk
   return i24(sum);
 }
 
+// The same for a filter whose outer taps are zero, as they are in all filters but the sharp one (AV1 7.11.3.4,
+// Subpel_Filters). |offset| is the place of the sample under the first of the eight taps here too.
+int4 filter_line6(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkernel1) {
+  offset += 1;
+  uint3 l = ref.Load3(offset & (~3));
+  uint shift = (offset & 3) * 8;
+  l.x = (l.x >> shift) | ((l.y << (24 - shift)) << 8);
+  l.y = (l.y >> shift) | ((l.z << (24 - shift)) << 8);
+  l.z = l.z >> shift;
+  int4 sum = {0, 0, 0, 0};
+
+  sum.x += fkernel0.y * (int)((l.x >> 0) & 0xff);
+  sum.y += fkernel0.y * (int)((l.x >> 8) & 0xff);
+  sum.z += fkernel0.y * (int)((l.x >> 16) & 0xff);
+  sum.w += fkernel0.y * (int)((l.x >> 24) & 0xff);
+
+  sum.x += fkernel0.z * (int)((l.x >> 8) & 0xff);
+  sum.y += fkernel0.z * (int)((l.x >> 16) & 0xff);
+  sum.z += fkernel0.z * (int)((l.x >> 24) & 0xff);
+  sum.w += fkernel0.z * (int)((l.y >> 0) & 0xff);
+
+  sum.x += fkernel0.w * (int)((l.x >> 16) & 0xff);
+  sum.y += fkernel0.w * (int)((l.x >> 24) & 0xff);
+  sum.z += fkernel0.w * (int)((l.y >> 0) & 0xff);
+  sum.w += fkernel0.w * (int)((l.y >> 8) & 0xff);
+
+  sum.x += fkernel1.x * (int)((l.x >> 24) & 0xff);
+  sum.y += fkernel1.x * (int)((l.y >> 0) & 0xff);
+  sum.z += fkernel1.x * (int)((l.y >> 8) & 0xff);
+  sum.w += fkernel1.x * (int)((l.y >> 16) & 0xff);
+
+  sum.x += fkernel1.y * (int)((l.y >> 0) & 0xff);
+  sum.y += fkernel1.y * (int)((l.y >> 8) & 0xff);
+  sum.z += fkernel1.y * (int)((l.y >> 16) & 0xff);
+  sum.w += fkernel1.y * (int)((l.y >> 24) & 0xff);
+
+  sum.x += fkernel1.z * (int)((l.y >> 8) & 0xff);
+  sum.y += fkernel1.z * (int)((l.y >> 16) & 0xff);
+  sum.z += fkernel1.z * (int)((l.y >> 24) & 0xff);
+  sum.w += fkernel1.z * (int)((l.z >> 0) & 0xff);
+
+  sum.x = (sum.x + FilterLineAdd8bit) >> FilterLineShift;
+  sum.y = (sum.y + FilterLineAdd8bit) >> FilterLineShift;
+  sum.z = (sum.z + FilterLineAdd8bit) >> FilterLineShift;
+  sum.w = (sum.w + FilterLineAdd8bit) >> FilterLineShift;
+  return i24(sum);
+}
+
+int4 filter_line6_hbd(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkernel1) {
+  offset += 2;
+  const int shift = 8 * (offset & 2);
+  offset &= ~3;
+  uint4 l0 = ref.Load4(offset);
+  uint l1 = ref.Load(offset + 16);
+
+  l0.x = (l0.x >> shift) | ((l0.y << (24 - shift)) << 8);
+  l0.y = (l0.y >> shift) | ((l0.z << (24 - shift)) << 8);
+  l0.z = (l0.z >> shift) | ((l0.w << (24 - shift)) << 8);
+  l0.w = (l0.w >> shift) | ((l1 << (24 - shift)) << 8);
+  l1 = l1 >> shift;
+  int4 sum = {0, 0, 0, 0};
+
+  sum.x += fkernel0.y * (int)((l0.x >> 0) & 0xffff);
+  sum.y += fkernel0.y * (int)((l0.x >> 16) & 0xffff);
+  sum.z += fkernel0.y * (int)((l0.y >> 0) & 0xffff);
+  sum.w += fkernel0.y * (int)((l0.y >> 16) & 0xffff);
+
+  sum.x += fkernel0.z * (int)((l0.x >> 16) & 0xffff);
+  sum.y += fkernel0.z * (int)((l0.y >> 0) & 0xffff);
+  sum.z += fkernel0.z * (int)((l0.y >> 16) & 0xffff);
+  sum.w += fkernel0.z * (int)((l0.z >> 0) & 0xffff);
+
+  sum.x += fkernel0.w * (int)((l0.y >> 0) & 0xffff);
+  sum.y += fkernel0.w * (int)((l0.y >> 16) & 0xffff);
+  sum.z += fkernel0.w * (int)((l0.z >> 0) & 0xffff);
+  sum.w += fkernel0.w * (int)((l0.z >> 16) & 0xffff);
+
+  sum.x += fkernel1.x * (int)((l0.y >> 16) & 0xffff);
+  sum.y += fkernel1.x * (int)((l0.z >> 0) & 0xffff);
+  sum.z += fkernel1.x * (int)((l0.z >> 16) & 0xffff);
+  sum.w += fkernel1.x * (int)((l0.w >> 0) & 0xffff);
+
+  sum.x += fkernel1.y * (int)((l0.z >> 0) & 0xffff);
+  sum.y += fkernel1.y * (int)((l0.z >> 16) & 0xffff);
+  sum.z += fkernel1.y * (int)((l0.w >> 0) & 0xffff);
+  sum.w += fkernel1.y * (int)((l0.w >> 16) & 0xffff);
+
+  sum.x += fkernel1.z * (int)((l0.z >> 16) & 0xffff);
+  sum.y += fkernel1.z * (int)((l0.w >> 0) & 0xffff);
+  sum.z += fkernel1.z * (int)((l0.w >> 16) & 0xffff);
+  sum.w += fkernel1.z * (int)((l1 >> 0) & 0xffff);
+
+  sum.x = (sum.x + FilterLineAdd10bit) >> FilterLineShift;
+  sum.y = (sum.y + FilterLineAdd10bit) >> FilterLineShift;
+  sum.z = (sum.z + FilterLineAdd10bit) >> FilterLineShift;
+  sum.w = (sum.w + FilterLineAdd10bit) >> FilterLineShift;
+  return i24(sum);
+}
+
 int2 filter_line2(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkernel1) {
   uint4 l = ref.Load4(offset & (~3));
   uint shift = (offset & 3) * 8;
