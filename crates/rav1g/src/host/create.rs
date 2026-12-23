@@ -1088,14 +1088,20 @@ unsafe fn log_memory_summary(is_error: bool, label: &str, dec: &Av1Core, rcfg: &
             slot_buffers += 1;
         }
     }
+    let frame_buffer = if late_frame_buffer(rcfg.low_memory) {
+        String::new()
+    } else {
+        format!(
+            "; a slot above {FrameThreadDataDefault} also adds one frame buffer, {:.1} MiB",
+            to_mib(dec.fb_size as u64)
+        )
+    };
     log(
         is_error,
         &format!(
             "MEMORY {label} per slot: {slot_own} bytes ({:.1} MiB) in {slot_buffers} own buffers, and nothing of \
-             the pools; a slot above {} also adds one frame buffer, {:.1} MiB",
+             the pools{frame_buffer}",
             to_mib(slot_own as u64),
-            FrameThreadDataDefault,
-            to_mib(dec.fb_size as u64)
         ),
     );
 
