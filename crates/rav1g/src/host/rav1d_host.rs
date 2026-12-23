@@ -85,8 +85,8 @@ use crate::sys;
 
 use crate::sys::{
     AV1_COMMON, AV1Decoder, INVALID_IDX, REF_NO_SCALE, RESTORE_NONE, RESTORE_SGRPROJ, RESTORE_SWITCHABLE,
-    RESTORE_WIENER, RefCntBuffer, TileInfo, WarpedMotionParams, aom_film_grain_t, aom_hdr_metadata_t,
-    av1_decoded_frame_buffer_t, av1_tile_data,
+    RESTORE_WIENER, RefCntBuffer, RestorationInfo, RestorationUnitInfo, TileInfo, WarpedMotionParams, aom_film_grain_t,
+    aom_hdr_metadata_t, av1_decoded_frame_buffer_t, av1_tile_data,
 };
 
 /// `SCALE_NUMERATOR` of `av1/common/scale.h`: the superres denominator of a frame that is not scaled.
@@ -542,6 +542,25 @@ fn setup_failure(code: c_int) -> Option<&'static str> {
     }
 }
 
+const NO_RESTORATION_MEMORY: &str = "No memory for the loop restoration units of the frame";
+
+/// Room in `memory` for the units of the planes that have loop restoration, by the counts of the frame's header (a
+/// plane the stream doesn't have has none). False if the process has no memory for them.
+fn room_for_restoration(memory: &mut [Vec<RestorationUnitInfo>; 3], planes: &[RestorationInfo; 3]) -> bool {
+    memory.iter_mut().zip(planes).all(|(memory, plane)| {
+        let units = usize::try_from(plane.units_per_tile).unwrap_or(0);
+        if plane.frame_restoration_type == RESTORE_NONE as u8 || memory.len() >= units {
+            return true;
+        }
+        let enough = memory.try_reserve_exact(units - memory.len()).is_ok();
+        if enough {
+            // SAFETY: a struct of numbers.
+            memory.resize_with(units, || unsafe { std::mem::zeroed() });
+        }
+        enough
+    })
+}
+
 /// The header of the frame in the structs of the entropy decoder: what `read_uncompressed_header` of
 /// `av1/decoder/decodeframe.c` leaves there of what the host reads. A field libaom does not write for a
 /// frame is not written here either, so that it holds what an earlier frame left, as it does there.
@@ -977,7 +996,9 @@ impl SlotHost {
             let cm = &raw mut (*pbi).common;
             let mut perf_start = 0;
             let (td, begun) = setup_frame_begin(pbi, cm, &mut perf_start, false);
-            let failed = setup_failure(begun).or_else(|| setup_failure(setup_frame_end(dec, td, cm, perf_start)));
+            let failed = setup_failure(begun)
+                .or_else(|| setup_failure(setup_frame_end(dec, td, cm, perf_start)))
+                .or_else(|| (!room_for_restoration(&mut entry.lr, &(*cm).rst_info)).then_some(NO_RESTORATION_MEMORY));
             if let Some(what) = failed {
                 if !td.is_null() {
                     release_frame(dec, td);
@@ -997,18 +1018,10 @@ impl SlotHost {
             (&raw mut entry.header.mb).copy_from_nonoverlapping(&raw const (*pbi).mb, 1);
             (&raw mut entry.header.common).copy_from_nonoverlapping(cm, 1);
             // The loop restoration units of the frame: memory of its own, which its tiles write.
-            let planes = if frame.seq_hdr.monochrome != 0 { 1 } else { 3 };
-            for p in 0..planes {
-                let rsi = &mut entry.header.common.rst_info[p];
-                if rsi.frame_restoration_type == RESTORE_NONE as u8 {
-                    continue;
+            for (rsi, memory) in entry.header.common.rst_info.iter_mut().zip(&mut entry.lr) {
+                if rsi.frame_restoration_type != RESTORE_NONE as u8 {
+                    rsi.unit_info = memory.as_mut_ptr();
                 }
-                let units = usize::try_from(rsi.units_per_tile).unwrap_or(0);
-                let memory = &mut entry.lr[p];
-                if memory.len() < units {
-                    memory.resize_with(units, || std::mem::zeroed());
-                }
-                rsi.unit_info = memory.as_mut_ptr();
             }
             // The references: the frame's own description (the one reference it has since it was
             // taken), and those of the frames it is predicted from.
@@ -2026,6 +2039,29 @@ mod tests {
         assert_eq!(obu_size(&[0x30, 1, 2]), None);
         assert_eq!(obu_size(&[]), None);
         assert_eq!(obu_size(&[0x32, 0x80]), None);
+    }
+
+    #[test]
+    fn a_plane_with_restoration_has_room_for_its_units() {
+        let plane = |kind, units_per_tile| RestorationInfo {
+            frame_restoration_type: kind as u8,
+            restoration_unit_size: 64,
+            units_per_tile,
+            vert_units_per_tile: 1,
+            horz_units_per_tile: units_per_tile,
+            unit_info: std::ptr::null_mut(),
+            optimized_lr: 0,
+        };
+        let mut memory = [Vec::new(), Vec::new(), Vec::new()];
+        let lens = |memory: &[Vec<RestorationUnitInfo>; 3]| [0, 1, 2].map(|p| memory[p].len());
+        // The count of a plane without restoration is one of an earlier frame.
+        let first = [plane(RESTORE_WIENER, 7), plane(RESTORE_NONE, 9), plane(RESTORE_SGRPROJ, 2)];
+        assert!(room_for_restoration(&mut memory, &first));
+        assert_eq!(lens(&memory), [7, 0, 2]);
+        // Memory a frame before needed stays.
+        let second = [plane(RESTORE_WIENER, 4), plane(RESTORE_SWITCHABLE, 3), plane(RESTORE_NONE, 0)];
+        assert!(room_for_restoration(&mut memory, &second));
+        assert_eq!(lens(&memory), [7, 3, 2]);
     }
 
     /// `rav1g_decoder_flush` right after the creation (before the parser exists, which the first decode
