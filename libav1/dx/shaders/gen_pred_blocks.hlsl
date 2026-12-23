@@ -931,14 +931,19 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
         need_above = 0;
       }
 
+      // None is outside the frame (AV1 5.11.35): a block of 4x4 transforms at the frame's edge can have many there.
+      const int max_cnt_x_uv = ((cb_mi_cols >> 1) - mi_col_uv + (1 << txw_uv) - 1) >> txw_uv;
+      const int max_cnt_y_uv = ((cb_mi_rows >> 1) - mi_row_uv + (1 << txh_uv) - 1) >> txh_uv;
       const int cnt_y_uv = 1 << (bh_log_uv - txh_uv - unit_y_log);
       const int cnt_x_uv = 1 << (bw_log_uv - txw_uv - unit_x_log);
       for (int unit_y = 0; unit_y <= unit_y_log; ++unit_y) {
         for (int unit_x = 0; unit_x <= unit_x_log; ++unit_x) {
-          for (int suby = 0; suby < cnt_y_uv; ++suby) {
-            for (int subx = 0; subx < cnt_x_uv; ++subx) {
-              const int x = subx + unit_x * cnt_x_uv;
-              const int y = suby + unit_y * cnt_y_uv;
+          const int x_start = unit_x * cnt_x_uv;
+          const int x_end = min(x_start + cnt_x_uv, max_cnt_x_uv);
+          const int y_start = unit_y * cnt_y_uv;
+          const int y_end = min(y_start + cnt_y_uv, max_cnt_y_uv);
+          for (int y = y_start; y < y_end; ++y) {
+            for (int x = x_start; x < x_end; ++x) {
               const int col = mi_col_uv + (x << txw_uv);
               const int row = mi_row_uv + (y << txh_uv);
               const int subblk_w = 1 << txw_uv;

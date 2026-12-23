@@ -1685,7 +1685,9 @@ tile and plane):
   reads it.
 - One more thing of the old function that the new one has to repeat to give the same lists: a
   chroma transform block outside the frame (the chroma loop has no clip at the frame's edge) has
-  counts below zero and reads nothing, not even the corner.
+  counts below zero and reads nothing, not even the corner. (Until 0.9.0-alpha.9: the chroma loops
+  of the host and of `gen_pred_blocks.hlsl` end at the frame's edge now, as `transform_block` of AV1
+  5.11.35 does, and no count is below zero.)
 - **Idle.** Most blocks of most frames are inter blocks with no intra block near them, and entering
   their "no iteration" is all the edges would cost them. So a tile keeps its edges only while it
   has transform blocks of the wavefront near (`WaveEdges::idle`): it starts idle, and it goes idle

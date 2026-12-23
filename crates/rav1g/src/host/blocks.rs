@@ -845,7 +845,7 @@ impl IntraPlane {
     #[inline]
     fn edge_limits(&self, delta: i8, filter: bool) -> IntraEdgeLimits {
         let corner = self.need(NEED_ABOVE_LEFT_LUT) && !self.is_intrabc;
-        let mut limits = IntraEdgeLimits { above: c_int::MAX, left: c_int::MAX, corner, clipped_corner: corner };
+        let mut limits = IntraEdgeLimits { above: c_int::MAX, left: c_int::MAX, corner };
         if self.is_intrabc || filter {
             return limits;
         }
@@ -877,17 +877,11 @@ struct IntraEdgeLimits {
     above: c_int,
     left: c_int,
     corner: bool,
-    clipped_corner: bool,
 }
 
 impl IntraEdgeLimits {
     #[inline(always)]
     fn dependencies(&self, have_top: bool, have_left: bool, above: c_int, left: c_int) -> (c_int, c_int, c_int) {
-        // Chroma transform units clipped outside the frame can have negative availability.
-        // Keep the conservative dependencies there.
-        if above < 0 || left < 0 {
-            return (c_int::from(have_top && have_left && self.clipped_corner), above, left);
-        }
         let corner = c_int::from(have_top && have_left && self.corner);
         let above_limit = self.above.max(c_int::from(left == 0));
         let left_limit = self.left.max(c_int::from(above == 0));
@@ -1579,6 +1573,12 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                     let y = suby + unit_y * cnt_y;
                                     let col_off = x << txw;
                                     let row_off = y << txh;
+                                    // None is outside the frame (AV1 5.11.35).
+                                    if mi_col_uv + col_off >= (*cm).mi_cols >> 1
+                                        || mi_row_uv + row_off >= (*cm).mi_rows >> 1
+                                    {
+                                        continue;
+                                    }
                                     let have_top = y != 0 || xd.chroma_up_available != 0;
                                     let have_left = x != 0 || xd.chroma_left_available != 0;
                                     let mut above_available = c_int::from(have_top);
@@ -1795,17 +1795,16 @@ const RULE_NEED_LEFT: u16 = 1 << 1;
 const RULE_NEED_RIGHT: u16 = 1 << 2;
 const RULE_NEED_BOT: u16 = 1 << 3;
 const RULE_CORNER: u16 = 1 << 4;
-const RULE_CLIPPED_CORNER: u16 = 1 << 5;
 /// The units of the row above it reads: the transform block's width, its height, or all there are.
-const RULE_ABOVE_W: u32 = 6;
-const RULE_ABOVE_H: u32 = 7;
-const RULE_ABOVE_ALL: u32 = 8;
+const RULE_ABOVE_W: u32 = 5;
+const RULE_ABOVE_H: u32 = 6;
+const RULE_ABOVE_ALL: u32 = 7;
 /// The same of the column to the left: height, width, all.
-const RULE_LEFT_H: u32 = 9;
-const RULE_LEFT_W: u32 = 10;
-const RULE_LEFT_ALL: u32 = 11;
+const RULE_LEFT_H: u32 = 8;
+const RULE_LEFT_W: u32 = 9;
+const RULE_LEFT_ALL: u32 = 10;
 /// [`intra_kind`], three bits.
-const RULE_KIND: u32 = 12;
+const RULE_KIND: u32 = 11;
 /// The row of filter intra, behind the 14 modes.
 const RULE_FILTER_INTRA: usize = 14 * 8;
 
@@ -1833,7 +1832,7 @@ const fn intra_rules() -> [u16; 15 * 8] {
             rule |= RULE_NEED_BOT;
         }
         if NEED_ABOVE_LEFT_LUT >> mode & 1 != 0 {
-            rule |= RULE_CORNER | RULE_CLIPPED_CORNER;
+            rule |= RULE_CORNER;
         }
         let all = 1 << RULE_ABOVE_ALL | 1 << RULE_LEFT_ALL;
         if filter || mode > 8 {
@@ -2023,14 +2022,11 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
         };
         let (w, h) = (1 << txw, 1 << txh);
         let (plane_bw, plane_bh) = (1 << bw_log, 1 << bh_log);
-        // The units of the plane the transform blocks begin in: luma has none outside the frame.
-        let (col_end, row_end) = if CHROMA {
-            (plane_bw, plane_bh)
-        } else {
-            (plane_bw.min((*cm).mi_cols - mi_col), plane_bh.min((*cm).mi_rows - mi_row))
-        };
-        let (unit_w, unit_h) = (plane_bw >> b.unit_x_log, plane_bh >> b.unit_y_log);
         let (plane_col, plane_row) = (mi_col >> ss, mi_row >> ss);
+        // The units of the plane the transform blocks begin in: none is outside the frame (AV1 5.11.35).
+        let col_end = plane_bw.min(((*cm).mi_cols >> ss) - plane_col);
+        let row_end = plane_bh.min(((*cm).mi_rows >> ss) - plane_row);
+        let (unit_w, unit_h) = (plane_bw >> b.unit_x_log, plane_bh >> b.unit_y_log);
         let mode = if b.is_inter_intra {
             b.interintra_mode
         } else if CHROMA {
@@ -2151,16 +2147,8 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
                             c_int::from(have_left)
                         };
                         // What it waits for (`IntraEdgeLimits::dependencies`).
-                        let (corner_rule, wait_above, wait_left) = if (above | left) < 0 {
-                            // Chroma outside the frame.
-                            (if above < 0 { 0 } else { RULE_CLIPPED_CORNER }, above.max(0), left.max(0))
-                        } else {
-                            (
-                                RULE_CORNER,
-                                above.min(above_limit.max(c_int::from(left == 0))),
-                                left.min(left_limit.max(c_int::from(above == 0))),
-                            )
-                        };
+                        let wait_above = above.min(above_limit.max(c_int::from(left == 0)));
+                        let wait_left = left.min(left_limit.max(c_int::from(above == 0)));
                         let (col, row) = (plane_col + col_off, plane_row + row_off);
                         let first = row as usize & WAVE_ROW_MASK;
                         let around = _mm_min_epu16(
@@ -2168,7 +2156,7 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
                             lowest(edges.left.as_ptr().add(first), wait_left),
                         );
                         let mut entry = (_mm_cvtsi128_si32(_mm_minpos_epu16(around)) as u16).min(other);
-                        if have_top && have_left && rule & corner_rule != 0 {
+                        if have_top && have_left && rule & RULE_CORNER != 0 {
                             entry = entry.min(*edges.corner.as_ptr().add(first));
                         }
                         // (An entry is never 0: `longest_chain`.)
@@ -2227,8 +2215,7 @@ unsafe fn wavefront_iteration(
     unsafe {
         let above = edges.above.offset(col as isize);
         let mut iter = other;
-        // (For a chroma block outside the frame the count is below 0: it reads nothing, not even the corner.)
-        if above_left != 0 && above_available >= 0 {
+        if above_left != 0 {
             iter = iter.max(edges.rows[row as usize & WAVE_ROW_MASK][CORNER]);
         }
         // Over the width of the block the row above is decoded; further to the right a unit counts if it
@@ -2245,8 +2232,7 @@ unsafe fn wavefront_iteration(
                 }
             }
         }
-        // The same for the column to the left, over the height of the block and further down. (The
-        // counts are below 0 for a chroma block outside the frame: nothing is read then.)
+        // The same for the column to the left, over the height of the block and further down.
         for it in 0..left_available.min(h) {
             iter = iter.max(edges.rows[(row + it) as usize & WAVE_ROW_MASK][LEFT]);
         }
