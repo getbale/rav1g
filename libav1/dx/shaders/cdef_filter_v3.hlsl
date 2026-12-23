@@ -100,15 +100,27 @@ cbuffer cb_cdef_data : register(b0) { CDefData data; }
 
 groupshared uint lds[1280];
 
+// A value that fits 24 bits with its sign, said in a way the driver's compiler can see: the GPU multiplies two of those at
+// full rate and adds in the same instruction, and others at a quarter of it. The shifts leave no instruction of their own.
+int bits24(int value) { return (value << 8) >> 8; }
+
+// Of the sum of at most eight samples of 8 bits around zero, -1024 to 1024. The shifts say that it fits 12 bits, and with
+// that the compiler sees that the square fits 24, which is multiplied again.
+int square(int sum) {
+  const int value = (sum << 20) >> 20;
+  return value * value;
+}
+
 uint2 load_unit(int stride, int offset, int w4, int h, int x4, int y) {
   uint2 v = uint2(CDEF_VERY_LARGE_X2, CDEF_VERY_LARGE_X2);
   if (x4 >= 0 && y >= 0 && x4 < w4 && y < h) {
+    const int row = offset + bits24(y) * bits24(stride);
     if (data.hbd) {
-      v = dst.Load2(offset + y * stride + (x4 << 3));
+      v = dst.Load2(row + (x4 << 3));
       v.x &= 0x03ff03ffu;
       v.y &= 0x03ff03ffu;
     } else {
-      const uint c = dst.Load(offset + y * stride + x4 * 4);
+      const uint c = dst.Load(row + x4 * 4);
       v.x = (c & 0xffu) | ((c & 0xff00u) << 8);
       v.y = ((c >> 16) & 0xffu) | ((c >> 24) << 16);
     }
@@ -117,10 +129,11 @@ uint2 load_unit(int stride, int offset, int w4, int h, int x4, int y) {
 }
 
 void store_unit(int offset, int stride, int x, int y, uint2 v) {
+  const int row = offset + bits24(y) * bits24(stride);
   if (data.hbd) {
-    dst.Store2(offset + y * stride + (x << 1), v);
+    dst.Store2(row + (x << 1), v);
   } else {
-    dst.Store(offset + y * stride + x,
+    dst.Store(row + x,
               (v.x & 0xffffu) | ((v.x >> 16) << 8) | ((v.y & 0xffffu) << 16) | ((v.y >> 16) << 24));
   }
 }
@@ -150,7 +163,7 @@ int4 direction_costs(int w0, int coeff_shift, int mirror) {
     int row0 = 0;
     int row1 = 0;
     [unroll] for (int n = 0; n < 4; n++) {
-      const int w = w0 + i * LUMA_W_STRIDE + (n ^ (mirror * 3));
+      const int w = w0 + bits24(i) * LUMA_W_STRIDE + (n ^ (mirror * 3));
       const uint a = lds[w];
       const uint b = lds[w + LUMA_W_STRIDE];
       const int a0 = ((int)((a >> (mirror * 16)) & 0xffffu) >> coeff_shift) - 128;
@@ -174,13 +187,13 @@ int4 direction_costs(int w0, int coeff_shift, int mirror) {
       row0 += horizontal0;
       row1 += horizontal1;
     }
-    rows += row0 * row0 + row1 * row1;
+    rows += square(row0) + square(row1);
 
     // Retire completed diagonal[i] and diagonal[i+1] and shift sliding window down by 2.
     {
       const int w0_div = i == 0 ? 840 : (i == 2 ? 280 : (i == 4 ? 168 : 120));
       const int w1_div = i == 0 ? 420 : (i == 2 ? 210 : (i == 4 ? 140 : 105));
-      d += diag[0] * diag[0] * w0_div + diag[1] * diag[1] * w1_div;
+      d += square(diag[0]) * w0_div + square(diag[1]) * w1_div;
       [unroll] for (int k = 0; k < 7; k++) diag[k] = diag[k + 2];
       diag[7] = 0;
       diag[8] = 0;
@@ -189,7 +202,7 @@ int4 direction_costs(int w0, int coeff_shift, int mirror) {
     if (i < 6) {
       const int w0_div = i == 0 ? 420 : (i == 2 ? 140 : 105);
       const int w1_div = i == 0 ? 210 : 105;
-      h += shal[0] * shal[0] * w0_div + shal[1] * shal[1] * w1_div;
+      h += square(shal[0]) * w0_div + square(shal[1]) * w1_div;
       shal[0] = shal[2];
       shal[1] = shal[3];
       shal[2] = shal[4];
@@ -199,27 +212,26 @@ int4 direction_costs(int w0, int coeff_shift, int mirror) {
     // Retire completed steep[10 - i/2] (at steep[7]) when i < 6, and shift steep up by 1.
     if (i < 6) {
       const int sw = i == 0 ? 420 : (i == 2 ? 210 : 140);
-      v += steep[7] * steep[7] * sw;
+      v += square(steep[7]) * sw;
       [unroll] for (int k = 7; k > 0; k--) steep[k] = steep[k - 1];
       steep[0] = 0;
     }
   }
 
   // Remaining diagonal[8..14] sit in diag[0..6].
-  d += diag[0] * diag[0] * 120 + diag[1] * diag[1] * 140 + diag[2] * diag[2] * 168 + diag[3] * diag[3] * 210 +
-       diag[4] * diag[4] * 280 + diag[5] * diag[5] * 420 + diag[6] * diag[6] * 840;
+  d += square(diag[0]) * 120 + square(diag[1]) * 140 + square(diag[2]) * 168 + square(diag[3]) * 210 +
+       square(diag[4]) * 280 + square(diag[5]) * 420 + square(diag[6]) * 840;
   // Remaining shallow[6..10] sit in shal[0..4].
-  h += (shal[0] * shal[0] + shal[1] * shal[1]) * 105;
-  h += shal[2] * shal[2] * 140;
-  h += shal[3] * shal[3] * 210;
-  h += shal[4] * shal[4] * 420;
+  h += bits24(square(shal[0]) + square(shal[1])) * 105;
+  h += square(shal[2]) * 140;
+  h += square(shal[3]) * 210;
+  h += square(shal[4]) * 420;
 
   // Remaining steep[0..7] sit in steep[0..7].
-  v += steep[0] * steep[0] * 420;
-  v += steep[1] * steep[1] * 210;
-  v += steep[2] * steep[2] * 140;
-  v += (steep[3] * steep[3] + steep[4] * steep[4] + steep[5] * steep[5] + steep[6] * steep[6] + steep[7] * steep[7]) *
-       105;
+  v += square(steep[0]) * 420;
+  v += square(steep[1]) * 210;
+  v += square(steep[2]) * 140;
+  v += bits24(square(steep[3]) + square(steep[4]) + square(steep[5]) + square(steep[6]) + square(steep[7])) * 105;
 
   // Compute column sums only on mirror == 1, with a rolled loop so it reuses dead diag/shal/steep VGPRs.
   int axial = rows;
@@ -227,17 +239,18 @@ int4 direction_costs(int w0, int coeff_shift, int mirror) {
     int columns[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     [loop] for (i = 0; i < 8; i++) {
       [unroll] for (int n = 0; n < 4; n++) {
-        const uint word = lds[w0 + i * LUMA_W_STRIDE + (n ^ 3)];
+        const uint word = lds[w0 + bits24(i) * LUMA_W_STRIDE + (n ^ 3)];
         columns[2 * n] += ((int)((word >> 16) & 0xffffu) >> coeff_shift) - 128;
         columns[2 * n + 1] += ((int)(word & 0xffffu) >> coeff_shift) - 128;
       }
     }
     int cols = 0;
-    [unroll] for (i = 0; i < 8; i++) { cols += columns[i] * columns[i]; }
+    [unroll] for (i = 0; i < 8; i++) { cols += square(columns[i]); }
     axial = cols;
   }
 
-  const int4 result = {d, h, axial * 105, v};
+  // The sum of eight squares goes up to 2^23, which needs all 24 bits without a sign.
+  const int4 result = {d, h, (int)((axial & 0xffffffu) * 105u), v};
   return result;
 }
 
@@ -267,7 +280,7 @@ int constrain(int diff, int threshold, int shift) {
 
 int adjust_strength(int strength, int var) {
   const int i = min(get_msb(var >> 6), 12);
-  return var ? (strength * (4 + i) + 8) >> 4 : 0;
+  return var ? (bits24(strength) * (4 + i) + 8) >> 4 : 0;
 }
 
 struct BlockFilter {
@@ -281,7 +294,7 @@ struct BlockFilter {
 };
 
 int tap_offset(int dir, int tap, int stride) {
-  return data.cdef_directions[dir][tap].y * stride + data.cdef_directions[dir][tap].x;
+  return bits24(data.cdef_directions[dir][tap].y) * stride + data.cdef_directions[dir][tap].x;
 }
 
 BlockFilter block_filter(int pri_strength, int sec_strength, int dir, int damping, int coeff_shift) {
@@ -325,7 +338,7 @@ void add_tap_pair(int s, int offset, int weight, int strength, int shift, int4 x
   [unroll] for (int j = 0; j < 4; j++) {
     const int a = pos[j];
     const int b = neg[j];
-    sum[j] += weight * (constrain(a - x[j], strength, shift) + constrain(b - x[j], strength, shift));
+    sum[j] += bits24(weight) * bits24(constrain(a - x[j], strength, shift) + constrain(b - x[j], strength, shift));
     lo[j] = min(lo[j], min(a, b));
     const int a_max = a == CDEF_VERY_LARGE ? 0 : a;
     const int b_max = b == CDEF_VERY_LARGE ? 0 : b;
@@ -365,7 +378,7 @@ void copy_rows(int src, int target, int stride, int w4, int height, int x, int y
 }
 
 void load_luma_row(int r, int lx, int gx, int gy, int w4_y, int h_y) {
-  const int row_base = r * LUMA_W_STRIDE;
+  const int row_base = bits24(r) * LUMA_W_STRIDE;
   const int src_y = gy - 2 + r;
   const uint2 v = load_unit(data.pl.x, data.pl.y, w4_y, h_y, (gx >> 2) + lx, src_y);
   lds[row_base + 1 + lx * 2] = v.x;
@@ -444,14 +457,14 @@ int cost_slot(int block_id) {
   const int cheight = (crop_h + 1) >> 1;
 #endif
 
-  const int index = cdef_index.Load(((group.y >> 1) * data.index_stride + group.x) * 4);
+  const int index = cdef_index.Load((bits24(group.y >> 1) * bits24(data.index_stride) + group.x) * 4);
   uint strength_y = 0;
   uint strength_uv = 0;
   if (index >= 0 && index < 16) {
     strength_y = data.cdef_strength[index].x;
     strength_uv = data.cdef_uv_strength[index].x;
   }
-  const uint active_mask = cdef_masks.Load((group.y * data.index_stride + group.x) * 4);
+  const uint active_mask = cdef_masks.Load((bits24(group.y) * bits24(data.index_stride) + group.x) * 4);
   const int extent_x = ((data.pl.z + 31) >> 5) << 5;
 
   // Uniform early exit when CDEF is disabled or every 8x8 block in this 64x32 region is skipped.
@@ -550,7 +563,7 @@ int cost_slot(int block_id) {
     const int s0 = luma_s0 + 4 * side;
     if ((pri_y | sec_y) == 0) {
       [loop] for (r = 0; r < 8; r++) {
-        const int w = (s0 + r * LUMA_STRIDE) >> 1;
+        const int w = (s0 + bits24(r) * LUMA_STRIDE) >> 1;
         const uint2 res = uint2(lds[w], lds[w + 1]);
 #ifdef CDEF_OUTPUT_SP_TEX
         if (write_fb_y) store_unit(data.dst_offset_y, data.pl.x, x, y + r, res);
@@ -562,7 +575,7 @@ int cost_slot(int block_id) {
     } else {
       const BlockFilter f = block_filter(pri_y, sec_y, t_y ? dir_var.x : 0, damping, coeff_shift);
       [loop] for (r = 0; r < 8; r++) {
-        const uint2 res = filter_unit(s0 + r * LUMA_STRIDE, f, LUMA_STRIDE);
+        const uint2 res = filter_unit(s0 + bits24(r) * LUMA_STRIDE, f, LUMA_STRIDE);
 #ifdef CDEF_OUTPUT_SP_TEX
         if (write_fb_y) store_unit(data.dst_offset_y, data.pl.x, x, y + r, res);
         if (out_luma) sp_store_luma(x, y + r, unpack4(res), crop_w, crop_h, data.hbd, int2(0, 0));
@@ -600,7 +613,7 @@ int cost_slot(int block_id) {
 
   const int chroma_base = side * CHROMA_WORDS;
   [loop] for (r = ly; r < CHROMA_ROWS; r += 4) {
-    const int row_base = chroma_base + r * CHROMA_W_STRIDE;
+    const int row_base = chroma_base + bits24(r) * CHROMA_W_STRIDE;
     const int src_y = guvy - 2 + r;
     const uint2 v = load_unit(data.uv_stride, uv_src, w4_uv, h_uv, (guvx >> 2) + bx, src_y);
     lds[row_base + 1 + bx * 2] = v.x;
@@ -625,7 +638,7 @@ int cost_slot(int block_id) {
   if (in_extent) {
     if ((pri_uv | sec_uv) == 0) {
       [loop] for (r = 0; r < 4; r++) {
-        const int w = (chroma_s0 + r * CHROMA_STRIDE) >> 1;
+        const int w = (chroma_s0 + bits24(r) * CHROMA_STRIDE) >> 1;
         const uint2 res = uint2(lds[w], lds[w + 1]);
         if (write_fb_uv) store_unit(uv_dst, data.uv_stride, uvx, uvy + r, res);
         if (exch_uv) {
@@ -636,7 +649,7 @@ int cost_slot(int block_id) {
     } else {
       const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift);
       [loop] for (r = 0; r < 4; r++) {
-        const uint2 res = filter_unit(chroma_s0 + r * CHROMA_STRIDE, f, CHROMA_STRIDE);
+        const uint2 res = filter_unit(chroma_s0 + bits24(r) * CHROMA_STRIDE, f, CHROMA_STRIDE);
         if (write_fb_uv) store_unit(uv_dst, data.uv_stride, uvx, uvy + r, res);
         if (exch_uv) {
           lds[CHROMA_EXCH_BASE + tid * 8 + r * 2] = res.x;
@@ -670,13 +683,13 @@ int cost_slot(int block_id) {
   if (!in_extent) return;
   if ((pri_uv | sec_uv) == 0) {
     [loop] for (r = 0; r < 4; r++) {
-      const int w = (chroma_s0 + r * CHROMA_STRIDE) >> 1;
+      const int w = (chroma_s0 + bits24(r) * CHROMA_STRIDE) >> 1;
       store_unit(uv_dst, data.uv_stride, uvx, uvy + r, uint2(lds[w], lds[w + 1]));
     }
   } else {
     const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift);
     [loop] for (r = 0; r < 4; r++) {
-      store_unit(uv_dst, data.uv_stride, uvx, uvy + r, filter_unit(chroma_s0 + r * CHROMA_STRIDE, f, CHROMA_STRIDE));
+      store_unit(uv_dst, data.uv_stride, uvx, uvy + r, filter_unit(chroma_s0 + bits24(r) * CHROMA_STRIDE, f, CHROMA_STRIDE));
     }
   }
 #endif

@@ -22,6 +22,12 @@ StructuredBuffer<int> random_offset : register(t2);
 #define SP_CHROMA_REGISTER u1
 #include "output_sp.h"
 
+// Values that fit 24 bits with their sign, said in a way the driver's compiler can see: the GPU multiplies two of those at
+// full rate and adds in the same instruction, and others at a quarter of it. The shifts leave no instruction of their own.
+int bits24(int value) { return (value << 8) >> 8; }
+int2 bits24(int2 value) { return (value << 8) >> 8; }
+int4 bits24(int4 value) { return (value << 8) >> 8; }
+
 struct GrainTile {
   int current;
   int left;
@@ -37,11 +43,11 @@ int template_address(int offset, int2 local, int stride, int subsampling, int ba
   const int2 origin = int2(data.left_pad, data.top_pad) + ((2 * data.ar_padding) >> subsampling);
   const int2 shift = int2(offset >> 4, offset & 15) << (1 - subsampling);
   const int2 sample_pos = origin + shift + local;
-  return 4 * (base + sample_pos.y * stride + sample_pos.x);
+  return 4 * (base + bits24(sample_pos.y) * bits24(stride) + sample_pos.x);
 }
 
 int2 blend_luma_x(int2 left, int2 current, int center) {
-  return clamp((left * int2(27, 17) + current * int2(17, 27) + 16) >> 5, -center, center - 1);
+  return clamp((bits24(left) * int2(27, 17) + bits24(current) * int2(17, 27) + 16) >> 5, -center, center - 1);
 }
 
 int4 luma_grain(GrainTile tile, int2 local, int center) {
@@ -61,14 +67,14 @@ int4 luma_grain(GrainTile tile, int2 local, int center) {
       above.xy = blend_luma_x(above_left, above.xy, center);
     }
     // Both horizontal blends are rounded and clipped before blending the rows.
-    const int w = 27 - 10 * local.y;
-    current = clamp((above * w + current * (44 - w) + 16) >> 5, -center, center - 1);
+    const int w = local.y == 0 ? 27 : 17;
+    current = clamp((bits24(above) * w + bits24(current) * (44 - w) + 16) >> 5, -center, center - 1);
   }
   return current;
 }
 
 int blend_chroma(int previous, int current, int center) {
-  return clamp((previous * 23 + current * 22 + 16) >> 5, -center, center - 1);
+  return clamp((bits24(previous) * 23 + bits24(current) * 22 + 16) >> 5, -center, center - 1);
 }
 
 int2 chroma_grain(GrainTile tile, int2 local, int center, int base) {
@@ -100,7 +106,7 @@ int scaling(int index, int plane, int bit_shift) {
 
 int4 load_luma(int2 pixel, bool hbd) {
   const int2 plane = data.src_planes[0].xy;
-  const int row = plane.y + pixel.y * plane.x;
+  const int row = plane.y + bits24(pixel.y) * bits24(plane.x);
   if (hbd) {
     const uint2 value = src.Load2(row + pixel.x * 2);
     return int4(value.x & 1023u, (value.x >> 16) & 1023u, value.y & 1023u, (value.y >> 16) & 1023u);
@@ -111,7 +117,7 @@ int4 load_luma(int2 pixel, bool hbd) {
 
 int2 load_chroma(int2 pixel, int plane, bool hbd) {
   const int2 layout = data.src_planes[plane].xy;
-  const int row = layout.y + pixel.y * layout.x;
+  const int row = layout.y + bits24(pixel.y) * bits24(layout.x);
   if (hbd) {
     const uint value = src.Load(row + pixel.x * 2);
     return int2(value & 1023u, (value >> 16) & 1023u);
@@ -133,7 +139,7 @@ int2 apply_chroma(GrainTile tile, int2 local, int2 pixel, int2 mean_luma, int pl
     const int mult = (plane == 1 ? data.params.cb_mult : data.params.cr_mult) - 128;
     const int luma_mult = (plane == 1 ? data.params.cb_luma_mult : data.params.cr_luma_mult) - 128;
     const int offset = ((plane == 1 ? data.params.cb_offset : data.params.cr_offset) << bit_shift) - 2 * center;
-    index = clamp(((mean_luma * luma_mult + input * mult) >> 6) + offset, 0, sample_max);
+    index = clamp(((mean_luma * bits24(luma_mult) + input * bits24(mult)) >> 6) + offset, 0, sample_max);
   }
   const int2 scale = int2(scaling(index.x, plane, bit_shift), scaling(index.y, plane, bit_shift));
   const int2 grain = chroma_grain(tile, local, center, grain_base);
@@ -142,7 +148,7 @@ int2 apply_chroma(GrainTile tile, int2 local, int2 pixel, int2 mean_luma, int pl
   const int hi = data.params.clip_to_restricted_range
                      ? (data.mc_identity ? max_luma_legal_range : max_chroma_legal_range) << bit_shift
                      : sample_max;
-  return clamp(input + ((scale * grain + rounding) >> data.params.scaling_shift), lo, hi);
+  return clamp(input + ((scale * bits24(grain) + rounding) >> data.params.scaling_shift), lo, hi);
 }
 
 // One 32x32 grain block per group. Each lane owns four luma samples and, on even rows of a
@@ -153,7 +159,7 @@ void main(int3 group : SV_GroupID, int3 lane : SV_GroupThreadID) {
   const int2 pixel = int2(group.x * luma_subblock_size_x, group.y * luma_subblock_size_y) + local;
   if (pixel.x >= data.width || pixel.y >= data.height) return;
 
-  const int block = group.y * data.random_offset_stride + group.x;
+  const int block = group.y * bits24(data.random_offset_stride) + group.x;
   GrainTile tile;
   tile.overlap_x = data.params.overlap_flag && group.x != 0 && local.x == 0;
   tile.overlap_y = data.params.overlap_flag && group.y != 0 && local.y < 2;
@@ -179,7 +185,7 @@ void main(int3 group : SV_GroupID, int3 lane : SV_GroupThreadID) {
     const int rounding = 1 << (data.params.scaling_shift - 1);
     const int lo = data.params.clip_to_restricted_range ? min_luma_legal_range << bit_shift : 0;
     const int hi = data.params.clip_to_restricted_range ? max_luma_legal_range << bit_shift : 2 * center - 1;
-    output = clamp(input + ((scale * grain + rounding) >> data.params.scaling_shift), lo, hi);
+    output = clamp(input + ((scale * bits24(grain) + rounding) >> data.params.scaling_shift), lo, hi);
   }
   sp_store_luma(pixel.x, pixel.y, output, data.width, data.height, bit_shift != 0, data.dst_planes[0].xy);
 

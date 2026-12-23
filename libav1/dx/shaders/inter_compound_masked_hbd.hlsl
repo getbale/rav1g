@@ -72,40 +72,40 @@ int blend(int src0, int src1, int mask) {
 
   int refplane = ((block.y >> 2) & 7) * 3 + plane;
   int ref_offset = cb_refplanes[refplane].y;
-  int ref_stride = cb_refplanes[refplane].x;
+  int ref_stride = bits24(cb_refplanes[refplane].x);
 
-  int4 kernel_h0 = cb_kernels[filter_h][0];
-  int4 kernel_h1 = cb_kernels[filter_h][1];
-  int4 kernel_v0 = cb_kernels[filter_v][0];
-  int4 kernel_v1 = cb_kernels[filter_v][1];
+  int4 kernel_h0 = filter_taps(filter_h, 0);
+  int4 kernel_h1 = filter_taps(filter_h, 1);
+  int4 kernel_v0 = filter_taps(filter_v, 0);
+  int4 kernel_v1 = filter_taps(filter_v, 1);
 
   int4 output[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
 
   int4 l;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 0, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 0, 0, dims.y)), kernel_h0, kernel_h1);
   output[0] += l * kernel_v0.x;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 1, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 1, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v0.x;
   output[0] += l * kernel_v0.y;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 2, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 2, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v0.y;
   output[0] += l * kernel_v0.z;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 3, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 3, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v0.z;
   output[0] += l * kernel_v0.w;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 4, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 4, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v0.w;
   output[0] += l * kernel_v1.x;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 5, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 5, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v1.x;
   output[0] += l * kernel_v1.y;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 6, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 6, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v1.y;
   output[0] += l * kernel_v1.z;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 7, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 7, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v1.z;
   output[0] += l * kernel_v1.w;
-  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 8, 0, dims.y), kernel_h0, kernel_h1);
+  l = filter_line_hbd(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 8, 0, dims.y)), kernel_h0, kernel_h1);
   output[1] += l * kernel_v1.w;
 
   mv = block.w;
@@ -118,21 +118,21 @@ int blend(int src0, int src1, int mask) {
 
   refplane = ((block.y >> 14) & 7) * 3 + plane;
   ref_offset = cb_refplanes[refplane].y;
-  ref_stride = cb_refplanes[refplane].x;
+  ref_stride = bits24(cb_refplanes[refplane].x);
 
-  kernel_h0 = cb_kernels[filter_h][0];
-  kernel_h1 = cb_kernels[filter_h][1];
-  kernel_v0 = cb_kernels[filter_v][0];
-  kernel_v1 = cb_kernels[filter_v][1];
+  kernel_h0 = filter_taps(filter_h, 0);
+  kernel_h1 = filter_taps(filter_h, 1);
+  kernel_v0 = filter_taps(filter_v, 0);
+  kernel_v1 = filter_taps(filter_v, 1);
 
   // The addresses of the nine rows of the second reference, as two vectors and a scalar. Written row by
   // row in the calls below, FXC made rows 2..5 one vector over the register that held mvy and two values
   // read together just before it (iadd r4.xyzw, r4.zzzz, l(2, 3, 4, 5) after imad r3.x, ..., r4.w, r4.x):
   // the pair that testing/dxbc_scan/scan.py refuses (docs/gpu-av1-decoder.md, "A paired read before an
   // overlapping in-place write"). The values are the same.
-  const int4 rows_a = ref_offset + mvx + ref_stride * clamp(mvy + int4(0, 1, 2, 3), 0, dims.y);
-  const int4 rows_b = ref_offset + mvx + ref_stride * clamp(mvy + int4(4, 5, 6, 7), 0, dims.y);
-  const int row_8 = ref_offset + mvx + ref_stride * clamp(mvy + 8, 0, dims.y);
+  const int4 rows_a = ref_offset + mvx + ref_stride * bits24(clamp(mvy + int4(0, 1, 2, 3), 0, dims.y));
+  const int4 rows_b = ref_offset + mvx + ref_stride * bits24(clamp(mvy + int4(4, 5, 6, 7), 0, dims.y));
+  const int row_8 = ref_offset + mvx + ref_stride * bits24(clamp(mvy + 8, 0, dims.y));
 
   int4 output1[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
 

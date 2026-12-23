@@ -60,66 +60,66 @@ void store_vblend(RWByteAddressBuffer buf, uint addr, int4 v, int mask) {
 
   const int refplane = ((block.y >> 2) & 7) * 3 + plane;
   int ref_offset = cb_refplanes[refplane].y;
-  int ref_stride = cb_refplanes[refplane].x;
+  int ref_stride = bits24(cb_refplanes[refplane].x);
 
-  int4 kernel_h0 = cb_kernels[filter_h][0];
-  int4 kernel_h1 = cb_kernels[filter_h][1];
+  int4 kernel_h0 = filter_taps(filter_h, 0);
+  int4 kernel_h1 = filter_taps(filter_h, 1);
 
   int4 output[4] = {
       {SUM1, SUM1, SUM1, SUM1}, {SUM1, SUM1, SUM1, SUM1}, {SUM1, SUM1, SUM1, SUM1}, {SUM1, SUM1, SUM1, SUM1}};
 
   int4 l;
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 0, 0, dims.y), kernel_h0, kernel_h1);
-  output[0] += l * cb_kernels[filter_v][0].x;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 0, 0, dims.y)), kernel_h0, kernel_h1);
+  output[0] += l * filter_taps(filter_v, 0).x;
 
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 1, 0, dims.y), kernel_h0, kernel_h1);
-  output[1] += l * cb_kernels[filter_v][0].x;
-  output[0] += l * cb_kernels[filter_v][0].y;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 1, 0, dims.y)), kernel_h0, kernel_h1);
+  output[1] += l * filter_taps(filter_v, 0).x;
+  output[0] += l * filter_taps(filter_v, 0).y;
 
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 2, 0, dims.y), kernel_h0, kernel_h1);
-  output[2] += l * cb_kernels[filter_v][0].x;
-  output[1] += l * cb_kernels[filter_v][0].y;
-  output[0] += l * cb_kernels[filter_v][0].z;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 2, 0, dims.y)), kernel_h0, kernel_h1);
+  output[2] += l * filter_taps(filter_v, 0).x;
+  output[1] += l * filter_taps(filter_v, 0).y;
+  output[0] += l * filter_taps(filter_v, 0).z;
 
   //
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 3, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][0].x;
-  output[2] += l * cb_kernels[filter_v][0].y;
-  output[1] += l * cb_kernels[filter_v][0].z;
-  output[0] += l * cb_kernels[filter_v][0].w;
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 4, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][0].y;
-  output[2] += l * cb_kernels[filter_v][0].z;
-  output[1] += l * cb_kernels[filter_v][0].w;
-  output[0] += l * cb_kernels[filter_v][1].x;
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 5, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][0].z;
-  output[2] += l * cb_kernels[filter_v][0].w;
-  output[1] += l * cb_kernels[filter_v][1].x;
-  output[0] += l * cb_kernels[filter_v][1].y;
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 6, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][0].w;
-  output[2] += l * cb_kernels[filter_v][1].x;
-  output[1] += l * cb_kernels[filter_v][1].y;
-  output[0] += l * cb_kernels[filter_v][1].z;
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 7, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][1].x;
-  output[2] += l * cb_kernels[filter_v][1].y;
-  output[1] += l * cb_kernels[filter_v][1].z;
-  output[0] += l * cb_kernels[filter_v][1].w;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 3, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 0).x;
+  output[2] += l * filter_taps(filter_v, 0).y;
+  output[1] += l * filter_taps(filter_v, 0).z;
+  output[0] += l * filter_taps(filter_v, 0).w;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 4, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 0).y;
+  output[2] += l * filter_taps(filter_v, 0).z;
+  output[1] += l * filter_taps(filter_v, 0).w;
+  output[0] += l * filter_taps(filter_v, 1).x;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 5, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 0).z;
+  output[2] += l * filter_taps(filter_v, 0).w;
+  output[1] += l * filter_taps(filter_v, 1).x;
+  output[0] += l * filter_taps(filter_v, 1).y;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 6, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 0).w;
+  output[2] += l * filter_taps(filter_v, 1).x;
+  output[1] += l * filter_taps(filter_v, 1).y;
+  output[0] += l * filter_taps(filter_v, 1).z;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 7, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 1).x;
+  output[2] += l * filter_taps(filter_v, 1).y;
+  output[1] += l * filter_taps(filter_v, 1).z;
+  output[0] += l * filter_taps(filter_v, 1).w;
   //
 
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 8, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][1].y;
-  output[2] += l * cb_kernels[filter_v][1].z;
-  output[1] += l * cb_kernels[filter_v][1].w;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 8, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 1).y;
+  output[2] += l * filter_taps(filter_v, 1).z;
+  output[1] += l * filter_taps(filter_v, 1).w;
 
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 9, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][1].z;
-  output[2] += l * cb_kernels[filter_v][1].w;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 9, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 1).z;
+  output[2] += l * filter_taps(filter_v, 1).w;
 
-  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * clamp(mvy + 10, 0, dims.y), kernel_h0, kernel_h1);
-  output[3] += l * cb_kernels[filter_v][1].w;
+  l = filter_line(dst_frame, ref_offset + mvx + ref_stride * bits24(clamp(mvy + 10, 0, dims.y)), kernel_h0, kernel_h1);
+  output[3] += l * filter_taps(filter_v, 1).w;
 
   const int output_stride = cb_planes[plane].x;
   const int output_offset = cb_planes[plane].y + x + y * output_stride;

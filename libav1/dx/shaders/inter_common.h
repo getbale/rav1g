@@ -77,6 +77,18 @@ cbuffer PSSLInterSRT : register(b1) {
   uint cb_height_log2;
 };
 
+// A value that fits 24 bits with its sign, said in a way the driver's compiler can see. The GPU multiplies two of those at
+// full rate and adds in the same instruction. A product of values the compiler knows nothing about, like those of a
+// constant buffer, takes four times as long, and the filters below are made of them. The shifts leave no instruction
+// of their own: the short product reads the low 24 bits only.
+int bits24(int value) { return (value << 8) >> 8; }
+int2 bits24(int2 value) { return (value << 8) >> 8; }
+int3 bits24(int3 value) { return (value << 8) >> 8; }
+int4 bits24(int4 value) { return (value << 8) >> 8; }
+
+// Four of the eight taps of a filter at one phase: -128 to 128.
+int4 filter_taps(int filter, int half) { return bits24(cb_kernels[filter][half]); }
+
 int4 filter_line(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkernel1) {
   uint4 l = ref.Load4(offset & (~3));
   uint shift = (offset & 3) * 8;
@@ -138,7 +150,7 @@ int4 filter_line(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkerne
   sum.y = (sum.y + FilterLineAdd8bit) >> FilterLineShift;
   sum.z = (sum.z + FilterLineAdd8bit) >> FilterLineShift;
   sum.w = (sum.w + FilterLineAdd8bit) >> FilterLineShift;
-  return sum;
+  return bits24(sum);
 }
 
 int4 filter_line_hbd(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkernel1) {
@@ -199,7 +211,7 @@ int4 filter_line_hbd(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fk
   sum.y = (sum.y + FilterLineAdd10bit) >> FilterLineShift;
   sum.z = (sum.z + FilterLineAdd10bit) >> FilterLineShift;
   sum.w = (sum.w + FilterLineAdd10bit) >> FilterLineShift;
-  return sum;
+  return bits24(sum);
 }
 
 int2 filter_line2(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkernel1) {
@@ -237,7 +249,7 @@ int2 filter_line2(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkern
 
   sum.x = (sum.x + FilterLineAdd8bit) >> FilterLineShift;
   sum.y = (sum.y + FilterLineAdd8bit) >> FilterLineShift;
-  return sum;
+  return bits24(sum);
 }
 
 int2 filter_line2_hbd(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 fkernel1) {
@@ -272,7 +284,7 @@ int2 filter_line2_hbd(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 f
 
   sum.x = (sum.x + FilterLineAdd10bit) >> FilterLineShift;
   sum.y = (sum.y + FilterLineAdd10bit) >> FilterLineShift;
-  return sum;
+  return bits24(sum);
 }
 
 // The low |count| bits of |value|, for a count that is known only at run time and can be 0 (a block that is one
@@ -307,8 +319,8 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
   int4 sum = int4(WarpHorizSumAdd, WarpHorizSumAdd, WarpHorizSumAdd, WarpHorizSumAdd);
 
   int filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  uint4 f0 = filter.Load4(filter_offset);
-  uint4 f1 = filter.Load4(filter_offset + 16);
+  int4 f0 = bits24((int4)filter.Load4(filter_offset));
+  int4 f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.x += f0.x * (int)((l.x >> 0) & 0xff);
   sum.x += f0.y * (int)((l.x >> 8) & 0xff);
@@ -321,8 +333,8 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
 
   sx += alpha;
   filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  f0 = filter.Load4(filter_offset);
-  f1 = filter.Load4(filter_offset + 16);
+  f0 = bits24((int4)filter.Load4(filter_offset));
+  f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.y += f0.x * (int)((l.x >> 8) & 0xff);
   sum.y += f0.y * (int)((l.x >> 16) & 0xff);
@@ -335,8 +347,8 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
 
   sx += alpha;
   filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  f0 = filter.Load4(filter_offset);
-  f1 = filter.Load4(filter_offset + 16);
+  f0 = bits24((int4)filter.Load4(filter_offset));
+  f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.z += f0.x * (int)((l.x >> 16) & 0xff);
   sum.z += f0.y * (int)((l.x >> 24) & 0xff);
@@ -349,8 +361,8 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
 
   sx += alpha;
   filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  f0 = filter.Load4(filter_offset);
-  f1 = filter.Load4(filter_offset + 16);
+  f0 = bits24((int4)filter.Load4(filter_offset));
+  f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.w += f0.x * (int)((l.x >> 24) & 0xff);
   sum.w += f0.y * (int)((l.y >> 0) & 0xff);
@@ -365,7 +377,7 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
   sum.y = sum.y >> WarpHorizBits;
   sum.z = sum.z >> WarpHorizBits;
   sum.w = sum.w >> WarpHorizBits;
-  return sum;
+  return bits24(sum);
 }
 
 int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer filter, int sx, int alpha) {
@@ -383,8 +395,8 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
   int4 sum = int4(WarpHorizSumAdd10, WarpHorizSumAdd10, WarpHorizSumAdd10, WarpHorizSumAdd10);
 
   int filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  uint4 f0 = filter.Load4(filter_offset);
-  uint4 f1 = filter.Load4(filter_offset + 16);
+  int4 f0 = bits24((int4)filter.Load4(filter_offset));
+  int4 f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.x += f0.x * (int)((l0.x >> 0) & PixelMax10);
   sum.x += f0.y * (int)((l0.x >> 16) & PixelMax10);
@@ -397,8 +409,8 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
 
   sx += alpha;
   filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  f0 = filter.Load4(filter_offset);
-  f1 = filter.Load4(filter_offset + 16);
+  f0 = bits24((int4)filter.Load4(filter_offset));
+  f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.y += f0.x * (int)((l0.x >> 16) & PixelMax10);
   sum.y += f0.y * (int)((l0.y >> 0) & PixelMax10);
@@ -411,8 +423,8 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
 
   sx += alpha;
   filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  f0 = filter.Load4(filter_offset);
-  f1 = filter.Load4(filter_offset + 16);
+  f0 = bits24((int4)filter.Load4(filter_offset));
+  f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.z += f0.x * (int)((l0.y >> 0) & PixelMax10);
   sum.z += f0.y * (int)((l0.y >> 16) & PixelMax10);
@@ -425,8 +437,8 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
 
   sx += alpha;
   filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  f0 = filter.Load4(filter_offset);
-  f1 = filter.Load4(filter_offset + 16);
+  f0 = bits24((int4)filter.Load4(filter_offset));
+  f1 = bits24((int4)filter.Load4(filter_offset + 16));
 
   sum.w += f0.x * (int)((l0.y >> 16) & PixelMax10);
   sum.w += f0.y * (int)((l0.z >> 0) & PixelMax10);
@@ -441,5 +453,5 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
   sum.y = sum.y >> WarpHorizBits;
   sum.z = sum.z >> WarpHorizBits;
   sum.w = sum.w >> WarpHorizBits;
-  return sum;
+  return bits24(sum);
 }
