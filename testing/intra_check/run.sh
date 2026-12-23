@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds and runs the intra prediction bit-exactness check on a Linux host
-# (g++, no GPU): the optimized and legacy intra kernels against intra_v2, a test-only shader of this
-# directory with its scheduler (intra_v2_sched.h) since the decoder's -intrav2 path was retired.
+# (g++, no GPU): the optimized and legacy intra kernels and intra_pred against the text of the
+# specification (spec_intra.h) and intra_v2, a test-only shader of this directory with its scheduler
+# (intra_v2_sched.h) since the decoder's -intrav2 path was retired.
 #
 #   sh testing/intra_check/run.sh            the check; exit code 0 = identical
 #   sh testing/intra_check/run.sh --mutate   also proves the check can fail:
@@ -45,6 +46,10 @@ to_cpp() {
     -e 's/([a-z0-9_]+)\.zw = ([a-z0-9_]+)\.yy;/\1.z = \2.y; \1.w = \2.y;/' \
     -e 's/#include "(intra_main(_hbd)?|intra_filter(_hbd)?)\.(hlsl|h)"/#include "\1.gen.h"/' \
     -e 's/#include "intra_v2\.hlsl"/#include "intra_v2.gen.h"/' \
+    -e 's/#include "(intra_pred_hbd|intra_record|int24)\.(hlsl|h)"/#include "\1.gen.h"/' \
+    -e 's/\bout (int2|uint) ([a-z]+)(\[[0-9]\])/\1 \2\3/' \
+    -e 's/\bout (int2|uint) ([a-z]+)/\1 \&\2/' \
+    -e 's/\.(xy|zw|wwww)\b([^(])/.\1()\2/g' \
     "$1" | sed -E -f "$here/../common/gs_groupshared.sed"
 }
 
@@ -84,6 +89,10 @@ to_cpp "$here/intra_filter_legacy.hlsl" > "$work/intra_filter_legacy.gen.h"
 to_cpp "$shaders/intra_filter_hbd.h" > "$work/intra_filter_hbd.gen.h"
 to_cpp "$here/intra_v2.hlsl" > "$work/intra_v2.gen.h"
 to_cpp "$here/intra_v2_hbd.hlsl" > "$work/intra_v2_hbd.gen.h"
+to_cpp "$shaders/intra_pred.hlsl" > "$work/intra_pred.gen.h"
+to_cpp "$shaders/intra_pred_hbd.hlsl" > "$work/intra_pred_hbd.gen.h"
+to_cpp "$shaders/intra_record.h" > "$work/intra_record.gen.h"
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 # All group memory has to be the kind that is watched (testing/common/group_sched.h).
 if grep -q '^groupshared' "$work"/*.gen.h; then
   echo "intra_check: a group memory declaration was not converted" >&2
@@ -132,7 +141,7 @@ build() {
   for shader in intra_main:0 intra_main_hbd:0 intra_main_legacy:0 intra_main_hbd_legacy:0 \
     intra_filter_legacy:1 intra_main_prefetch_hbd:0 intra_main_prefetch:0 \
     intra_main_prefetch_double_hbd:0 intra_main_prefetch_double:0 intra_main_single_edge:0 intra_main_single_edge_hbd:0 \
-    intra_filter_prefetch:1 intra_filter_prefetch_hbd:1 intra_v2:2 intra_v2_hbd:2; do
+    intra_filter_prefetch:1 intra_filter_prefetch_hbd:1 intra_v2:2 intra_v2_hbd:2 intra_pred:3 intra_pred_hbd:3; do
     name=${shader%:*}
     hbd=
     case $name in
@@ -217,8 +226,38 @@ intra_main_hbd.gen.h@s/smooth_h_weights\[i\] \* (left - right)/smooth_h_weights[
 intra_main_hbd.gen.h@s/min(above_available << 1, bw) + need_right/min(above_available << 2, bw) + need_right/@edge sample count of the row above twice the specification (AV1 7.11.2.4 numPx)@MISMATCH in the prefetching 8-bit shaders
 intra_v2.gen.h@s/min(aa_cells << 2, b.bw)/min(aa_cells << 3, b.bw)/@intra_v2 edge sample count of the row above twice the specification@MISMATCH between the legacy path and intra_v2
 intra_main_hbd_double.gen.h@s/min(above_available << 2, bw) + need_right/min(above_available << 1, bw) + need_right/@coverage of a row above across maxX that changes the frame@no layout reached
-intra_filter_hbd.gen.h@s/queue\[q\] = queue\[q + 1\];/queue[q] = queue[q];/@10-bit filter intra residual queue@MISMATCH between the legacy path and the text
-intra_filter.gen.h@s/queue\[q\] = queue\[q + 1\];/queue[q] = queue[q];/@8-bit filter intra residual queue@MISMATCH'
+intra_filter_hbd.gen.h@s/queue\[q\] = queue\[q + 1\];/queue[q] = queue[q];/@10-bit filter intra residual queue@MISMATCH between the legacy path and intra_v2
+intra_filter.gen.h@s/queue\[q\] = queue\[q + 1\];/queue[q] = queue[q];/@8-bit filter intra residual queue@MISMATCH
+intra_pred_hbd.gen.h@s/min(number, behind_list - 1)/min(number, behind_list)/@threads behind a list take the next block@intra_pred
+intra_pred_hbd.gen.h@s/if (number < behind_list) store_unit/store_unit/@threads behind a list store as well@stores a word of the frame twice
+intra_pred_hbd.gen.h@s/0\.502f/0.49f/@mean of the edges rounded down@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/(2u << area_log)) >> (area_log + 2)/(1u << area_log)) >> (area_log + 2)/@rounding of the mean of the luma@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/(scaled + (scaled >> 31) + 32)/(scaled + 32)/@Round2Signed of chroma from luma@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/abs(to_left) <= min(/abs(to_left) < min(/@Paeth tie@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/const uint alone = flags == 3 ? 0 : 1;/const uint alone = 0;/@weight of one smooth predictor alone@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/(64 - mask) + 32) >> 6/(64 - mask) + 31) >> 6/@inter-intra blend rounding@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/+ 0x80008;/+ 0x80007;/@edge filter rounding@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/+ 0x8080808;/+ 0x8080807;/@edge upsampling rounding@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/k >= 2 \* units ? 0/k >= 4 * units ? 0/@samples the edge filter takes (numPx of 7.11.2.4)@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/6 \* corner + 8) >> 4/6 * corner + 7) >> 4/@corner filter rounding@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/const bool ends = [^;]*;/const bool ends = false;/@edge filter behind the last pair@intra_pred
+intra_pred_hbd.gen.h@s/on_above >= begin ? on_above : on_left, end)/on_above >= begin ? on_above : on_left, 0x7fffffff)/@samples behind the end of an edge@intra_pred
+intra_pred_hbd.gen.h@s/on_above >= begin ?/on_above > begin ?/@corner between the two edges@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/(sum >> 4, 0, PIXEL_MAX)/((sum - 1) >> 4, 0, PIXEL_MAX)/@filter intra rounding@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@s/diagonal >= column ? at + (lane \& 7) : FILTER_WORDS + lane/at + (lane \& 7)/@filter intra columns that have not begun@intra_pred
+intra_pred_hbd.gen.h@s/^    corner = left1;/    corner = left0;/@corner of the next filter intra unit@MISMATCH.*intra_pred
+intra_pred_hbd.gen.h@/^uint4 predict_dc/,/^}/{0,/WithGroupSync/s/GroupMemoryBarrierWithGroupSync();/;/}@first group sync of a mean@race in its group memory
+intra_pred_hbd.gen.h@/InterlockedAdd(gs_words\[sum\], /,/^}/s/GroupMemoryBarrierWithGroupSync();/;/@second group sync of a mean@race in its group memory
+intra_pred_hbd.gen.h@/gs_words\[lane \* 2 + 1\] = 0;/,/InterlockedAdd/s/GroupMemoryBarrierWithGroupSync();/;/@first group sync of chroma from luma@race in its group memory
+intra_pred_hbd.gen.h@/InterlockedAdd(gs_words\[sums + 1\]/,/^}/s/GroupMemoryBarrierWithGroupSync();/;/@second group sync of chroma from luma@race in its group memory
+intra_pred_hbd.gen.h@/gs_words\[slot\] = pair/,/const uint shift = /s/GroupMemoryBarrierWithGroupSync();/;/@group sync before the edge filter@race in its group memory
+intra_pred_hbd.gen.h@/gs_words\[edge + 1\] = pixel_pair.y;/,/const int origin_above/s/GroupMemoryBarrierWithGroupSync();/;/@group sync behind the edge filter@race in its group memory
+intra_pred_hbd.gen.h@s/^    GroupMemoryBarrierWithGroupSync();$/    ;/@group sync of a filter intra diagonal@race in its group memory
+intra_pred_hbd.gen.h@/at += FILTER_ROW;/,/quads > n \* THREADS/s/GroupMemoryBarrierWithGroupSync();/;/@group sync behind the last filter intra diagonal@race in its group memory
+intra_record.gen.h@s/min(left, uses_above ? height : width + height)/left/@samples below the block between 90 and 180 degrees@reads what another thread group
+intra_record.gen.h@s/!left || (!uses_left \&\& above)/!left/@left column of an angle that does not use it@reads what another thread group
+intra_record.gen.h@s/width + height >= 6/width + height >= 8/@size from which the corner is filtered@MISMATCH.*intra_pred
+intra_record.gen.h@s/clamp(units_x, 1, 15)/15/@luma right of the frame for chroma from luma@intra_pred'
   mkdir "$work/mutant"
   echo "$mutants" | while IFS='@' read -r file expr what expect; do
     cp "$work"/*.gen.h "$work/mutant/"

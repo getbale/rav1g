@@ -1,10 +1,12 @@
 /*
  * Runs the default and legacy intra main kernels (one dispatch pair per
- * wavefront iteration) and intra_v2 (scheduled by intra_v2_sched.h; both
- * test-only files of this directory since the decoder's -intrav2 path was
- * retired) as C++ on generated frames and compares the whole frame buffer
- * byte for byte, with each other and with the text of the specification
- * (spec_intra.h). 8-bit and 10-bit.
+ * wavefront iteration), intra_pred (one dispatch per step of the wavefront
+ * for all kinds of prediction, with the lists of intra_dispatch.rs) and
+ * intra_v2 (scheduled by intra_v2_sched.h; both test-only files of this
+ * directory since the decoder's -intrav2 path was retired) as C++ on
+ * generated frames and compares the whole frame buffer byte for byte, with
+ * each other and with the text of the specification (spec_intra.h). 8-bit
+ * and 10-bit.
  *
  * What is real: the shader code (converted by run.sh), the scheduler header
  * the decoder used, the lookup tables (pulled from the decoder sources by
@@ -38,6 +40,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <numeric>
 #include <vector>
 
 #include "hlsl_shim.h"
@@ -147,6 +150,8 @@ static void run_group(const ShaderApi *api, uint32_t group, int threads, uint64_
                     : api == &intra_filter_legacy_api ? "intra_filter_legacy.hlsl"
                     : api == &intra_filter_prefetch_api ? "intra_filter_prefetch.hlsl"
                     : api == &intra_filter_prefetch_hbd_api ? "intra_filter_prefetch_hbd.hlsl"
+                    : api == &intra_pred_api ? "intra_pred.hlsl"
+                    : api == &intra_pred_hbd_api ? "intra_pred_hbd.hlsl"
                     : api == &intra_v2_hbd_api     ? "intra_v2.hlsl (10-bit)"
                                                    : "intra_v2.hlsl";
   const bool use_waves = api == &intra_main_api || api == &intra_main_hbd_api ||
@@ -154,7 +159,8 @@ static void run_group(const ShaderApi *api, uint32_t group, int threads, uint64_
                          api == &intra_main_prefetch_double_hbd_api || api == &intra_main_prefetch_double_api ||
                          api == &intra_main_single_edge_hbd_api || api == &intra_main_single_edge_api;
   gs_state.track_unwritten = use_waves || api == &intra_filter_prefetch_api;
-  g_tracker.require_unique_stores = api == &intra_filter_prefetch_api;
+  g_tracker.require_unique_stores =
+      api == &intra_filter_prefetch_api || api == &intra_pred_api || api == &intra_pred_hbd_api;
   GroupContext context = { api, group };
   gs_run_group(threads, thread_body, &context, garbage, use_waves ? complete_waves : nullptr);
 }
@@ -201,6 +207,7 @@ struct Block {
   int bucket;  // block type: 8 - log2(width / 4) - log2(height / 4), or 9 for filter intra
   int tile;
   int iter;  // wavefront iteration of the original path
+  int step = 0;  // and that of the decoder (Generator::step_of)
   spec::Block text[2] = {};  // the same for the specification's processes: Y, or U and V
 };
 
@@ -213,6 +220,7 @@ struct Coverage {
   long inter_intra, top_right, bottom_left, upsample, edge_filter, corner_filter, residual, clipped, multi_tile;
   long v1_iterations, v1_dispatches, v1_groups;
   long v2_steps, v2_dispatches, v2_groups, v2_group_passes, v2_max_passes;
+  long pred_steps, pred_dispatches, pred_groups, pred_kinds[7];
   // Transform blocks of a directional mode between 90 and 180 degrees whose row above is only partly in
   // the frame (it crosses maxX of AV1 7.11.2), filtered with strength 3: where an edge filter that takes
   // more samples of the row above than the specification's numPx (7.11.2.4) gives other edge samples.
@@ -258,6 +266,8 @@ class Generator {
     stride_uv_ = (geo.pad_cols >> 1) + 2;
     grid_y_.assign((size_t)stride_y_ * (geo.pad_rows + 2), -1);
     grid_uv_.assign((size_t)stride_uv_ * ((geo.pad_rows >> 1) + 2), -1);
+    steps_[0] = grid_y_;
+    steps_[1] = grid_uv_;
     done_y_.assign((size_t)geo.pad_cols * geo.pad_rows, 0);
     done_uv_.assign((size_t)(geo.pad_cols >> 1) * (geo.pad_rows >> 1), 0);
   }
@@ -299,6 +309,7 @@ class Generator {
   uint32_t counters_[IntraTypeCount] = {};
   int stride_y_, stride_uv_;
   std::vector<int> grid_y_, grid_uv_;       // the iteration grids of the original path
+  std::vector<int> steps_[2];               // and those of the decoder, of luma and of chroma
   std::vector<uint8_t> done_y_, done_uv_;  // cells decoded so far
 
   int done(int is_uv, int col, int row) const {
@@ -312,6 +323,48 @@ class Generator {
     for (int y = row; y < std::min(row + h, rows); ++y) {
       for (int x = col; x < std::min(col + w, cols); ++x) map[(size_t)x + (size_t)y * cols] = 1;
     }
+  }
+
+  // The step of a transform block in the wavefront of the decoder (crates/rav1g/src/host/blocks.rs): the first one behind
+  // all blocks with samples that its prediction uses (AV1 7.11.2). A shader that reads any others has a race.
+  int step_of(int is_uv, int col, int row, int w, int h, uint32_t flags, int above_count, int left_count) {
+    const int stride = is_uv ? stride_uv_ : stride_y_;
+    int *blk = steps_[is_uv].data() + col + row * stride;
+    int step = -1;
+    // An edge that is not there is the first sample of the other one.
+    const auto above = [&](int units) {
+      if (!above_count && left_count) step = std::max(step, blk[stride]);
+      for (int it = 1; it <= std::min(units, above_count); ++it) step = std::max(step, blk[it]);
+    };
+    const auto left = [&](int units) {
+      if (!left_count && above_count) step = std::max(step, blk[1]);
+      for (int it = 1; it <= std::min(units, left_count); ++it) step = std::max(step, blk[it * stride]);
+    };
+    const auto corner = [&] {
+      if (above_count || left_count) step = std::max(step, blk[!left_count ? 1 : !above_count ? stride : 0]);
+    };
+    const int mode = (flags >> 6) & 15;
+    if (mode < 8) {
+      static const int nominal[8] = { 90, 180, 45, 135, 113, 157, 203, 67 };
+      const int angle = nominal[mode] + ((int)((flags >> 28) & 7) - 3) * 3;
+      if (angle < 180) above(angle < 90 ? w + h : w);
+      if (angle > 90) left(angle > 180 ? w + h : h);
+      if (angle != 90 && angle != 180) corner();
+    } else {
+      above(w);
+      left(h);
+      if (mode == 11 || mode == 13) corner();  // Paeth, filter intra
+    }
+    if (mode == 15) {
+      const int *luma = steps_[0].data() + (col << 1) + (row << 1) * stride_y_;
+      for (int y = 1; y <= (h << 1); ++y) {
+        for (int x = 1; x <= (w << 1); ++x) step = std::max(step, luma[x + y * stride_y_]);
+      }
+    }
+    ++step;
+    for (int it = 1; it <= h; ++it) blk[it * stride + w] = step;
+    for (int it = 1; it <= w; ++it) blk[it + h * stride] = step;
+    return step;
   }
 
   // One transform block: its iteration in the original path (as
@@ -348,6 +401,7 @@ class Generator {
     b.bucket = bucket;
     b.tile = tile_index_;
     b.iter = iter;
+    b.step = step_of(is_uv, col, row, w, h, y, above_count, left_count);
     for (int k = 0; k <= is_uv; ++k) {
       spec::Block &t = b.text[k];
       t = text;
@@ -746,6 +800,7 @@ static Geometry make_geometry(Rng *rng, int hbd, int fixed_cells = 0, bool edge_
     const int h = (g.pad_rows * 4) >> (p > 0);
     g.stride[p] = w * bytes;
     g.height[p] = h;
+    at += g.stride[p];  // the frames of the decoder have borders: there is a row above the first one
     g.offset[p] = (int)at;
     at += (size_t)g.stride[p] * h + 256;
     g.res_stride[p] = w * 2;
@@ -778,7 +833,10 @@ static void make_frame_data(const Geometry &g, Rng *rng, Frame *f) {
   }
   static_assert(sizeof(f->consts.mode_params_lut) == sizeof(intra_mode_shader_params), "mode table");
   memcpy(f->consts.mode_params_lut, intra_mode_shader_params, sizeof(intra_mode_shader_params));
-  for (int i = 0; i < 128; ++i) f->consts.sm_weight_arrays[i][0] = sm_weight_arrays[i];
+  for (int i = 0; i < 128; ++i) {
+    f->consts.sm_weight_arrays[i][0] = sm_weight_arrays[i];
+    f->consts.smooth_rows[i / 4][i % 4] = sm_weight_arrays[i];
+  }
 
   // Flat areas, gradients and noise: all give different edge cases.
   f->pixels.assign(g.pool_size, 0);
@@ -877,7 +935,7 @@ static void begin_run(const Geometry &g, int track_phase) {
 
 static RunResult end_run() {
   RunResult r;
-  r.out_of_bounds = g_out_of_bounds;
+  r.out_of_bounds = g_out_of_bounds + gs_state.out_of_bounds;
   r.races_group = g_tracker.races_group;
   r.races_thread = g_tracker.races_thread;
   g_total_group_syncs += gs_state.group_syncs;
@@ -964,6 +1022,234 @@ static RunResult run_main(const Geometry &g, const Frame &f, std::vector<uint8_t
   }
   if (cov) cov->v1_iterations += f.iterations;
   return end_run();
+}
+
+// ---------------------------------------------------------------------------
+// The path of the decoder: intra_pred
+// ---------------------------------------------------------------------------
+
+// INTRA_* of intra_record.h. Filter intra has one list a step, for all sizes, which is the first.
+enum { KindCopy, KindDc, KindCfl, KindSmooth, KindPaeth, KindAngle, Kinds, KindFilter = Kinds };
+enum { FilterList, SizeLists, ListCount = SizeLists + 9 * Kinds };  // types.rs
+
+// blocks.rs: intra_kind()
+static int kind_of(uint32_t flags) {
+  const int mode = (flags >> 6) & 15;
+  const int delta = ((flags >> 28) & 7) - 3;
+  if (mode == 12 || (mode <= 1 && delta == 0)) return KindCopy;
+  if (mode < 8) return KindAngle;
+  return mode == 14 ? KindDc : mode == 15 ? KindCfl : mode == 11 ? KindPaeth : KindSmooth;
+}
+
+struct StepLists {
+  int steps = 0;
+  std::vector<uint32_t> records;  // in the order of the lists: by step, size and kind
+  std::vector<uint32_t> counts;   // the blocks of each list
+};
+
+static void make_step_lists(const Geometry &g, const Frame &f, StepLists *lists) {
+  for (const Block &b : f.blocks) lists->steps = std::max(lists->steps, b.step + 1);
+  lists->counts.assign((size_t)lists->steps * ListCount, 0);
+  const auto list_of = [](const Block &b) {
+    return (size_t)b.step * ListCount +
+           (b.bucket == 9 ? FilterList : SizeLists + b.bucket * Kinds + kind_of(b.y));
+  };
+  for (const Block &b : f.blocks) lists->counts[list_of(b)] += 1 + b.is_uv;
+  std::vector<uint32_t> next(lists->counts.size());
+  uint32_t total = 0;
+  for (size_t i = 0; i < next.size(); ++i) {
+    next[i] = total;
+    total += lists->counts[i];
+  }
+  lists->records.assign((size_t)total * 4 + 4, 0);
+  for (const Block &b : f.blocks) {
+    for (int k = 0; k <= b.is_uv; ++k) {
+      uint32_t *at = &lists->records[4 * (size_t)next[list_of(b)]++];
+      const uint32_t flags = k ? b.y2 : b.y;
+      RecordInput in = {};
+      in.place = b.x;
+      in.flags = flags;
+      in.info = b.z;
+      in.height_log = b.bucket == 9 ? b.z & 3 : 8 - b.bucket - (flags & 7);
+      memcpy(in.plane, f.consts.planes[(flags >> 3) & 3], sizeof(in.plane));
+      memcpy(in.luma, f.consts.planes[0], sizeof(in.luma));
+      in.sample_log = g.hbd;
+      const int *steps = intra_mode_shader_params[((flags >> 6) & 7) * 7 + std::min((flags >> 28) & 7, 6u)];
+      in.steps[0] = steps[0];
+      in.steps[1] = steps[1];
+      in.edge_filter = f.edge_filter;
+      intra_pred_record(in, at);
+    }
+  }
+}
+
+// The lists of a dispatch: a port of intra_dispatch.rs, whose tests hold it against the shader's rule.
+struct PredDispatch {
+  enum { Lists = 16 };
+  uint32_t constants[2 * Lists + 1] = {};
+  int lists = 0;
+  uint32_t groups = 0;
+
+  bool add(uint32_t first, uint32_t count, int threads_log2) {
+    if (lists == Lists) return false;
+    constants[2 * lists] = groups | threads_log2 << 16;
+    constants[2 * lists + 1] = first;
+    constants[2 * Lists] = first + count;
+    ++lists;
+    groups += ((count << threads_log2) + 63) >> 6;
+    return true;
+  }
+  void finish() {
+    for (int i = lists; i < Lists; ++i) {
+      constants[2 * i] = 0xffff;
+      constants[2 * i + 1] = constants[2 * Lists];
+    }
+  }
+  // The block of a thread; that of those behind a list's last block is the last one.
+  uint32_t block_of(uint32_t group, uint32_t lane) const {
+    int list = lists - 1;
+    while (group < (constants[2 * list] & 0xffff)) --list;
+    const uint32_t word = constants[2 * list];
+    const uint32_t number = constants[2 * list + 1] + (((group - (word & 0xffff)) * 64 + lane) >> (word >> 16));
+    return std::min(number, constants[2 * list + (list + 1 < Lists ? 3 : 2)] - 1);
+  }
+};
+
+static RunResult run_pred(const Geometry &g, const Frame &f, std::vector<uint8_t> *pool, uint64_t garbage,
+                          Coverage *cov) {
+  StepLists lists;
+  make_step_lists(g, f, &lists);
+  const ShaderApi *api = g.hbd ? &intra_pred_hbd_api : &intra_pred_api;
+  ShaderBuffers buffers = {};
+  buffers.pred_blocks = (const uint8_t *)lists.records.data();
+  buffers.pred_blocks_size = lists.records.size() * 4;
+  buffers.residuals = f.residuals.data();
+  buffers.residuals_size = f.residuals.size();
+  buffers.wedge = f.wedge.data();
+  buffers.wedge_size = f.wedge.size();
+  buffers.frame = pool->data();
+  buffers.frame_size = pool->size();
+  api->bind(&buffers);
+  api->set_common(&f.consts);
+
+  begin_run(g, 0);
+  const auto run = [&](PredDispatch *dispatch) {
+    dispatch->finish();
+    api->set_srt(dispatch->constants);
+    for (uint32_t group = 0; group < dispatch->groups; ++group) {
+      // Beside a block without neighbours is what blocks of other tiles write, or nothing of the frame at all.
+      uint32_t unused[64][2] = {};
+      for (uint32_t lane = 0; lane < 64; ++lane) {
+        const uint32_t *record = &lists.records[4 * (size_t)dispatch->block_of(group, lane)];
+        const uint32_t kind = (record[1] >> 28) & 7;
+        const bool copies_block = kind == KindCopy && ((record[2] >> 16) & 1);
+        const bool alone = kind == KindAngle ? record[2] >> 31 : ((record[2] >> 3) & 0xfff) == 0 && !copies_block;
+        if (!alone) continue;
+        const uint32_t pixel = record[0] << 2;
+        int p = 2;
+        while (pixel < (uint32_t)g.offset[p]) --p;
+        unused[lane][0] = g.offset[p] - g.stride[p];
+        unused[lane][1] = g.offset[p] + g.stride[p] * g.height[p];
+      }
+      g_tracker.unused_reads = unused;
+      const long races = g_tracker.races_group;
+      run_group(api, group, api->threads, &garbage);
+      g_tracker.unused_reads = nullptr;
+      if (g_tracker.races_group != races && !races) {
+        const uint32_t *record = &lists.records[4 * (size_t)dispatch->block_of(group, g_tracker.race_thread)];
+        printf("  a block of kind %u with the record %08x %08x %08x %08x, first sample at %u, reads the word at %u,\n"
+               "  which a block of the same step writes\n", (record[1] >> 28) & 7, record[0], record[1], record[2], record[3],
+               record[0] << 2, g_tracker.race_address);
+      }
+    }
+    if (cov) {
+      cov->pred_dispatches++;
+      cov->pred_groups += dispatch->groups;
+    }
+    *dispatch = PredDispatch();
+  };
+  uint32_t first = 0;
+  for (int step = 0; step < lists.steps; ++step) {
+    const uint32_t *counts = &lists.counts[(size_t)step * ListCount];
+    PredDispatch dispatch;
+    for (int list = 0; list < ListCount; ++list) {
+      if (!counts[list]) continue;
+      const int at = list - SizeLists;  // by size and kind; a filter intra block has a thread group of any size
+      const int threads_log2 = list == FilterList ? 6 : 10 - at / Kinds;
+      if (!dispatch.add(first, counts[list], threads_log2)) {
+        run(&dispatch);
+        dispatch.add(first, counts[list], threads_log2);
+      }
+      first += counts[list];
+      if (cov) cov->pred_kinds[list == FilterList ? KindFilter : at % Kinds] += counts[list];
+    }
+    if (dispatch.lists) run(&dispatch);
+    g_tracker.unit++;  // the UAV barrier
+  }
+  if (cov) cov->pred_steps += lists.steps;
+  return end_run();
+}
+
+// What is wrong with a run of intra_pred besides its samples, or null.
+static const char *pred_problem(const RunResult &r) {
+  if (r.sync_errors) return "intra_pred: a group sync was not reached by all threads of a group";
+  if (r.memory_races) return "intra_pred has a race in its group memory";
+  if (r.plain_barriers) return "intra_pred calls GroupMemoryBarrier(), which makes no thread wait";
+  if (r.out_of_bounds) return "intra_pred reads or writes outside its buffers or its group memory";
+  if (r.races_group) return "intra_pred reads what another thread group of the same step writes";
+  if (r.duplicate_stores) return "intra_pred stores a word of the frame twice";
+  return nullptr;
+}
+
+// Intra block copy (7.11.3.4 with the bilinear filter, for half a sample, which only chroma has): each size of a block, both
+// depths, both planes.
+static bool check_block_copy(uint64_t seed) {
+  Rng rng = { seed };
+  for (int test = 0; test < 400; ++test) {
+    const int hbd = test & 1, is_uv = (test >> 1) & 1;
+    const int half_x = is_uv && (test & 4), half_y = is_uv && (test & 8);
+    const Geometry g = make_geometry(&rng, hbd, 48);
+    Frame f;
+    make_frame_data(g, &rng, &f);
+    const int log_w = rng.below(5 - is_uv), log_h = std::max(0, std::min(4 - is_uv, log_w + rng.below(5) - 2));
+    // The copied block lies above the block, wherever that starts in a word.
+    const int w = 4 << log_w, h = 4 << log_h;
+    const int cols = g.mi_cols >> is_uv, rows = g.mi_rows >> is_uv;
+    const int col = rng.below(cols - (1 << log_w) + 1);
+    const int row = rows - (1 << log_h) - rng.below(4);
+    const int x = 4 * col, y = 4 * row;
+    const int src_x = rng.below(cols * 4 - w), src_y = rng.below(std::max(1, y - h - 1));
+    const uint32_t dx = (uint16_t)((src_x - x) * 16 + 8 * half_x), dy = (uint16_t)((src_y - y) * 16 + 8 * half_y);
+    const uint32_t flags = (uint32_t)log_w | (12u << 6);
+    f.blocks.push_back({(uint32_t)col | ((uint32_t)row << 16), flags | (is_uv ? 1u << 3 : 0), flags | (2u << 3),
+                        (dx << 16) | dy, is_uv, 8 - log_w - log_h, 0, 0});
+    std::vector<uint8_t> actual = f.pixels;
+    const RunResult r = run_pred(g, f, &actual, rng.u32(), nullptr);
+    std::vector<uint8_t> expected = f.pixels;
+    for (int p = is_uv; p <= 2 * is_uv; ++p) {
+      const auto at = [&](int col, int row) { return (size_t)g.offset[p] + row * g.stride[p] + (col << hbd); };
+      const auto sample = [&](int col, int row) {
+        return hbd ? f.pixels[at(col, row)] | (f.pixels[at(col, row) + 1] << 8) : f.pixels[at(col, row)];
+      };
+      for (int j = 0; j < h; ++j) {
+        for (int i = 0; i < w; ++i) {
+          const int u = src_x + i, v = src_y + j;
+          const int sum = sample(u, v) + sample(u + half_x, v) + sample(u, v + half_y) + sample(u + half_x, v + half_y);
+          expected[at(x + i, y + j)] = (uint8_t)((sum + 2) >> 2);
+          if (hbd) expected[at(x + i, y + j) + 1] = (uint8_t)((sum + 2) >> 10);
+        }
+      }
+    }
+    const char *problem = pred_problem(r);
+    if (!problem && actual != expected) problem = "MISMATCH in intra_pred's intra block copy";
+    if (problem) {
+      printf("intra_check: %s, %d-bit, %s %dx%d at (%d, %d) from (%d, %d), half a sample %d %d\n", problem, hbd ? 10 : 8,
+             is_uv ? "chroma" : "luma", w, h, x, y, src_x, src_y, half_x, half_y);
+      return false;
+    }
+  }
+  puts("intra_check: intra_pred's intra block copy matches the formula of the specification");
+  return true;
 }
 
 static bool check_filter_intra_8bit(uint64_t seed) {
@@ -1283,7 +1569,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (!check_filter_intra_8bit(seed) || !check_intrabc_10bit(seed) ||
+  if (!check_block_copy(seed) || !check_filter_intra_8bit(seed) || !check_intrabc_10bit(seed) ||
       !check_single_edge(seed, 0) || !check_single_edge(seed, 1) ||
       !check_wave_reductions(seed, 0) || !check_wave_reductions(seed, 1)) return 1;
 
@@ -1340,6 +1626,8 @@ int main(int argc, char **argv) {
                       hbd ? &intra_main_prefetch_double_hbd_api : &intra_main_prefetch_double_api, nullptr);
         if (other_count != prefetch) cov.double_count_frames++;
         if (first_difference_in_frame(g, prefetch, other_count) < prefetch.size()) cov.double_count_in_frame++;
+        auto predicted = f.pixels;
+        const RunResult rl = run_pred(g, f, &predicted, rng.state, &cov);
         original_races += r1.races_group;
 
         const char *problem = nullptr;
@@ -1369,6 +1657,11 @@ int main(int argc, char **argv) {
           problem = "intra_v2 reads what another thread group of the same step wrote";
         } else if (r2.races_thread) {
           problem = "intra_v2 reads what another thread wrote in the same pass";
+        } else if (pred_problem(rl)) {
+          problem = pred_problem(rl);
+        } else if (legacy != predicted) {
+          problem = "MISMATCH between the legacy path and intra_pred";
+          at = first_difference(legacy, predicted);
         } else if (legacy != prefetch) {
           problem = hbd ? "MISMATCH in the prefetching 10-bit shaders" : "MISMATCH in the prefetching 8-bit shaders";
           at = first_difference(legacy, prefetch);
@@ -1421,6 +1714,10 @@ int main(int argc, char **argv) {
     }
     printf("  original: %ld iterations (UAV barriers), %ld dispatches, %ld thread groups\n", cov.v1_iterations,
            cov.v1_dispatches, cov.v1_groups);
+    printf("  intra_pred: %ld steps, %ld dispatches, %ld thread groups; blocks: copies %ld, DC %ld, CFL %ld, smooth %ld, "
+           "Paeth %ld, angles %ld, filter %ld\n", cov.pred_steps, cov.pred_dispatches, cov.pred_groups, cov.pred_kinds[0],
+           cov.pred_kinds[1], cov.pred_kinds[2], cov.pred_kinds[3], cov.pred_kinds[4], cov.pred_kinds[5],
+           cov.pred_kinds[6]);
     printf("  intra_v2: %ld steps (UAV barriers), %ld dispatches, %ld thread groups, %.1f passes per group, at most %ld\n",
            cov.v2_steps, cov.v2_dispatches, cov.v2_groups,
            cov.v2_groups ? (double)cov.v2_group_passes / (double)cov.v2_groups : 0.0, cov.v2_max_passes);

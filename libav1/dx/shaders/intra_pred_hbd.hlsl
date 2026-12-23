@@ -1,0 +1,683 @@
+/*
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * This source code is subject to the terms of the BSD 2 Clause License and the Alliance for Open Media
+ * Patent License 1.0. If the BSD 2 Clause License was not distributed with this source code in the LICENSE
+ * file, you can obtain it at www.aomedia.org/license/software. If the Alliance for Open Media Patent
+ * License 1.0 was not distributed with this source code in the PATENTS file, you can obtain it at
+ * www.aomedia.org/license/patent.
+ */
+
+// Intra prediction of the blocks of one step of the wavefront (AV1 7.11.2, without palette), chroma from luma (7.11.5),
+// the blend of an inter-intra block (7.11.3.14), intra block copy (7.11.3.4), and the residual (7.12.3).
+// INTRA_8BIT (intra_pred.hlsl): frames of 8-bit samples.
+//
+// A thread predicts four samples next to each other (of filter intra one after the other). The steps of a frame wait for
+// each other and most of them have little work, so what a step takes is the time of its slowest thread group, and that is
+// the number of instructions one wave executes and the loads it waits for one after the other. Hence:
+// - A thread group is one wave of the console's GPU, and all of its blocks have one size and one kind of prediction:
+//   the lists of a step are by both, and a list begins with a thread group of its own. The kind is a branch of the
+//   whole group, and nothing of the other kinds is executed.
+// - What a block's threads would all compute from its place, its mode and the frame's layout is in its record
+//   (intra_record.h).
+// - A thread asks for everything it needs from memory at once and only then looks at any of it.
+// - Edges that are filtered or upsampled go through the group's memory as pairs of samples: one instruction works on
+//   both halves of a word.
+
+#include "int24.h"
+#include "intra_record.h"
+
+cbuffer IntraDataCommon : register(b0) {
+  int4 cb_planes[3];
+  int4 cb_flags;
+  int4 cb_filter[5][8][2];
+  int4 cb_mode_params_lut[16][7];
+  int4 cb_sm_weight_arrays[128];
+  // The weights of the smooth predictors again, four of a row's to a register (7.11.2.6).
+  uint4 cb_smooth_rows[32];
+};
+
+// The lists of the dispatch, two to a register, one behind the other in the buffer of the records. x and z: the list's first
+// thread group (bits 0 to 15) and the logarithm of the threads of one of its blocks (16 to 19). y and w: its first block. A
+// place without a list has 0xffff as the group and the block behind the last one, which is also cb_end.
+#define LISTS 16
+cbuffer IntraStep : register(b1) {
+  uint4 cb_lists[LISTS / 2];
+  uint cb_end;
+};
+
+ByteAddressBuffer pred_blocks : register(t0);
+ByteAddressBuffer residuals : register(t1);
+ByteAddressBuffer wedge_mask : register(t2);
+RWByteAddressBuffer dst_frame : register(u0);
+
+#define THREADS 64
+
+#ifdef INTRA_8BIT
+#define SAMPLE_BYTES 1
+#define PIXEL_MAX 255
+#define PIXEL_MID 128
+#else
+#define SAMPLE_BYTES 2
+#define PIXEL_MAX 1023
+#define PIXEL_MID 512
+#endif
+#define UNIT_BYTES (4 * SAMPLE_BYTES)
+
+// Two samples in a word: halves of 16 bits.
+#define PAIR(low, high) ((low) | ((high) << 16))
+#define REPEAT(sample) ((sample) * 0x10001u)
+
+// A block of a directional mode has eight words for each of its threads: two for the raw edges, six for the prepared
+// ones. The sums of a DC and of a block of chroma from luma are in the first words of the block's first thread. A block
+// of filter intra has all of its samples there, a word each, in units of 4x2 samples (predict_filter).
+#define RAW_WORDS 2
+#define EDGE_WORDS 6
+#define FILTER_UNIT 8                       // words from a unit to the one beside it
+#define FILTER_ROW ((8 + 1) * FILTER_UNIT)  // and to the one below: up to 8 units, and one for the left column
+#define FILTER_FIRST_ROW 8                  // the rows in front of the block's first one
+#define FILTER_WORDS ((FILTER_FIRST_ROW + 16 + 7) * FILTER_ROW)
+groupshared uint gs_words[FILTER_WORDS + THREADS];
+
+struct Block {
+  uint pixel;   // the address of the block's first sample
+  uint stride;  // of its plane
+  uint above;   // units of four samples of the row above that are there, and of the left column
+  uint left;
+  uint bw;
+  uint bh;
+  uint x;  // of the thread: its unit of four samples in the row, and its row
+  uint y;
+  uint residual;  // the address of the thread's residuals
+  bool coded;     // it has some
+};
+
+// The first sample of a word of the frame, and its last one.
+uint first_sample(uint word) { return word & ((1u << (8 * SAMPLE_BYTES)) - 1); }
+uint last_sample(uint word) { return word >> (32 - 8 * SAMPLE_BYTES); }
+
+uint residual_address(uint4 record) { return (record.y & ((1u << RECORD_RESIDUAL_BITS) - 1)) << 3; }
+
+// The word a sample is in, and the sample out of it.
+uint load_word(uint address) { return dst_frame.Load(address & ~3u); }
+uint sample_of(uint word, uint address) { return (word >> ((address & 3) << 3)) & ((1u << (8 * SAMPLE_BYTES)) - 1); }
+
+// The residuals of the thread's four samples. All threads without any read the same word of the buffer for nothing: a
+// branch would put the load behind it and behind the constants its address needs.
+int2 load_residual(Block block) {
+  const int2 words = (int2)residuals.Load2(block.coded ? block.residual : 0);
+  return block.coded ? words : 0;
+}
+
+// Always 0, which the compiler can't know. A prediction adds it to something it needs before the wave goes on: otherwise a
+// compiler may move a load down to where its value is used first, that of the residuals behind the whole prediction,
+// and the wave waits for the memory once more.
+uint hold(int2 words) { return (uint)((words.x | words.y) & cb_flags.w); }
+
+#ifdef INTRA_8BIT
+typedef uint Unit;  // four samples as they are in the frame
+Unit load_unit(uint address) { return dst_frame.Load(address); }
+uint4 samples_of(Unit unit) { return uint4(unit & 255, (unit >> 8) & 255, (unit >> 16) & 255, unit >> 24); }
+uint last_of(Unit unit) { return unit >> 24; }
+#else
+typedef uint2 Unit;
+Unit load_unit(uint address) { return dst_frame.Load2(address); }
+uint4 samples_of(Unit unit) { return uint4(unit.x & 0xffff, unit.x >> 16, unit.y & 0xffff, unit.y >> 16); }
+uint last_of(Unit unit) { return unit.y >> 16; }
+#endif
+
+// Four samples of the row above, from 4 * unit on. Where it ends its last sample goes on; without a row above all of it
+// is the first sample of the left column (7.11.2), which is the last one of the unit beside the block.
+uint above_address(Block block, uint unit) {
+  const uint row = block.pixel - block.stride + min(unit, block.above - 1) * UNIT_BYTES;
+  return block.above ? row : block.pixel - UNIT_BYTES;
+}
+uint4 above_samples(Block block, uint unit, Unit loaded) {
+  const uint4 samples = samples_of(loaded);
+  const uint4 row = unit < block.above ? samples : samples.wwww;
+  return (block.above | block.left) ? row : PIXEL_MID - 1;
+}
+
+// A sample of the left column. Behind its end the last one goes on; without a left column it is the first sample above.
+uint left_address(Block block, uint row) {
+  const uint column = block.pixel - 4 + (min(row, 4 * block.left - 1) & 127) * u24(block.stride);
+  return block.left ? column : block.pixel - block.stride;
+}
+uint left_sample(Block block, uint word) {
+  const uint sample = block.left ? last_sample(word) : first_sample(word);
+  return (block.above | block.left) ? sample : PIXEL_MID + 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Copies
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Five samples from an address on that may lie inside a word.
+void load_five(uint address, out uint samples[5]) {
+  const uint shift = (address & 3) << 3;
+#ifdef INTRA_8BIT
+  const uint2 words = dst_frame.Load2(address & ~3u);
+  const uint low = (words.x >> shift) | ((words.y << 8) << (24 - shift));
+  const uint high = words.y >> shift;
+  samples[0] = low & 255;
+  samples[1] = (low >> 8) & 255;
+  samples[2] = (low >> 16) & 255;
+  samples[3] = low >> 24;
+  samples[4] = high & 255;
+#else
+  const uint3 words = dst_frame.Load3(address & ~3u);
+  const uint low = (words.x >> shift) | ((words.y << 8) << (24 - shift));
+  const uint high = (words.y >> shift) | ((words.z << 8) << (24 - shift));
+  samples[0] = low & 0xffff;
+  samples[1] = low >> 16;
+  samples[2] = high & 0xffff;
+  samples[3] = high >> 16;
+  samples[4] = (words.z >> shift) & 0xffff;
+#endif
+}
+
+// Intra block copy (7.11.3.4 with the bilinear filter, whose only fraction here is half a sample): the four samples from
+// address on, or between them and their neighbours to the right and in the next row.
+uint4 predict_block_copy(uint address, uint stride, bool half_x, bool half_y) {
+  uint row0[5];
+  uint row1[5];
+  load_five(address, row0);
+  load_five(address + (half_y ? stride : 0), row1);
+  // Both rows and both columns count, the same one twice where there is no half sample.
+  uint4 pixels;
+  [unroll] for (uint i = 0; i < 4; ++i) {
+    const uint column = row0[i] + row1[i];
+    pixels[i] = (column + (half_x ? row0[i + 1] + row1[i + 1] : column) + 2) >> 2;
+  }
+  return pixels;
+}
+
+// V takes four samples of the row above, H one of the left column four times: the last one of the unit beside the block.
+uint4 predict_copy(Block block, uint flags, uint source, out int2 residual) {
+  const bool horizontal = (flags & COPY_HORIZONTAL) != 0;
+  const bool block_copy = (flags & COPY_BLOCK) != 0;
+  const uint beside = block.pixel - UNIT_BYTES + (min(block.y, 4 * block.left - 1) & 63) * u24(block.stride);
+  const uint left_unit = block.left ? beside : block.pixel - block.stride;
+  const uint copied = (source & 0x3fffffff) * SAMPLE_BYTES + block.y * u24(block.stride) + block.x * UNIT_BYTES;
+  const uint address = block_copy ? copied : horizontal ? left_unit : above_address(block, block.x);
+  const uint4 samples = samples_of(load_unit(address & ~3u));
+  residual = load_residual(block);
+  const uint left = block.left ? samples.w : samples.x;
+  const uint4 above = block.x < block.above ? samples : samples.wwww;
+  uint4 pixels = horizontal ? (uint4)left : above;
+  if ((block.above | block.left) == 0) pixels = horizontal ? PIXEL_MID + 1 : PIXEL_MID - 1;
+  pixels += hold(residual);
+  [branch] if (block_copy)
+    pixels = predict_block_copy(copied, block.stride, ((source >> 30) & 1) != 0, (source >> 31) != 0);
+  return pixels;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Means
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The luma under four samples of chroma (7.11.5): the sum of each one's 2x2 samples, doubled. Where the luma ends its
+// last column and its last row of 2x2 go on. units: of four luma samples that are there, in x and in y.
+uint4 load_luma(uint luma, uint2 units, uint x, uint y) {
+  const uint stride = u24((uint)cb_planes[0].x);
+  const uint unit = 2 * x;
+  const uint row = min(2 * y, 4 * units.y - 2) & 63;
+  const uint address = luma + min(unit, units.x - 1) * UNIT_BYTES + row * stride;
+  uint4 pairs;
+#ifdef INTRA_8BIT
+  const uint2 row0 = dst_frame.Load2(address);
+  const uint2 row1 = dst_frame.Load2(address + stride);
+  // The even and the odd samples of a word are halves of two words: their sums are those of the pairs.
+  const uint2 sums = (row0 & 0xff00ff) + ((row0 >> 8) & 0xff00ff) + (row1 & 0xff00ff) + ((row1 >> 8) & 0xff00ff);
+  pairs = uint4(sums.x & 0xffff, sums.x >> 16, sums.y & 0xffff, sums.y >> 16);
+#else
+  const uint4 row0 = dst_frame.Load4(address);
+  const uint4 row1 = dst_frame.Load4(address + stride);
+  const uint4 sums = row0 + row1;
+  pairs = (sums & 0xffff) + (sums >> 16);
+#endif
+  const bool second = unit + 1 < units.x;
+  const bool first = unit < units.x;
+  pairs.x = first ? pairs.x : pairs.y;
+  pairs.z = second ? pairs.z : pairs.y;
+  pairs.w = second ? pairs.w : pairs.y;
+  return pairs << 1;
+}
+
+int chroma_from_luma(int dc, int luma, int mean, int alpha) {
+  const int scaled = i24(luma - mean) * i24(alpha);
+  // Round2Signed(scaled, 6)
+  return clamp(dc + ((scaled + (scaled >> 31) + 32) >> 6), 0, PIXEL_MAX);
+}
+
+// What a thread adds to the sum of the edges: the first min(64, threads of the block) of a group add them up, each group
+// of a large block for itself. wi: of the thread among those.
+uint edge_part(Block block, uint wi, Unit unit, uint word) {
+  const uint4 above = samples_of(unit);
+  const uint above_sum = wi < block.above ? above.x + above.y + above.z + above.w : 4 * above.w;
+  const uint above_part = block.above && wi < (block.bw >> 2) ? above_sum : 0;
+  const uint left_part = block.left && wi < block.bh ? last_sample(word) : 0;
+  return above_part + left_part;
+}
+
+// 7.11.2.5: the mean of the edges that are there, rounded. The sum is below 2^17 and there are at most 128 samples: a
+// quotient of the two is at least 1/128 away from the next integer or that integer, much more than the error of the
+// reciprocal.
+uint mean_of_edges(Block block, uint sum) {
+  const uint count = (block.above ? block.bw : 0) + (block.left ? block.bh : 0);
+  const float inverse = rcp((float)count);
+  return count ? (uint)((float)sum * inverse + 0.502f) : PIXEL_MID;
+}
+
+uint4 predict_dc(Block block, uint lane, uint at, out int2 residual) {
+  const uint wi = at & (THREADS - 1);
+  const uint sum = lane - wi;
+  gs_words[lane] = 0;
+  GroupMemoryBarrierWithGroupSync();
+  const Unit unit = load_unit(above_address(block, min(wi, (block.bw >> 2) - 1)));
+  const uint word = dst_frame.Load(left_address(block, min(wi, block.bh - 1)));
+  residual = load_residual(block);
+  InterlockedAdd(gs_words[sum], edge_part(block, wi, unit, word) + hold(residual));
+  GroupMemoryBarrierWithGroupSync();
+  return mean_of_edges(block, gs_words[sum]);
+}
+
+uint4 predict_cfl(Block block, uint flags, uint luma_address, uint lane, uint at, uint area_log, out int2 residual) {
+  const uint wi = at & (THREADS - 1);
+  const uint sums = (lane - wi) * 2;
+  gs_words[lane * 2] = 0;
+  gs_words[lane * 2 + 1] = 0;
+  GroupMemoryBarrierWithGroupSync();
+  const Unit unit = load_unit(above_address(block, min(wi, (block.bw >> 2) - 1)));
+  const uint word = dst_frame.Load(left_address(block, min(wi, block.bh - 1)));
+  const uint4 luma = load_luma(luma_address, uint2((flags >> 6) & 15, (flags >> 10) & 15), block.x, block.y);
+  residual = load_residual(block);
+  InterlockedAdd(gs_words[sums], edge_part(block, wi, unit, word) + hold(residual));
+  InterlockedAdd(gs_words[sums + 1], luma.x + luma.y + luma.z + luma.w);
+  GroupMemoryBarrierWithGroupSync();
+  const uint dc = mean_of_edges(block, gs_words[sums]);
+  const int mean = (int)((gs_words[sums + 1] + (2u << area_log)) >> (area_log + 2));
+  const int alpha = (int)(flags & 63) - 16;
+  return uint4(chroma_from_luma(dc, luma.x, mean, alpha), chroma_from_luma(dc, luma.y, mean, alpha),
+               chroma_from_luma(dc, luma.z, mean, alpha), chroma_from_luma(dc, luma.w, mean, alpha));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Smooth predictors and Paeth
+// ---------------------------------------------------------------------------------------------------------------------
+
+// 7.11.2.2. The distances are small integers, exact as floats, of which an instruction takes the absolute value for
+// nothing.
+uint paeth(uint above, uint left, uint corner) {
+  const float to_left = (float)((int)above - (int)corner);
+  const float to_above = (float)((int)left - (int)corner);
+  const float to_corner = to_left + to_above;
+  const uint other = abs(to_above) <= abs(to_corner) ? above : corner;
+  return abs(to_left) <= min(abs(to_above), abs(to_corner)) ? left : other;
+}
+
+uint4 predict_paeth(Block block, out int2 residual) {
+  // With both edges there the corner is a sample of its own; else the first one of the edge that is there.
+  const uint corner_at = block.pixel - (block.above ? block.stride : 0) - (block.left ? SAMPLE_BYTES : 0);
+  const Unit unit = load_unit(above_address(block, block.x));
+  const uint word = dst_frame.Load(left_address(block, block.y));
+  const uint corner_word = load_word(corner_at);
+  residual = load_residual(block);
+  const uint4 above = above_samples(block, block.x, unit);
+  const uint left = left_sample(block, word);
+  const uint corner = (block.above | block.left) ? sample_of(corner_word, corner_at) : PIXEL_MID;
+  return uint4(paeth(above.x, left, corner), paeth(above.y, left, corner), paeth(above.z, left, corner),
+               paeth(above.w, left, corner)) + hold(residual);
+}
+
+// 7.11.2.6. flags: 1 for the predictor along the columns, 2 along the rows, 3 for both.
+uint4 predict_smooth(Block block, uint flags, out int2 residual) {
+  const Unit unit = load_unit(above_address(block, block.x));
+  const uint word = dst_frame.Load(left_address(block, block.y));
+  // The last sample of the row above and of the left column.
+  const uint word_right = dst_frame.Load(above_address(block, (block.bw >> 2) - 1) + UNIT_BYTES - 4);
+  const uint word_bottom = dst_frame.Load(left_address(block, block.bh - 1));
+  const uint weight = (uint)cb_sm_weight_arrays[block.bh + block.y].x;
+  const uint4 weights_h = cb_smooth_rows[(block.bw >> 2) + block.x];
+  residual = load_residual(block);
+
+  const uint4 above = above_samples(block, block.x, unit);
+  const uint left = left_sample(block, word);
+  const uint right = (block.above | block.left) ? last_sample(word_right) : PIXEL_MID - 1;
+  const uint bottom = left_sample(block, word_bottom);
+  // One of the two predictors alone counts twice, so that all sums are divided by 512.
+  const uint alone = flags == 3 ? 0 : 1;
+  const uint weight_v = (flags & 1) ? (weight & 511) << alone : 0;
+  const uint weight_bottom = (flags & 1) ? ((256 - weight) & 511) << alone : 0;
+  const uint weight_right = (flags & 2) ? 256u << alone : 0;
+  const int slope = (flags & 2) ? (int)(left - right) << alone : 0;
+  const uint row = weight_bottom * bottom + weight_right * right + 256 + hold(residual);
+  return (weight_v * (above & 0xffff) + row + (uint4)((int4)(weights_h & 511) * slope)) >> 9;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Directional modes
+// ---------------------------------------------------------------------------------------------------------------------
+
+// 7.11.2.12: the intra edge filter for the two samples of `pair`, between the pairs before and behind it, 16 times. The
+// kernels are (0 4 8 4 0), (0 5 6 5 0) and (2 4 4 4 2), so no half of a word gets above 16 * 1023 + 8.
+uint filter_pair(uint before, uint pair, uint behind, uint strength) {
+  const uint inner = ((before >> 16) | (pair << 16)) + ((pair >> 16) | (behind << 16));
+  uint more = (before + behind) << 1;
+  if (strength == 2) more = inner + (pair << 1);
+  if (strength == 1) more = pair << 2;
+  const uint sum = ((inner + pair) << 2) + more + 0x80008;
+  return strength ? sum : pair << 4;
+}
+
+// 7.11.2.11: the samples between the last one of `before` and the first of `pair`, and between the two of `pair`.
+uint2 upsample_pair(uint before, uint pair, uint behind) {
+  // Each half of the sum gets 16 * 128 added, so that it is never below zero.
+  const uint both = ((before >> 16) | (pair << 16)) + pair;
+  const uint sum = (both << 3) + both - (before + ((pair >> 16) | (behind << 16))) + 0x8080808;
+  return (uint2)(clamp((int2)uint2((sum >> 4) & 0xfff, sum >> 20), 128, 128 + PIXEL_MAX) - 128);
+}
+
+uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uint area_log, out int2 residual) {
+  // The angle: the steps along the row above and along the left column in 64ths of a sample a row or column, both
+  // negative between 90 and 180 degrees; whether an edge is upsampled; the strengths of its filter; that of the corner.
+  const int dx = ((int)angle << 21) >> 21;
+  const int dy = ((int)angle << 10) >> 21;
+  const uint shift_above = (angle >> 22) & 1;
+  const uint shift_left = (angle >> 23) & 1;
+  // The raw edges are pairs of samples, one a thread: first those of the row above, then those of the left column. More
+  // threads than pairs go on with the left column. Nothing reads what they make of it, and it has words of its own.
+  const uint wi = at & (THREADS - 1);
+  const uint first = lane - wi;
+  const uint pairs_above = flags & 127;
+  const uint pairs = (block.bw + block.bh) >> 1;
+  // An edge is upsampled only in blocks of w + h <= 16 (7.11.2.10), and the corner is filtered only in those of 24 and more
+  // (7.11.2.4): a group has blocks of one size, and never both. (Not a comparison of the group's area_log: see main().)
+  const bool small = pairs <= 8;
+  const bool from_left = wi >= pairs_above;
+  const uint k = from_left ? wi - pairs_above : wi;
+  const uint units = from_left ? block.left : block.above;
+
+  // Without one edge all of it is the first sample of the other one, and so is the corner.
+  const uint to_above = block.pixel - block.stride;
+  const uint to_left = block.pixel - SAMPLE_BYTES;
+  const uint start_above = (angle & ANGLE_ABOVE_IS_LEFT) ? to_left : to_above;
+  const uint start_left = (angle & ANGLE_LEFT_IS_ABOVE) ? to_above : to_left;
+  const uint corner_at = start_above - ((flags >> 15) & 1) * SAMPLE_BYTES;
+  const bool none = (flags >> 16) != 0;
+  const uint start = from_left ? start_left : start_above;
+  const uint step = u24(from_left ? block.stride : SAMPLE_BYTES);
+  const int last = max((int)(4 * units) - 1, 0);
+  const uint low_at = start + (min((int)(2 * k), last) & 127) * step;
+  const uint high_at = start + (min((int)(2 * k + 1), last) & 127) * step;
+  const bool corner_filter = (angle & ANGLE_CORNER_FILTER) != 0;
+  uint above_word = 0;
+  uint left_word = 0;
+  [branch] if (!small) {
+    above_word = load_word(corner_filter ? start_above : corner_at);
+    left_word = load_word(corner_filter ? start_left : corner_at);
+  }
+  const uint low_word = load_word(low_at);
+  const uint high_word = load_word(high_at);
+  const uint corner_word = load_word(corner_at);
+  residual = load_residual(block);
+
+  uint pair = PAIR(sample_of(low_word, low_at), sample_of(high_word, high_at));
+  if (none) pair = from_left ? REPEAT(PIXEL_MID + 1) : REPEAT(PIXEL_MID - 1);
+  uint corner = none ? PIXEL_MID : sample_of(corner_word, corner_at);
+  [branch] if (!small) {  // 7.11.2.7 (without any edge the two others are the corner less and plus one)
+    const uint sides = none ? 2 * PIXEL_MID : sample_of(above_word, start_above) + sample_of(left_word, start_left);
+    corner = corner_filter ? (5 * sides + 6 * corner + 8) >> 4 : corner;
+  }
+  // In front of each edge is the corner, twice: the first thread of the edge writes it.
+  const uint words = first * (RAW_WORDS + EDGE_WORDS);
+  const uint slot = words + 1 + wi + (from_left ? 1 : 0);
+  gs_words[k ? slot : slot - 1] = REPEAT(corner);
+  gs_words[slot] = pair | hold(residual);
+  GroupMemoryBarrierWithGroupSync();
+
+  // The prepared edges, a sample a word: the row above, then the left column. The corner is in front of both, and behind
+  // the last sample above there is a word for the predictor to read and not to use.
+  const uint shift = from_left ? shift_left : shift_above;
+  const uint edges = words + (RAW_WORDS << min(area_log, 6u)) + 2;
+  const uint edges_left = edges + ((flags >> 7) & 255);
+  const uint edge = (from_left ? edges_left : edges) + (k << (1 + shift));
+  const bool ends = wi + 1 == (from_left ? pairs : pairs_above);
+  const uint before = gs_words[slot - 1];
+  const uint next = gs_words[ends ? slot : slot + 1];
+  const uint behind = ends ? (pair >> 16) | (pair & 0xffff0000) : next;
+  // Between 90 and 180 degrees the filter ends with the samples that are there (numPx of 7.11.2.4). In the other modes
+  // all samples behind them are the same, and so is what the filter makes of them.
+  const uint coded_strength = (angle >> (from_left ? 26 : 24)) & 3;
+  const uint strength = (angle & ANGLE_BETWEEN) && k >= 2 * units ? 0 : coded_strength;
+  const uint sum = filter_pair(before, pair, behind, strength);
+  uint2 pixel_pair = uint2((sum >> 4) & 0xfff, sum >> 20);
+  gs_words[k ? edge : edge - 1 - shift] = corner;
+  [branch] if (small) {
+    // Upsampled: the sample between, one of the pair, the next between, the other of the pair.
+    const uint2 between = upsample_pair(before, pair, behind);
+    gs_words[edge + 1 + shift] = shift ? pair >> 16 : pixel_pair.y;
+    gs_words[edge - shift] = shift ? between.x : pixel_pair.x;
+    pixel_pair = shift ? uint2(pair & 0xffff, between.y) : pixel_pair;
+  }
+  gs_words[edge] = pixel_pair.x;
+  gs_words[edge + 1] = pixel_pair.y;
+  GroupMemoryBarrierWithGroupSync();
+
+  // A place on an edge, in 64ths of a word of the group's memory. All three ranges of angles (7.11.2.4) are the same: a
+  // sample is between two of the row above unless that is in front of the corner, then between two of the left column.
+  const int origin_above = (int)(edges << 6);
+  const int origin_left = (int)(edges_left << 6);
+  const int first_above = origin_above + (((int)(block.x << 8) + ((int)(block.y & 63) + 1) * dx) << shift_above);
+  const int first_left = origin_left + (((int)(block.y << 6) + ((int)(4 * (block.x & 15)) + 1) * dy) << shift_left);
+  const int step_above = 64 << shift_above;
+  const int step_left = dy << shift_left;
+  // The first place on the row above: from the corner on; none above 180 degrees. The last one: the end of the only edge
+  // that is used, or of the second one (between 90 and 180 degrees no place comes near the end of the first).
+  const int begin = pairs_above ? origin_above - step_above : 0x7fffffff;
+  const int end = pairs_above == pairs ? origin_above + (int)((2 * pairs - 1) << (6 + shift_above))
+                                       : origin_left + (int)((2 * (pairs - pairs_above) - 1) << (6 + shift_left));
+
+  uint4 pixels = 0;
+  [unroll] for (int i = 0; i < 4; ++i) {
+    const int on_above = first_above + i * step_above;
+    const int on_left = first_left + i * step_left;
+    const uint place = (uint)min(on_above >= begin ? on_above : on_left, end);
+    const uint word = place >> 6;
+    const int p0 = (int)gs_words[word];
+    const int p1 = (int)gs_words[word + 1];
+    const int fraction = (int)((place >> 1) & 31);
+    pixels[i] = (uint)(p0 + ((i24(p1 - p0) * fraction + 16) >> 5));
+  }
+  return pixels;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Filter intra
+// ---------------------------------------------------------------------------------------------------------------------
+
+void store_unit(uint address, uint4 predicted, int2 residual) {
+  const int4 sums = (int4)predicted + int4((residual.x << 16) >> 16, residual.x >> 16, (residual.y << 16) >> 16,
+                                           residual.y >> 16);
+  const uint4 pixels = (uint4)clamp(sums, 0, PIXEL_MAX);
+#ifdef INTRA_8BIT
+  dst_frame.Store(address, pixels.x | (pixels.y << 8) | (pixels.z << 16) | (pixels.w << 24));
+#else
+  dst_frame.Store2(address, uint2(PAIR(pixels.x, pixels.y), PAIR(pixels.z, pixels.w)));
+#endif
+}
+
+// 7.11.2.3, a thread group for each block. The samples of a unit are filtered from seven others: the corner, the four above
+// the unit and the two to its left. So the units of a diagonal are filtered together, one diagonal after the other: every
+// eight threads have a column of units, each of them a sample of the unit. The residuals come in at the end, as the filter
+// reads the samples without them.
+void predict_filter(uint4 record, uint lane) {
+  const uint width_log = record.z & 3;
+  const uint above = (record.z >> 3) & 63;
+  const uint left = (record.z >> 9) & 63;
+  const uint flags = record.z >> 15;
+  const uint columns = 1u << width_log;
+  const uint rows = 2u << (flags & 3);
+  const uint mode = (flags >> 2) & 7;
+  const uint quads = columns * rows * 2;  // rows of four samples
+  const uint pixel = record.x << 2;
+  const uint residual_at = residual_address(record);
+  const uint stride = u24((uint)cb_planes[0].x);
+  const uint residual_stride = u24((uint)cb_planes[0].z);
+  const bool none = (above | left) == 0;
+
+  // Half of the threads load a sample of the row above, the others one of the left column. Behind its end an edge goes on
+  // with its last sample; one that is not there is the first sample of the other.
+  const bool from_left = lane >= THREADS / 2;
+  const uint k = lane & (THREADS / 2 - 1);
+  const uint to_above = pixel - stride;
+  const uint to_left = pixel - SAMPLE_BYTES;
+  const uint start_above = above ? to_above : to_left;
+  const uint start_left = left ? to_left : to_above;
+  const uint last_above = max(4 * (int)above - 1, 0);
+  const uint last_left = max(4 * (int)left - 1, 0);
+  const uint sample_at = (from_left ? start_left : start_above) +
+                         (min(k, from_left ? last_left : last_above) & 31) * (from_left ? stride : SAMPLE_BYTES);
+  const uint corner_at = pixel - (above ? stride : 0) - (left ? SAMPLE_BYTES : 0);
+  // The residuals: for each thread those of up to four rows of four samples. Their loads are in branches and come first: all
+  // loads behind these are asked for together.
+  int2 residual[4];
+  [unroll] for (uint r = 0; r < 4; ++r) {
+    residual[r] = 0;
+    [branch] if ((record.y & RECORD_CODED) != 0 && quads > r * THREADS) {
+      const uint quad = min(lane + r * THREADS, quads - 1);
+      residual[r] = (int2)residuals.Load2(residual_at + ((quad >> width_log) & 31) * residual_stride +
+                                          (quad & (columns - 1)) * 8);
+    }
+  }
+  const uint sample_word = load_word(sample_at);
+  const uint corner_word = load_word(corner_at);
+  const int4 taps0 = cb_filter[mode][lane & 7][0];
+  const int4 taps1 = cb_filter[mode][lane & 7][1];
+  const uint held = hold(taps0.xy | taps1.xy | residual[0] | residual[1] | residual[2] | residual[3]);
+
+  // The unit in row r and column c of the block is at (FILTER_FIRST_ROW + r) * FILTER_ROW + (c + 1) * FILTER_UNIT, its upper
+  // four samples and then the lower ones. The edges are in the units around the block.
+  const uint slot_above = (FILTER_FIRST_ROW - 1) * FILTER_ROW + FILTER_UNIT + 4 + k + (k & 28);
+  const uint slot_left = FILTER_FIRST_ROW * FILTER_ROW + 3 + (k >> 1) * FILTER_ROW + (k & 1) * 4;
+  const uint beside = none ? (from_left ? PIXEL_MID + 1 : PIXEL_MID - 1) : sample_of(sample_word, sample_at);
+  gs_words[from_left ? slot_left : slot_above] = beside | held;
+  int corner = (int)(none ? PIXEL_MID : sample_of(corner_word, corner_at));
+
+  // A thread filters its sample of the unit in row (diagonal - column). Before the first row of the block it does the same
+  // with whatever is there, and keeps the result to itself; from the row above the block it gets the corner of its first
+  // unit that way. Behind the last row and the last column nobody reads what the threads make.
+  const uint column = lane >> 3;
+  uint at = FILTER_FIRST_ROW * FILTER_ROW + FILTER_UNIT - column * (FILTER_ROW - FILTER_UNIT);
+  const uint diagonals = columns + rows - 1;
+  [loop] for (uint diagonal = 0; diagonal < diagonals; ++diagonal) {
+    GroupMemoryBarrierWithGroupSync();
+    const int above0 = (int)gs_words[at - FILTER_ROW + 4];
+    const int above1 = (int)gs_words[at - FILTER_ROW + 5];
+    const int above2 = (int)gs_words[at - FILTER_ROW + 6];
+    const int above3 = (int)gs_words[at - FILTER_ROW + 7];
+    const int left0 = (int)gs_words[at - FILTER_UNIT + 3];
+    const int left1 = (int)gs_words[at - FILTER_UNIT + 7];
+    const int sum = 8 + i24(taps0.x) * i24(corner) + i24(taps0.y) * i24(above0) + i24(taps0.z) * i24(above1) +
+                    i24(taps0.w) * i24(above2) + i24(taps1.x) * i24(above3) + i24(taps1.y) * i24(left0) +
+                    i24(taps1.z) * i24(left1);
+    // Round2Signed(sum, 4) with the clip behind it, which makes zero of all that is below.
+    gs_words[diagonal >= column ? at + (lane & 7) : FILTER_WORDS + lane] = (uint)clamp(sum >> 4, 0, PIXEL_MAX);
+    corner = left1;
+    at += FILTER_ROW;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  [unroll] for (uint n = 0; n < 4; ++n) {
+    [branch] if (quads > n * THREADS) {
+      const uint quad = min(lane + n * THREADS, quads - 1);
+      const uint row = (quad >> width_log) & 31;
+      const uint x = quad & (columns - 1);
+      const uint words =
+          FILTER_FIRST_ROW * FILTER_ROW + FILTER_UNIT + (row >> 1) * FILTER_ROW + x * FILTER_UNIT + (row & 1) * 4;
+      const uint4 predicted = uint4(gs_words[words], gs_words[words + 1], gs_words[words + 2], gs_words[words + 3]);
+      if (lane + n * THREADS < quads) store_unit(pixel + row * stride + x * UNIT_BYTES, predicted, residual[n]);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+[numthreads(THREADS, 1, 1)] void main(uint3 group
+                                      : SV_GroupID, uint lane
+                                      : SV_GroupIndex) {
+  // The list of the group and the block behind its last one: four halvings of the lists.
+  const bool in8 = group.x >= (cb_lists[4].x & 0xffff);
+  const uint4 lists0 = in8 ? cb_lists[4] : cb_lists[0];
+  const uint4 lists1 = in8 ? cb_lists[5] : cb_lists[1];
+  const uint4 lists2 = in8 ? cb_lists[6] : cb_lists[2];
+  const uint4 lists3 = in8 ? cb_lists[7] : cb_lists[3];
+  const uint end8 = in8 ? cb_end : cb_lists[4].y;
+  const bool in4 = group.x >= (lists2.x & 0xffff);
+  const uint4 half0 = in4 ? lists2 : lists0;
+  const uint4 half1 = in4 ? lists3 : lists1;
+  const uint end4 = in4 ? end8 : lists2.y;
+  const bool in2 = group.x >= (half1.x & 0xffff);
+  const uint4 quarter = in2 ? half1 : half0;
+  const uint end2 = in2 ? end4 : half1.y;
+  const bool in1 = group.x >= (quarter.z & 0xffff);
+  const uint2 list = in1 ? quarter.zw : quarter.xy;
+  const uint behind_list = in1 ? end2 : quarter.w;
+  const uint area_log = list.x >> 16;
+  const uint thread = ((group.x - (list.x & 0xffff)) << 6) + lane;
+  const uint number = list.y + (thread >> area_log);
+  // The threads behind the last block of a list do the work of that block again, and store nothing.
+  const uint4 record = pred_blocks.Load4(min(number, behind_list - 1) << 4);
+  // All threads of a group take the same branches. But the kind has to come from the record, where it is a value of each
+  // thread as far as the compiler can see: of a branch on a value of the whole group, with a comparison of values of the
+  // threads between the comparison and the jump, the console's compiler takes the wrong side (docs/gpu-av1-decoder.md, "A
+  // branch the console's compiler takes the wrong way").
+  const uint kind = (record.y >> RECORD_RESIDUAL_BITS) & 7;
+  [branch] if (kind == INTRA_FILTER) {
+    predict_filter(record, lane);
+    return;
+  }
+  const uint at = thread & ((1u << area_log) - 1);
+
+  Block block;
+  const uint width_log = record.z & 7;
+  const bool chroma = (record.x & RECORD_CHROMA) != 0;
+  block.pixel = record.x << 2;
+  block.stride = (uint)(chroma ? cb_planes[1].x : cb_planes[0].x);
+  block.above = (record.z >> 3) & 63;
+  block.left = (record.z >> 9) & 63;
+  block.bw = 4u << width_log;
+  block.bh = (1u << area_log) >> width_log;
+  block.y = (at >> width_log) & 63;
+  block.x = at & ((1u << width_log) - 1);
+  block.residual = residual_address(record) + block.y * u24((uint)(chroma ? cb_planes[1].z : cb_planes[0].z)) + block.x * 8;
+  block.coded = (record.y & RECORD_CODED) != 0;
+  const uint flags = record.z >> 15;
+  const uint address = block.pixel + block.y * u24(block.stride) + block.x * UNIT_BYTES;
+
+  uint4 pixels;
+  int2 residual;
+  [branch] if (kind == INTRA_ANGLE) {
+    pixels = predict_angle(block, flags, record.w, lane, at, area_log, residual);
+  } else [branch] if (kind == INTRA_PAETH) {
+    pixels = predict_paeth(block, residual);
+  } else [branch] if (kind == INTRA_CFL) {
+    pixels = predict_cfl(block, flags, record.w << 2, lane, at, area_log, residual);
+  } else {
+    [branch] if (kind == INTRA_DC) {
+      pixels = predict_dc(block, lane, at, residual);
+    } else [branch] if (kind == INTRA_SMOOTH) {
+      pixels = predict_smooth(block, flags, residual);
+    } else {
+      pixels = predict_copy(block, flags, record.w, residual);
+    }
+    [branch] if (record.x & RECORD_BLEND) {  // inter-intra: 7.11.3.14 with the mask at record.w
+      const uint masks = wedge_mask.Load((record.w << 6) + at * 4);
+      const uint4 mask = uint4(masks & 255, (masks >> 8) & 255, (masks >> 16) & 255, masks >> 24);
+      const uint4 inter = samples_of(load_unit(address));
+      pixels = ((pixels & 0xffff) * mask + inter * (64 - mask) + 32) >> 6;
+    }
+  }
+
+  if (number < behind_list) store_unit(address, pixels, residual);
+}

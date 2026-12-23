@@ -137,6 +137,25 @@ inline void gs_note_write(GsTag *tag, int line, bool changes) {
   tag->w_line = line;
 }
 
+// An atomic operation. Any number of threads may change an element with these between two group syncs; a thread that
+// reads or writes it in another way in between has a race with them.
+enum : uint32_t { kGsAtomics = ~1u };  // GsTag::w_thread
+inline void gs_note_atomic(GsTag *tag, int line) {
+  GsState &s = gs_state;
+  if (!s.thread) return;
+  if (++s.turn_accesses > kGsMaxTurnAccesses) gs_runaway_thread();
+  if (s.track_unwritten && tag->w_epoch < s.group_epoch) gs_record_race(GsReadUnwritten, line, 0);
+  if (tag->r_epoch == s.epoch && tag->r_thread != s.thread) gs_record_race(GsWriteAfterRead, line, tag->r_line);
+  if (tag->w_epoch == s.epoch && tag->w_thread != kGsAtomics) {
+    // What this thread itself wrote before stays its own: the atomics of other threads have a race with that.
+    if (tag->w_thread != s.thread) gs_record_race(GsWriteAfterWrite, line, tag->w_line);
+    return;
+  }
+  tag->w_epoch = s.epoch;
+  tag->w_thread = kGsAtomics;
+  tag->w_line = line;
+}
+
 // An array index that remembers the source line it was written on.
 struct GsIdx {
   long i;
@@ -243,6 +262,12 @@ struct GsVec4Ref {
   }
   const GsVec4Ref &operator=(const GsVec4Ref &o) const { return *this = (V)o; }
 };
+
+template <class T>
+inline void InterlockedAdd(const GsScalarRef<T> &element, T value) {
+  gs_note_atomic(element.tag, element.line);
+  *element.p += value;
+}
 
 // The reference type of an element type, by its number of components. A shim with vector types of its
 // own can specialise GsRefOf for them.
