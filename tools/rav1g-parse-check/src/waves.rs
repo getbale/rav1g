@@ -20,7 +20,7 @@
 use std::ffi::c_int;
 
 use crate::compare::Report;
-use crate::host::blocks::is_interintra_pred;
+use crate::host::blocks::{BLOCK_MAP_WARP, is_interintra_pred};
 use crate::host::tables::{MI_SIZE_HIGH_LOG2, MI_SIZE_WIDE_LOG2, TX_SIZE_HIGH_LOG2, TX_SIZE_WIDE_LOG2};
 use crate::host::types::{IntraBlockOffset, IntraTypeCount};
 use crate::plain::{Arena, TileBounds};
@@ -405,7 +405,7 @@ pub fn frame(report: &mut Report, number: u64, arena: &Arena) {
             let records =
                 std::slice::from_raw_parts(arena.mi_pool.ptr().add(data.mi_offset as usize), data.mi_count as usize);
             let list = &arena.gen_indexes.values()[data.gen_index_base as usize..][..data.gen_index_ptr as usize];
-            let map = &arena.block_map.values()[data.gen_block_map_offset as usize..];
+            let map = &arena.block_map(index)[BLOCK_MAP_WARP as usize..];
             (data, records, list, map, arena.bounds.values()[index])
         };
         let plane = |sub: c_int| Plane {
@@ -463,6 +463,7 @@ pub fn frame(report: &mut Report, number: u64, arena: &Arena) {
             });
             continue;
         }
+        tile.counts.resize(map.len(), 0);
         for (list, (count, entry)) in tile.counts.iter().zip(map).enumerate().skip(IntraBlockOffset as usize - 9) {
             if count != entry {
                 report.difference("wavefront count", || {
@@ -471,5 +472,84 @@ pub fn frame(report: &mut Report, number: u64, arena: &Arena) {
             }
         }
         *report.coverage.entry("intra transform blocks in the order of the specification").or_default() += tile.checked;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::blocks::av1_mi_push_block;
+    use crate::plain::{Buffer, FrameSize};
+    use crate::sys::{AV1_COMMON, BLOCK_64X64, MACROBLOCKD, PARTITION_SPLIT, TileInfo};
+
+    const D45_PRED: u8 = 3;
+    const D203_PRED: u8 = 7;
+    const PAETH_PRED: u8 = 12;
+
+    /// A tile of 64x64 samples in blocks of 4x4, each of them predicted from the neighbour that comes last: the
+    /// longest chain of blocks such a tile can have, 90 of its 256. Every one needs a step of its own.
+    #[test]
+    fn the_longest_chain_of_a_small_tile_has_a_step_for_every_block() {
+        for loops in [false, true] {
+            let size = FrameSize { mi_cols: 32, mi_rows: 16, tile_cols: 2, tile_rows: 1, has_chroma: true };
+            let mut arena = Arena::new(size);
+            arena.set_intra_push_loops(loops);
+            let bounds = |index: usize| {
+                let col_start = 16 * index as c_int;
+                TileBounds { index, row_start: 0, row_end: 16, col_start, col_end: col_start + 16 }
+            };
+            let (cm, xd) = (Buffer::<AV1_COMMON>::new(1), Buffer::<MACROBLOCKD>::new(1));
+            // SAFETY: zeroed C structs; the tiles are those of the frame, and only this thread works on them.
+            unsafe {
+                let ((data, records, _), _) = (arena.setup_tile(&bounds(0)), arena.setup_tile(&bounds(1)));
+                let cm = &mut *cm.ptr();
+                (cm.mi_cols, cm.mi_rows) = (size.mi_cols, size.mi_rows);
+                (cm.seq_params.sb_size, cm.seq_params.mib_size_log2, cm.seq_params.mib_size) =
+                    (BLOCK_64X64 as _, 4, 16);
+                let xd = &mut *xd.ptr();
+                xd.tile_data = data;
+                xd.tile = TileInfo { mi_row_end: 16, mi_col_end: 16, ..xd.tile };
+                for plane in &mut xd.plane[1..] {
+                    (plane.subsampling_x, plane.subsampling_y) = (1, 1);
+                }
+                let mut steps = [[NO_STEP; 18]; 18];
+                for at in 0..256 {
+                    // The order of a square that is split down to 4x4.
+                    let bits = |first: usize| (0..4).map(|n| (at >> (2 * n + first) & 1) << n).sum::<usize>();
+                    let (row, col) = (bits(1), bits(0));
+                    // (`steps` has a border: the units outside the tile, never decoded.)
+                    let step = |rows: usize, cols: usize| steps[row + rows][col + cols];
+                    let near = step(0, 0).max(step(0, 1)).max(step(1, 0));
+                    let (above_right, below_left) = (step(0, 2), step(2, 0));
+                    let mode = if above_right > near.max(below_left) {
+                        D45_PRED
+                    } else if below_left > near {
+                        D203_PRED
+                    } else {
+                        PAETH_PRED
+                    };
+                    steps[row + 1][col + 1] = near.max(above_right).max(below_left) + 1;
+
+                    let record = records.add(at);
+                    (*record).mi_row = row as _;
+                    (*record).mi_col = col as _;
+                    (*record).mode = mode;
+                    (*record).partition = PARTITION_SPLIT as _;
+                    (*data).mi_count += 1;
+                    xd.mi_record = record;
+                    xd.mb_to_right_edge = (size.mi_cols - 1 - col as c_int) * 4 * 8;
+                    xd.mb_to_bottom_edge = (size.mi_rows - 1 - row as c_int) * 4 * 8;
+                    (xd.up_available, xd.left_available) = (c_int::from(row > 0), c_int::from(col > 0));
+                    (xd.chroma_up_available, xd.chroma_left_available) = (c_int::from(row > 1), c_int::from(col > 1));
+                    av1_mi_push_block(std::ptr::null_mut(), cm, xd);
+                }
+                let last = steps.iter().flatten().max().copied().unwrap();
+                assert_eq!(last, 89, "the longest chain");
+                assert_eq!((*data).gen_intra_iter_y, last, "loops: {loops}");
+            }
+            let mut report = Report::new(4);
+            frame(&mut report, 0, &arena);
+            assert!(report.equal(), "loops: {loops}: {:?} {:#?}", report.differences, report.details);
+        }
     }
 }

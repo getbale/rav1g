@@ -777,6 +777,8 @@ pub(crate) unsafe fn setup_frame_begin(
             td.tile_pieces = td.pieces.as_mut_ptr();
             td.index_lists.resize_with(tiles.max(td.index_lists.len()), Vec::new);
             td.tile_index_lists = td.index_lists.as_mut_ptr();
+            td.block_maps.resize_with(tiles.max(td.block_maps.len()), Vec::new);
+            td.tile_block_maps = td.block_maps.as_mut_ptr();
             pools.begin(td.slot_index as usize, frame_cells(cm));
         }
         // Inter breakdown (-gputimedetail): the tile threads count the blocks they push, each tile into its
@@ -1165,9 +1167,6 @@ pub(crate) unsafe fn setup_tile(
             t.perf_inter = td.perf_inter_tiles.as_ptr().add(tile_id as usize).cast_mut().cast();
         }
         t.perf_steps = perf_steps;
-        let tile_rows = (tile.mi_row_end - tile.mi_row_start + 15) & !15;
-        let tile_cols = (tile.mi_col_end - tile.mi_col_start + 15) & !15;
-        let mi_offset = tile.mi_row_start * ((cm.mi_cols + 15) & !15) + tile.mi_col_start * tile_rows;
 
         t.intra_iter_max = -1;
         t.intra_iter_max_uv = -1;
@@ -1197,27 +1196,17 @@ pub(crate) unsafe fn setup_tile(
         let indexes = &mut *td.tile_index_lists.add(tile_id as usize);
         indexes.clear();
         t.gen_indexes = indexes.as_mut_ptr();
-        t.gen_block_warp_offset = tile_id * (256 + 32) + (mi_offset >> 2) * 10;
-        t.gen_block_map_offset = t.gen_block_warp_offset + 32;
-        let block_map = (*td.gen_block_map).host_ptr.cast::<c_int>();
-        t.gen_block_map = block_map.offset(t.gen_block_map_offset as isize);
-        t.gen_block_map_wrp = block_map.offset(t.gen_block_warp_offset as isize);
+        // Its block map is of the same kind (`blocks::start_block_map`).
+        perf_t = super::perf::av1_perf_ticks();
+        super::blocks::start_block_map(t, td.tile_block_maps.add(tile_id as usize));
+        let map_bytes = size_of::<c_int>() * (*td.tile_block_maps.add(tile_id as usize)).len();
+        perf_add_memset(dec, sys::AV1_PERF_CPU_MEMSET_TILE as usize, perf_t, map_bytes);
         t.intra_single_edge = 0;
         t.gen_intra_iter_y = -1;
         t.gen_intra_iter_uv = -1;
         t.have_inter = 0;
         // The slot of the tile's frame, for av1_mi_push_block.
         t.frame_data = std::ptr::from_ref(td).cast_mut().cast();
-        t.gen_intra_max_iter =
-            if td.tile_count == 1 { ((*dec).pred_map_size - 512) / 10 } else { ((tile_cols * tile_rows) >> 2) - 2 };
-        t.gen_intra_iter_set = (t.gen_intra_max_iter - 16).min(256);
-        t.gen_iter_clear_offset = (t.gen_intra_iter_set + 16) * 10 + 256;
-        t.gen_iter_clear_size =
-            (size_of::<c_int>() as c_int).wrapping_mul(256 + t.gen_intra_max_iter * 10 - t.gen_iter_clear_offset);
-        perf_t = super::perf::av1_perf_ticks();
-        let clear_ints = (32 + 16 + t.gen_iter_clear_offset) as usize;
-        t.gen_block_map_wrp.write_bytes(0, clear_ints);
-        perf_add_memset(dec, sys::AV1_PERF_CPU_MEMSET_TILE as usize, perf_t, size_of::<c_int>() * clear_ints);
         // The edges of the tile's wavefront, with the rows above it in the part of its row of tiles: tiles
         // side by side have columns of their own there. Nothing of them is cleared.
         let edges = &mut *td.wave_tiles.add(tile_id as usize);

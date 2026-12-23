@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::plain::{Arena, Buffer, COEF_PATTERN};
+use crate::plain::{Arena, COEF_PATTERN};
 use crate::sys::{MB_MODE_INFO, MI_GRID_BASE, av1_tile_data, tx_block_info_gpu};
 
 /// A field of the mode info record: its name, where it lies and how long it is.
@@ -111,6 +111,8 @@ pub struct Report {
     pub coefs: u64,
     pub palettes: u64,
     pub lr_units: u64,
+    /// The most steps the intra wavefronts of a frame's tiles have together (`stage_buffers.rs`, `BLOCK_MAP`).
+    pub most_steps: i32,
     /// What the blocks that were compared are: how many of each kind (of the reference's records), so that
     /// "equal" says over what.
     pub coverage: BTreeMap<&'static str, u64>,
@@ -145,6 +147,7 @@ impl Report {
         self.coefs += other.coefs;
         self.palettes += other.palettes;
         self.lr_units += other.lr_units;
+        self.most_steps = self.most_steps.max(other.most_steps);
         for (kind, count) in &other.differences {
             *self.differences.entry(kind.clone()).or_default() += count;
         }
@@ -235,15 +238,7 @@ fn coverage(report: &mut Report, c: &Arena) {
 }
 
 /// Two buffers of numbers, whole: counts the entries that differ and describes the first.
-fn compare_numbers<T: PartialEq + std::fmt::Debug>(
-    report: &mut Report,
-    frame: u64,
-    kind: &str,
-    c: &Buffer<T>,
-    r: &Buffer<T>,
-) {
-    // SAFETY: both runs have finished the frame.
-    let (c, r) = unsafe { (c.values(), r.values()) };
+fn compare_numbers<T: PartialEq + std::fmt::Debug>(report: &mut Report, frame: u64, kind: &str, c: &[T], r: &[T]) {
     if c.len() != r.len() {
         report.difference(kind, || {
             format!("frame {frame}: {kind}: {} entries in the reference, {} checked", c.len(), r.len())
@@ -316,13 +311,17 @@ pub fn frame(report: &mut Report, number: u64, c: &Arena, r: &Arena) {
         tile.gen_indexes = std::ptr::null_mut();
         tile.gen_block_map = std::ptr::null_mut();
         tile.gen_block_map_wrp = std::ptr::null_mut();
+        tile.gen_block_map_store = std::ptr::null_mut();
         tile.wave_edges = std::ptr::null_mut();
         tile.frame_data = std::ptr::null_mut();
         tile.perf_inter = std::ptr::null_mut();
         tile
     };
+    let mut steps = 0;
     for index in 0..c.tiles.len() {
         let (tc, tr) = (cursors(c, index), cursors(r, index));
+        steps += tc.gen_intra_iter_y.max(tc.gen_intra_iter_uv) + 1;
+        report.most_steps = report.most_steps.max(steps);
         report.records += tc.mi_count as u64;
         report.tx_blocks += tc.idct_blocks_ptr as u64;
         report.coefs += (tc.dq_buffer_ptr - tc.dq_buffer_offset) as u64;
@@ -485,8 +484,13 @@ pub fn frame(report: &mut Report, number: u64, c: &Arena, r: &Arena) {
         }
     }
 
-    compare_numbers(report, number, "block index list", &c.gen_indexes, &r.gen_indexes);
-    compare_numbers(report, number, "block map", &c.block_map, &r.block_map);
+    // SAFETY: as above.
+    unsafe {
+        compare_numbers(report, number, "block index list", c.gen_indexes.values(), r.gen_indexes.values());
+        for tile in 0..c.tiles.len() {
+            compare_numbers(report, number, "block map", c.block_map(tile), r.block_map(tile));
+        }
+    }
 
     // The palette blocks, tile by tile in the order they were read.
     for (tile, (pc, pr)) in c.palettes.iter().zip(&r.palettes).enumerate() {
@@ -572,6 +576,7 @@ pub fn fold(hash: &mut u64, arena: &Arena) {
             tile.gen_indexes = std::ptr::null_mut();
             tile.gen_block_map = std::ptr::null_mut();
             tile.gen_block_map_wrp = std::ptr::null_mut();
+            tile.gen_block_map_store = std::ptr::null_mut();
             tile.wave_edges = std::ptr::null_mut();
             tile.frame_data = std::ptr::null_mut();
             tile.perf_inter = std::ptr::null_mut();
@@ -582,7 +587,10 @@ pub fn fold(hash: &mut u64, arena: &Arena) {
         words(hash, arena.tx_blocks.bytes());
         words(hash, arena.coefs.bytes());
         words(hash, arena.gen_indexes.bytes());
-        words(hash, arena.block_map.bytes());
+        for tile in 0..arena.tiles.len() {
+            let map = arena.block_map(tile);
+            words(hash, std::slice::from_raw_parts(map.as_ptr().cast(), size_of_val(map)));
+        }
     }
     for palettes in &arena.palettes {
         for p in palettes.lock().expect("no thread panics with it").iter() {

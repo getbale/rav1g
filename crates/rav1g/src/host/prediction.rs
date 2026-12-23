@@ -14,6 +14,7 @@
 
 use std::ffi::c_int;
 
+use super::blocks::{BLOCK_MAP_WARP, block_map_used};
 use super::core::{
     alloc_constants, buffer, commands, perf_gpu_mark, perf_inter_begin, perf_inter_mark, pipeline, pipeline_layout,
     stage_dump_active, stage_dump_data, stage_dump_fb, stage_dump_mode_info,
@@ -139,25 +140,16 @@ struct GenBlockData {
 /// # Safety
 /// `tiles` are the tiles of a frame, parsed, with their block maps as the parse left them.
 pub(crate) unsafe fn pred_block_counts(tiles: &[av1_tile_data]) -> (c_int, c_int) {
-    // SAFETY: the caller's contract: the lists of a tile are in the block map of its slot.
-    unsafe {
-        let iters = |tile: &av1_tile_data| (-1).max(tile.gen_intra_iter_y).max(tile.gen_intra_iter_uv);
-        let types = |iters: c_int| InterCountsAll + ReconstructBlockSizes + (iters + 1) * IntraTypeCount;
-        let pred_block_types = types(tiles.iter().map(iters).max().unwrap_or(-1));
-        let mut blocks = 0;
-        let mut warp = 0;
-        for tile in tiles {
-            // What the loops of prediction_gen_blocks take: the lists below the tile's gen_pred_map_max.
-            let lists = (types(iters(tile)) + 1).min(pred_block_types + 1);
-            for it in 0..lists {
-                blocks += *tile.gen_block_map.offset(it as isize);
-            }
-            for it in 0..=SIZES {
-                warp += *tile.gen_block_map_wrp.add(it);
-            }
-        }
-        (blocks, warp)
+    let mut blocks = 0;
+    let mut warp = 0;
+    for tile in tiles {
+        // SAFETY: the caller's contract: the block map of the tile, which nothing writes any more.
+        let map = unsafe { std::slice::from_raw_parts(tile.gen_block_map_wrp, block_map_used(tile)) };
+        let (warp_lists, lists) = map.split_at(BLOCK_MAP_WARP as usize);
+        warp += warp_lists[..=SIZES].iter().sum::<c_int>();
+        blocks += lists.iter().sum::<c_int>();
     }
+    (blocks, warp)
 }
 
 /// `av1_prediction_gen_blocks` of the C++: turns the counts of the tiles' lists into where each list
@@ -183,8 +175,6 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
         (*data).mi_grid_entry = crate::sys::MI_GRID_ENTRY_BYTES;
         // The last entry of the slot's grid: a load of the shader that is not in the grid reads it.
         (*data).mi_grid_last = ((*td.mode_info_grid).size / size_of::<crate::sys::MiGridEntry>() - 1) as u32;
-        // The same for the starts of the lists.
-        (*data).block_map_last = ((*td.gen_block_map).size / size_of::<c_int>() - 1) as u32;
         (*data).disable_edge_filter = c_int::from((*cm).seq_params.enable_intra_edge_filter == 0);
         (*data).force_integet_mv = c_int::from((*cm).cur_frame_force_integer_mv);
         for bs in 0..22 {
@@ -286,9 +276,24 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
                 pred_warp_count += cnt;
             }
         }
-        super::mem_stats::pred_blocks(dec, pred_block_total, pred_warp_count);
         debug_assert!(pred_block_total as usize * 16 <= (*(*dec).prediction_blocks).size);
         debug_assert!(pred_warp_count as usize * 48 <= (*(*dec).prediction_blocks_warp).size);
+
+        // The block maps of the tiles, with the starts of the lists now, go into the slot's buffer like the
+        // index lists. (The stages read the starts from the first tile's own map.)
+        let maps = &*td.gen_block_map;
+        let mut map_end = 0usize;
+        for tile in tiles.iter_mut() {
+            let used = block_map_used(tile);
+            assert!((map_end + used) * size_of::<c_int>() <= maps.size, "the block map of the slot is too small");
+            let place = maps.host_ptr.cast::<c_int>().add(map_end);
+            place.copy_from_nonoverlapping(tile.gen_block_map_wrp.cast_const(), used);
+            tile.gen_block_warp_offset = map_end as c_int;
+            tile.gen_block_map_offset = map_end as c_int + BLOCK_MAP_WARP;
+            map_end += used;
+        }
+        (*data).block_map_last = map_end as u32 - 1;
+        super::mem_stats::pred_blocks(dec, pred_block_total, pred_warp_count, map_end);
 
         let commands = commands(dec);
         let lib = (*dec).shader_lib;

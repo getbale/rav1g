@@ -16,11 +16,11 @@
 //! a frame are compared whole.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_int;
 use std::sync::Mutex;
 
-use crate::host::blocks::{WaveColumn, WaveEdges};
+use crate::host::blocks::{WaveColumn, WaveEdges, block_map_used, start_block_map};
 use crate::host::types::av1_frame_thread_data;
 use crate::sys::{MB_MODE_INFO, MI_POOL_CHUNK_RECORDS, MiGridEntry, av1_tile_data, tx_block_info_gpu};
 
@@ -150,6 +150,12 @@ pub struct LrUnit {
     pub values: [i32; 6],
 }
 
+/// The memory of the tiles' block maps (`start_block_map`).
+struct BlockMaps(Vec<UnsafeCell<Vec<c_int>>>);
+
+// SAFETY: as for `Buffer`: the thread that counts a tile's lists has the tile's map.
+unsafe impl Sync for BlockMaps {}
+
 /// The buffers of one frame.
 pub struct Arena {
     pub size: FrameSize,
@@ -159,9 +165,8 @@ pub struct Arena {
     pub coefs: Buffer<i32>,
     pub tx_blocks: Buffer<tx_block_info_gpu>,
     pub gen_indexes: Buffer<u32>,
-    pub block_map: Buffer<c_int>,
-    /// Size of the block maps without the slack behind them (`pred_map_size` of the host).
-    pub pred_map_size: c_int,
+    /// The block map of each tile, memory of the tile's own that grows with it, as in the host.
+    block_maps: BlockMaps,
     /// The edges of the wavefront of intra prediction, by tile, and the rows above them: for every row of
     /// tiles the columns of luma, then those of chroma.
     pub wave_tiles: Buffer<WaveEdges>,
@@ -203,7 +208,6 @@ impl Arena {
         let units = (cols16 * rows16) as usize;
         let stride = size.mi_stride();
         let tiles = size.tile_count() as usize;
-        let pred_map_size = (256 + 32) * size.tile_count() + (units as c_int >> 2) * 10 + 1024;
         let mi_pool = Buffer::new((stride * ((size.mi_rows + 31) & !31)) as usize + 64);
         let mi_chunks = Buffer::new(mi_pool.len().div_ceil(MI_POOL_CHUNK_RECORDS));
         let arena = Self {
@@ -214,8 +218,7 @@ impl Arena {
             coefs: Buffer::new(units * COEFS_PER_UNIT as usize + 64),
             tx_blocks: Buffer::new((units * 3).div_ceil(2) + 64),
             gen_indexes: Buffer::new(units * 3 + 64),
-            block_map: Buffer::new(pred_map_size as usize + 4096),
-            pred_map_size,
+            block_maps: BlockMaps((0..tiles).map(|_| UnsafeCell::new(Vec::new())).collect()),
             wave_tiles: Buffer::new(tiles),
             wave_columns: Buffer::new(Self::wave_cols(&size) * 3 / 2 * size.tile_rows as usize),
             wave_above: Buffer::new(Self::wave_cols(&size) * 3 / 2 * size.tile_rows as usize),
@@ -266,8 +269,7 @@ impl Arena {
     /// The arena for another frame of the same size, cleared as the D3D12 host clears its slot for a
     /// frame (`crates/rav1g/src/host/frame.rs`): the data of the tiles. The host keeps the mode info grid of a frame of
     /// the same size, does not clear the records, the transform block records and the coefficients
-    /// (the transform stage clears what it read), and clears the start of a tile's block maps in
-    /// `setup_tile`. The timing run uses one arena for all frames, so that the parser writes memory the
+    /// (the transform stage clears what it read), and starts a tile's block map in `setup_tile`. The timing run uses one arena for all frames, so that the parser writes memory the
     /// process already has; clearing only this keeps the profiles of that run on the parser.
     pub fn reset(&mut self, gm_warp: [c_int; 8]) {
         // SAFETY: a buffer of the arena, which nothing else works on.
@@ -280,6 +282,16 @@ impl Arena {
         self.lr_units.lock().expect("no thread panics with it").clear();
         self.set_gm_warp(gm_warp);
         self.ok = false;
+    }
+
+    /// The part of a tile's block map its blocks are in.
+    ///
+    /// # Safety
+    /// The tile is parsed, and nothing writes it any more.
+    pub unsafe fn block_map(&self, tile: usize) -> &[c_int] {
+        // SAFETY: the caller's contract.
+        let (map, tile): (&Vec<c_int>, _) = unsafe { (&*self.block_maps.0[tile].get(), &self.tiles.values()[tile]) };
+        &map[..block_map_used(tile)]
     }
 
     /// The references a block with global motion is warped from, before the tiles of the frame start.
@@ -308,7 +320,6 @@ impl Arena {
         let tile_cols = (cols + 15) & !15;
         let mi_offset = tile.row_start * ((size.mi_cols + 15) & !15) + tile.col_start * tile_rows;
         let mi_max = tile_rows * tile_cols;
-        let tile_id = tile.index as c_int;
         // SAFETY: the tile's entry; the parts of the buffers it points into lie inside them (the sizes of
         // `new` are those of the host for a decoder of this frame size, and the asserts below hold them).
         unsafe {
@@ -344,27 +355,10 @@ impl Arena {
             t.gen_index_ptr = 0;
             t.gen_index_base = blocks_4x4_count * 2;
             t.gen_indexes = self.gen_indexes.ptr().add(t.gen_index_base as usize);
-            t.gen_block_warp_offset = tile_id * (256 + 32) + (mi_offset >> 2) * 10;
-            t.gen_block_map_offset = t.gen_block_warp_offset + 32;
-            t.gen_block_map = self.block_map.ptr().add(t.gen_block_map_offset as usize);
-            t.gen_block_map_wrp = self.block_map.ptr().add(t.gen_block_warp_offset as usize);
+            start_block_map(t, self.block_maps.0[tile.index].get());
             t.gen_intra_iter_y = -1;
             t.gen_intra_iter_uv = -1;
             t.have_inter = 0;
-            t.gen_intra_max_iter = if size.tile_count() == 1 {
-                (self.pred_map_size - 512) / 10
-            } else {
-                ((tile_cols * tile_rows) >> 2) - 2
-            };
-            t.gen_intra_iter_set = (t.gen_intra_max_iter - 16).min(256);
-            t.gen_iter_clear_offset = (t.gen_intra_iter_set + 16) * 10 + 256;
-            t.gen_iter_clear_size =
-                (size_of::<c_int>() as c_int).wrapping_mul(256 + t.gen_intra_max_iter * 10 - t.gen_iter_clear_offset);
-            // The start of the tile's block maps, as the host clears it for every tile (`reset` does not
-            // clear the maps; a new arena has them zero).
-            let clear_ints = (32 + 16 + t.gen_iter_clear_offset) as usize;
-            assert!(t.gen_block_warp_offset as usize + clear_ints <= self.block_map.len());
-            t.gen_block_map_wrp.write_bytes(0, clear_ints);
             // The frame of the tile, for `av1_mi_push_block`: read by the tiles, written by none.
             t.frame_data = std::ptr::from_ref::<av1_frame_thread_data>(&self.frame_data).cast_mut().cast();
             // The tile's edges, with the rows above it in the part of its row of tiles.

@@ -196,15 +196,17 @@ pub struct av1_tile_data {
     pub gen_indexes: *mut c_uint,
     pub gen_index_ptr: c_int,
     pub gen_index_base: c_int,
+    /// The tile's block map: the counts of its lists, behind those of its warp lists (`gen_block_map_wrp`), where
+    /// the map starts. It is the tile's own memory (`gen_block_map_store`, the host's `Vec<c_int>`).
     pub gen_block_map: *mut c_int,
     pub gen_block_map_wrp: *mut c_int,
+    pub gen_block_map_store: *mut c_void,
     pub gen_intra_iter_y: c_int,
     pub gen_pred_map_max: c_int,
     pub gen_intra_iter_uv: c_int,
-    pub gen_intra_max_iter: c_int,
+    /// The last wavefront iteration the map has lists for.
     pub gen_intra_iter_set: c_int,
-    pub gen_iter_clear_offset: c_int,
-    pub gen_iter_clear_size: c_int,
+    /// Where the lists and the warp lists of the tile start in the slot's buffer, from the recording on.
     pub gen_block_map_offset: c_int,
     pub gen_block_warp_offset: c_int,
     pub mi_offset: c_int,
@@ -242,19 +244,18 @@ const _: () = {
     assert!(offset_of!(av1_tile_data, gen_index_base) == 156);
     assert!(offset_of!(av1_tile_data, gen_block_map) == 160);
     assert!(offset_of!(av1_tile_data, gen_block_map_wrp) == 168);
-    assert!(offset_of!(av1_tile_data, gen_intra_iter_y) == 176);
-    assert!(offset_of!(av1_tile_data, gen_pred_map_max) == 180);
-    assert!(offset_of!(av1_tile_data, gen_intra_iter_uv) == 184);
-    assert!(offset_of!(av1_tile_data, gen_intra_max_iter) == 188);
-    assert!(offset_of!(av1_tile_data, gen_intra_iter_set) == 192);
-    assert!(offset_of!(av1_tile_data, gen_iter_clear_offset) == 196);
-    assert!(offset_of!(av1_tile_data, gen_iter_clear_size) == 200);
-    assert!(offset_of!(av1_tile_data, gen_block_map_offset) == 204);
-    assert!(offset_of!(av1_tile_data, gen_block_warp_offset) == 208);
-    assert!(offset_of!(av1_tile_data, mi_offset) == 212);
-    assert!(offset_of!(av1_tile_data, mi_count) == 216);
-    assert!(offset_of!(av1_tile_data, mi_col_start) == 220);
-    assert!(offset_of!(av1_tile_data, mi_row_start) == 224);
+    assert!(offset_of!(av1_tile_data, gen_block_map_store) == 176);
+    assert!(offset_of!(av1_tile_data, gen_intra_iter_y) == 184);
+    assert!(offset_of!(av1_tile_data, gen_pred_map_max) == 188);
+    assert!(offset_of!(av1_tile_data, gen_intra_iter_uv) == 192);
+    assert!(offset_of!(av1_tile_data, gen_intra_iter_set) == 196);
+    assert!(offset_of!(av1_tile_data, gen_block_map_offset) == 200);
+    assert!(offset_of!(av1_tile_data, gen_block_warp_offset) == 204);
+    assert!(offset_of!(av1_tile_data, mi_offset) == 208);
+    assert!(offset_of!(av1_tile_data, mi_count) == 212);
+    assert!(offset_of!(av1_tile_data, mi_col_start) == 216);
+    assert!(offset_of!(av1_tile_data, mi_row_start) == 220);
+    assert!(offset_of!(av1_tile_data, intrabc_sb) == 224);
     assert!(offset_of!(av1_tile_data, perf_inter) == 232);
     assert!(offset_of!(av1_tile_data, wave_edges) == 240);
     assert!(offset_of!(av1_tile_data, frame_data) == 248);

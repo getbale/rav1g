@@ -495,9 +495,9 @@ fn ready_of(pieces: &[Records]) -> u64 {
 }
 
 /// The fields of a tile's `av1_tile_data` that the lists write (`av1_mi_push_block` and what it calls:
-/// the index list, the wavefront's iterations and the clears of their lists, intra block copy's
-/// superblock, the single-edge schedule, whether the tile has inter blocks), from the lists' copy
-/// ([`ListState::tile`]) into the host's record.
+/// the index list, the block map, the wavefront's iterations, intra block copy's superblock, the
+/// single-edge schedule, whether the tile has inter blocks), from the lists' copy ([`ListState::tile`])
+/// into the host's record.
 ///
 /// # Safety
 /// `host` is the tile's record, which no other thread uses; the lists are through.
@@ -506,11 +506,11 @@ unsafe fn lists_back(host: *mut av1_tile_data, lists: &av1_tile_data) {
     let host = unsafe { &mut *host };
     host.gen_indexes = lists.gen_indexes;
     host.gen_index_ptr = lists.gen_index_ptr;
+    host.gen_block_map = lists.gen_block_map;
+    host.gen_block_map_wrp = lists.gen_block_map_wrp;
     host.gen_intra_iter_y = lists.gen_intra_iter_y;
     host.gen_intra_iter_uv = lists.gen_intra_iter_uv;
     host.gen_intra_iter_set = lists.gen_intra_iter_set;
-    host.gen_iter_clear_offset = lists.gen_iter_clear_offset;
-    host.gen_iter_clear_size = lists.gen_iter_clear_size;
     host.intra_iter_max = lists.intra_iter_max;
     host.intra_iter_max_uv = lists.intra_iter_max_uv;
     host.intrabc_sb = lists.intrabc_sb;

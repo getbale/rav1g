@@ -356,6 +356,11 @@ pub struct av1_frame_thread_data {
     /// `pieces`.
     pub index_lists: Vec<Vec<u32>>,
     pub tile_index_lists: *mut Vec<u32>,
+    /// The block map of each tile (`blocks::start_block_map`), of the same kind: memory of the tile's own, written by
+    /// the thread that counts the tile's lists, that grows with the tile and goes into the slot's buffer
+    /// (`gen_block_map`) when the frame is recorded.
+    pub block_maps: Vec<Vec<c_int>>,
+    pub tile_block_maps: *mut Vec<c_int>,
     /// The contiguous backing of each pool for the recorded stages of this frame.
     pub parse_buffers: [*mut GpuBufferObject; KINDS],
     pub dump_active: c_int,
@@ -489,7 +494,6 @@ pub struct Av1Core {
     pub prediction_blocks: *mut GpuBufferObject,
     pub prediction_blocks_warp: *mut GpuBufferObject,
     pub loopfilter_blocks: *mut GpuBufferObject,
-    pub pred_map_size: c_int,
     pub block_count4x4: c_int,
     pub shared_back_buffer: c_int,
     pub low_memory: c_int,
@@ -648,6 +652,7 @@ impl Av1Core {
                 (&raw mut (*dec).frame_thread_data[slot].step_time).write(Default::default());
                 (&raw mut (*dec).frame_thread_data[slot].pieces).write(Vec::new());
                 (&raw mut (*dec).frame_thread_data[slot].index_lists).write(Vec::new());
+                (&raw mut (*dec).frame_thread_data[slot].block_maps).write(Vec::new());
             }
             for context in 0..OutputThreadDataCount as usize {
                 (&raw mut (*dec).output_thread_data[context].perf.detail).write(None);
@@ -656,6 +661,7 @@ impl Av1Core {
                 (&raw mut (*dec).output_thread_data[context].step_time).write(Default::default());
                 (&raw mut (*dec).output_thread_data[context].pieces).write(Vec::new());
                 (&raw mut (*dec).output_thread_data[context].index_lists).write(Vec::new());
+                (&raw mut (*dec).output_thread_data[context].block_maps).write(Vec::new());
             }
             Some(Box::from_raw(dec))
         }

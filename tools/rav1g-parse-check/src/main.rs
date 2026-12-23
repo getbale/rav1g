@@ -444,6 +444,7 @@ fn main() -> ExitCode {
     );
     let kinds: Vec<String> = total.coverage.iter().map(|(kind, count)| format!("{kind} {count}")).collect();
     println!("PARSE COVERAGE (blocks of each kind among the records compared): {}", kinds.join("; "));
+    println!("PARSE STEPS: at most {} steps of the intra wavefront in a frame, all tiles together", total.most_steps);
     if equal == options.streams.len() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 

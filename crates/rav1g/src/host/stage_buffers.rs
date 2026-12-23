@@ -8,8 +8,8 @@
 
 //! The buffers of the stages that hold what the blocks of one frame need, sized for the frames and not
 //! for the worst case (docs/memory.md): the sorted transform blocks (`idct_blocks`), the two lists
-//! `gen_pred_blocks` writes (`prediction_blocks`, `prediction_blocks_warp`), and the block index list of
-//! each slot (`gen_mi_block_indexes`).
+//! `gen_pred_blocks` writes (`prediction_blocks`, `prediction_blocks_warp`), and of each slot the block
+//! index list (`gen_mi_block_indexes`) and the block map (`gen_block_map`).
 //!
 //! One command list uses the first three at a time, and how many records a frame writes into each is
 //! known on the CPU when its tiles are parsed. So a decoder is created with a part of the worst case
@@ -22,7 +22,10 @@
 //! the worst case of every tile. The tiles now write lists of their own in host memory
 //! (`TilePieces::indexes`), which the recording copies into the slot's buffer one behind the other
 //! (`prediction_gen_blocks`); the buffer grows like the others, without the wait: only the frame of the
-//! slot reads it.
+//! slot reads it. The block map, the counts of the lists, is of the same kind. What it takes goes with the
+//! steps of the intra wavefront, which have no worst case worth a buffer: its "worst case" here is a step for
+//! every 8x8 of the largest frame, what the buffer always was before, and a frame with more steps than that
+//! gets what it needs ([`grown_bytes`]).
 //!
 //! The growth is held against the application's budget like a palette buffer: what it adds and a margin
 //! of 16 MiB have to fit what the application has left (`memory_available_cb`), or the frame is a decode
@@ -32,6 +35,7 @@ use std::ffi::c_int;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 
+use super::blocks::block_map_used;
 use super::create::to_mib;
 use super::log::log;
 use super::pool::Kind;
@@ -41,17 +45,20 @@ use crate::gpu::d3d12::com_ref;
 use crate::gpu::{Device, Event, Queue};
 
 /// The buffers that grow, in the order of `Av1Core::stage_worst`.
-pub(crate) const STAGE_BUFFERS: usize = 5;
+pub(crate) const STAGE_BUFFERS: usize = 6;
 pub(crate) const IDCT_BLOCKS: usize = 0;
 pub(crate) const PRED_BLOCKS: usize = 1;
 pub(crate) const PRED_BLOCKS_WARP: usize = 2;
 pub(crate) const INDEX_LIST: usize = 3;
 pub(crate) const GRID_RUNS: usize = 4;
+pub(crate) const BLOCK_MAP: usize = 5;
 /// The bytes of a record of each.
-pub(crate) const RECORD: [usize; STAGE_BUFFERS] = [16, 16, 48, 4, 2 * size_of::<u32>()];
+pub(crate) const RECORD: [usize; STAGE_BUFFERS] = [16, 16, 48, 4, 2 * size_of::<u32>(), size_of::<c_int>()];
 
-/// The part of the worst case a decoder is created with.
+/// The part of the worst case a decoder is created with; the block map of a slot with less: 460 KiB at 4K, room
+/// for 11,000 steps in one tile, where the heaviest 4K frame so far has 2,685.
 const INITIAL_DIVISOR: usize = 4;
+const INITIAL_MAP_DIVISOR: usize = 16;
 /// Records behind the last one a frame writes: a stage that reads the list never reads behind the buffer
 /// when its last group of threads is not full.
 const SLACK_RECORDS: usize = 64;
@@ -65,6 +72,11 @@ pub(crate) const MEMORY_GUARD_MARGIN_BUFFER: u64 = 16 << 20;
 /// The bytes a decoder is created with for a buffer whose worst case is `worst` bytes.
 pub(crate) fn initial_bytes(worst: usize) -> usize {
     worst.div_ceil(INITIAL_DIVISOR)
+}
+
+/// The same for the block map of a slot.
+pub(crate) fn initial_map_bytes(worst: usize) -> usize {
+    worst.div_ceil(INITIAL_MAP_DIVISOR).max(GROWTH_STEP).min(worst)
 }
 
 /// The bytes a buffer of `current` bytes has to have for a frame of `records` records of `record` bytes,
@@ -81,7 +93,7 @@ fn grown_bytes(current: usize, records: usize, record: usize, worst: usize) -> O
 }
 
 /// The records the frame on `td` writes into each buffer: its transform blocks, the two lists of
-/// `gen_pred_blocks`, and the entries of the block index lists of its tiles.
+/// `gen_pred_blocks`, and the entries of the block index lists and of the block maps of its tiles.
 ///
 /// # Safety
 /// `td` is the slot of a frame whose tiles are parsed and whose stages are not recorded yet.
@@ -94,6 +106,7 @@ unsafe fn frame_records(td: &av1_frame_thread_data) -> [usize; STAGE_BUFFERS] {
         let indexes: c_int = tiles.iter().map(|tile| tile.gen_index_ptr.max(0)).sum();
         let mut records = [0; STAGE_BUFFERS];
         records[..4].copy_from_slice(&[transform, blocks, warp, indexes].map(|count| count.max(0) as usize));
+        records[BLOCK_MAP] = tiles.iter().map(block_map_used).sum();
         records
     }
 }
@@ -146,6 +159,7 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
             (*dec).prediction_blocks_warp,
             (*td).gen_mi_block_indexes,
             (*td).mi_runs,
+            (*td).gen_block_map,
         ];
         let mut waited = false;
         for index in 0..STAGE_BUFFERS {
@@ -185,8 +199,9 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
                 );
                 return false;
             }
-            // Other frames in flight use shared buffers. The index list and the runs belong to this slot.
-            if !waited && !matches!(index, INDEX_LIST | GRID_RUNS) {
+            // Other frames in flight use shared buffers. The index list, the runs and the block map belong to
+            // this slot.
+            if !waited && !matches!(index, INDEX_LIST | GRID_RUNS | BLOCK_MAP) {
                 if !wait_for_queue(dec) {
                     log(
                         true,
@@ -225,8 +240,14 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
 mod tests {
     use super::*;
 
-    const _: () =
-        assert!(STAGE_BUFFERS == GRID_RUNS + 1 && PRED_BLOCKS_WARP == 2 && PRED_BLOCKS == 1 && IDCT_BLOCKS == 0);
+    const _: () = assert!(
+        STAGE_BUFFERS == BLOCK_MAP + 1
+            && GRID_RUNS == 4
+            && INDEX_LIST == 3
+            && PRED_BLOCKS_WARP == 2
+            && PRED_BLOCKS == 1
+            && IDCT_BLOCKS == 0
+    );
 
     #[test]
     fn a_buffer_grows_only_for_a_frame_that_needs_more() {
@@ -254,5 +275,15 @@ mod tests {
         // A buffer that was lost (a failed allocation) is created again for the next frame.
         assert_eq!(grown_bytes(0, 0, 16, worst), Some(GROWTH_STEP));
         assert_eq!(grown_bytes(0, 0, 48, 1000), Some(1000));
+    }
+
+    #[test]
+    fn a_frame_with_more_steps_than_the_worst_case_gets_its_block_map() {
+        let worst = 7_572_480; // of a decoder for 3840x2160
+        assert_eq!(initial_map_bytes(worst), 473_280);
+        assert_eq!(grown_bytes(initial_map_bytes(worst), worst / 4 + 1000, 4, worst), Some(worst + 4000));
+        assert_eq!(grown_bytes(worst + 4000, worst / 4 + 1000, 4, worst), None);
+        // A small decoder has all of it from the start.
+        assert_eq!(initial_map_bytes(14_848), 14_848);
     }
 }

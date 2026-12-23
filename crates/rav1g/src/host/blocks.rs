@@ -67,8 +67,8 @@ use super::tables::{
 };
 use super::types::{
     CompoundAvrg, CompoundDiff, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked,
-    Inter2x2ArrOffset, InterSizesAllCommon, IntraBlockOffset, IntraTypeCount, ObmcAbove, ObmcLeft, ReconBlockOffset,
-    av1_frame_thread_data, av1_perf_inter_tile,
+    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraTypeCount, ObmcAbove, ObmcLeft,
+    ReconBlockOffset, ReconstructBlockSizes, av1_frame_thread_data, av1_perf_inter_tile,
 };
 use crate::sys::{
     AV1_COMMON, AV1_PERF_INTER_CHROMA_2X2, AV1_PERF_INTER_COMP_AVG, AV1_PERF_INTER_COMP_DIFF_UV,
@@ -287,6 +287,76 @@ unsafe fn take(list: *mut c_int, by: c_int) -> c_int {
         *list = index + by;
         index
     }
+}
+
+// The block map of a tile: how many blocks each of the tile's lists has so far. The lists of warped blocks are in front
+// (`av1_tile_data::gen_block_map_wrp`); behind them, from `gen_block_map` on, the other inter lists, those of the
+// reconstruction, and for every iteration of the wavefront those of the intra blocks. The recording turns the counts into
+// where the lists start in the block records of the frame (`prediction_gen_blocks`).
+//
+// It is memory of the tile's own that grows with the iterations the tile reaches, and the recording copies what the tiles
+// have used of it into the slot's buffer. (Until 0.9.0-alpha.6 the tiles wrote into that buffer, at places laid out for an
+// iteration in every 8x8 of the tile: 7.2 MiB a slot at 4K, of which a heavy frame uses a few hundred KiB. An iteration
+// behind the end of a tile's part became the last one there, and a block could share it with one it reads.)
+
+/// The counters of the warp lists, in front of the others.
+pub const BLOCK_MAP_WARP: c_int = 32;
+/// The iterations a tile has lists for from its start on.
+const FIRST_ITERATIONS: c_int = 64;
+
+/// The counters of a block map with the lists of `iterations` iterations of the wavefront. The last counter is behind the
+/// last list: where that ends.
+pub const fn block_map_len(iterations: c_int) -> usize {
+    (BLOCK_MAP_WARP + InterCountsAll + ReconstructBlockSizes + iterations * IntraTypeCount + 1) as usize
+}
+
+/// The counters the blocks of a tile are in, once all of them are counted.
+pub fn block_map_used(tile: &av1_tile_data) -> usize {
+    block_map_len(tile.gen_intra_iter_y.max(tile.gen_intra_iter_uv).max(NO_ITERATION) + 1)
+}
+
+/// A tile starts: its block map is in `store` from now on, with empty lists for its first iterations.
+///
+/// # Safety
+/// `store` stays where it is, and is only used through `tile`, until the tile's frame is recorded.
+pub unsafe fn start_block_map(tile: &mut av1_tile_data, store: *mut Vec<c_int>) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        (*store).clear();
+        tile.gen_block_map_store = store.cast();
+        lists_for(tile, FIRST_ITERATIONS);
+    }
+}
+
+/// The block map of the tile has lists for `iterations` iterations, the new ones empty. The map may lie elsewhere then.
+///
+/// # Safety
+/// `tile` has its `gen_block_map_store` ([`start_block_map`]), on the thread that counts its lists.
+unsafe fn lists_for(tile: &mut av1_tile_data, iterations: c_int) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let store = &mut *tile.gen_block_map_store.cast::<Vec<c_int>>();
+        store.resize(block_map_len(iterations), 0);
+        tile.gen_block_map_wrp = store.as_mut_ptr();
+        tile.gen_block_map = tile.gen_block_map_wrp.add(BLOCK_MAP_WARP as usize);
+    }
+    tile.gen_intra_iter_set = iterations - 1;
+}
+
+/// The first block of the tile in an iteration the block map has no lists for (`av1_tile_data::gen_intra_iter_set`): the
+/// map gets them, for twice as many iterations. Returns the map (`gen_block_map`), which may lie elsewhere now.
+///
+/// # Safety
+/// As for [`lists_for`].
+#[cold]
+#[inline(never)]
+unsafe fn more_iterations(tile: &mut av1_tile_data, iter: c_int) -> *mut c_int {
+    // A block is at most one iteration behind the last one so far, so a tile has no more of them than transform blocks:
+    // half the words of its index list, and those of the block it is at, which may not be counted there yet.
+    assert!(iter <= tile.gen_index_ptr / 2 + 2 * 32 * 32, "an iteration of the wavefront no chain of blocks leads to");
+    // SAFETY: the caller's contract.
+    unsafe { lists_for(tile, 2 * (iter + 1)) };
+    tile.gen_block_map
 }
 
 /// The two words of an intra transform block in the tile's index list, at `at`, which then is behind them: its
@@ -817,7 +887,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
         // The slot of the tile's frame. Not "the frame of the decoder": the tiles of several frames are
         // parsed side by side (docs/phase2-rav1d.md, step 4), and `pbi` is not looked at.
         let td = &*tile.frame_data.cast_const().cast::<av1_frame_thread_data>();
-        let map = tile.gen_block_map;
+        let mut map = tile.gen_block_map;
         let edges = &mut *tile.wave_edges.cast::<WaveEdges>();
         // The transform blocks of intra prediction go through [`intra_block_edges`] and the edges are
         // [`WaveEdges::planes`], unless the tile has the intra step timing or the frame `intra_push_loops`
@@ -1252,7 +1322,8 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                     is_chroma_ref,
                     luma_under,
                 };
-                intra_block_edges(cm, xd, mi, tile, edges, map, &block);
+                intra_block_edges(cm, xd, mi, tile, edges, &block);
+                map = tile.gen_block_map;
             } else {
                 if !y_use_palette {
                     let txw = if is_intrabc {
@@ -1377,7 +1448,6 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                         left_available,
                                         NO_ITERATION,
                                         tile.intra_iter_max,
-                                        tile.gen_intra_max_iter,
                                     );
                                     tile.gen_intra_iter_y = iter.max(tile.gen_intra_iter_y);
                                     luma_under = luma_under.max(iter);
@@ -1396,9 +1466,8 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                             if use_filter { ((1 << txw) + (2 << txh) - 1) as u32 } else { 0 };
                                         step_time::count(tile.perf_steps, iter, 0, kind, diagonals);
                                     }
-                                    // The first block of an iteration the tile has not had: its lists start empty.
                                     if iter > tile.gen_intra_iter_set {
-                                        clear_iteration_lists(map, tile, iter);
+                                        map = more_iterations(tile, iter);
                                     }
 
                                     let type_index = iter * IntraTypeCount + type_idx_base;
@@ -1527,7 +1596,6 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                         // A CFL block also reads the luma under it.
                                         if is_cfl { luma_under } else { NO_ITERATION },
                                         tile.intra_iter_max_uv,
-                                        tile.gen_intra_max_iter,
                                     );
                                     tile.gen_intra_iter_uv = iter.max(tile.gen_intra_iter_uv);
 
@@ -1542,9 +1610,8 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                         );
                                         step_time::count(tile.perf_steps, iter, 1, kind, 0);
                                     }
-                                    // The first block of an iteration the tile has not had: its lists start empty.
                                     if iter > tile.gen_intra_iter_set {
-                                        clear_iteration_lists(map, tile, iter);
+                                        map = more_iterations(tile, iter);
                                     }
 
                                     let type_index = iter * IntraTypeCount + IntraBlockOffset - 1 - type_size;
@@ -1600,42 +1667,6 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
     }
 }
 
-/// The wavefront iterations whose lists are cleared at once when a tile reaches an iteration whose lists
-/// are not empty yet: 40 KiB of counters.
-const ITERATION_CLEAR_STEP: c_int = 1024;
-
-/// The lists of the wavefront iterations a tile has not had start empty. The setup of a tile clears those
-/// of its first iterations (`gen_intra_iter_set`, and 16 more: `setup_tile`); a block of a later
-/// iteration clears the lists from where the cleared ones end up to those of
-/// [`ITERATION_CLEAR_STEP`] iterations past its own, or to the end of the tile's lists. Everything that
-/// reads the lists reads those of the iterations the tile has reached, and one counter more (the
-/// recording, `rav1g_decode_frame_record`).
-///
-/// The C++ cleared all the lists the tile can have on the first such block: 5.2 MB for a 4K frame with
-/// one tile, in every frame whose intra blocks reach 257 iterations (a third of the frames of a heavy 4K
-/// clip), where the frame then uses a few thousand counters.
-///
-/// # Safety
-/// `map` is the block map of `tile`, whose lists are as its setup left them or as this function did.
-#[cold]
-#[inline(never)]
-unsafe fn clear_iteration_lists(map: *mut c_int, tile: &mut av1_tile_data, iter: c_int) {
-    let max_iter = tile.gen_intra_max_iter;
-    // Where the lists of the tile end, as the setup has it: `gen_iter_clear_offset` and the bytes behind.
-    let end_of_lists = tile.gen_iter_clear_offset + tile.gen_iter_clear_size / size_of::<c_int>() as c_int;
-    let reached = iter.saturating_add(ITERATION_CLEAR_STEP).min(max_iter);
-    // The lists of the iterations up to `reached`, and of 16 more, as the setup clears them.
-    let end = if reached >= max_iter { end_of_lists } else { ((reached + 16) * 10 + 256).min(end_of_lists) };
-    let from = tile.gen_iter_clear_offset;
-    if end > from {
-        // SAFETY: the caller's contract: inside the tile's part of the block map.
-        unsafe { map.offset(from as isize).write_bytes(0, (end - from) as usize) };
-        tile.gen_iter_clear_offset = end;
-        tile.gen_iter_clear_size = (end_of_lists - end) * size_of::<c_int>() as c_int;
-    }
-    tile.gen_intra_iter_set = reached;
-}
-
 /// What [`av1_mi_push_block`] has worked out of an intra block (or the intra part of an inter-intra
 /// block) for [`intra_block_edges`].
 struct IntraBlock {
@@ -1666,8 +1697,8 @@ struct IntraBlock {
 /// the lists cannot alias, and the tile's counters stay in registers through the loop.
 ///
 /// # Safety
-/// As the loops of [`push_block`]: `edges` are the edges of the block's tile, `map` its block map, and its
-/// index list has room for the entry of each transform block ([`push_intra`]).
+/// As the loops of [`push_block`]: `edges` are the edges of the block's tile, and its index list has room for the
+/// entry of each transform block ([`push_intra`]).
 #[inline(never)]
 #[target_feature(enable = "sse4.1")]
 unsafe fn intra_block_edges(
@@ -1676,7 +1707,6 @@ unsafe fn intra_block_edges(
     mi: &MB_MODE_INFO,
     tile: &mut av1_tile_data,
     edges: &mut WaveEdges,
-    map: *mut c_int,
     b: &IntraBlock,
 ) {
     let mi_row = i32::from(mi.mi_row);
@@ -1685,7 +1715,7 @@ unsafe fn intra_block_edges(
     unsafe {
         let mut luma_under = wave_entry(b.luma_under);
         if !b.y_use_palette {
-            let highest = intra_plane::<false>(cm, xd, mi, tile, &mut edges.planes[0], map, b, NO_ENTRY);
+            let highest = intra_plane::<false>(cm, xd, mi, tile, &mut edges.planes[0], b, NO_ENTRY);
             luma_under = luma_under.min(highest);
         } else {
             // The luma of a palette block is not of the wavefront.
@@ -1695,7 +1725,7 @@ unsafe fn intra_block_edges(
             return;
         }
         if !b.uv_use_palette {
-            intra_plane::<true>(cm, xd, mi, tile, &mut edges.planes[1], map, b, luma_under);
+            intra_plane::<true>(cm, xd, mi, tile, &mut edges.planes[1], b, luma_under);
         } else {
             // The chroma of a palette block.
             let (bw_log_uv, bh_log_uv) = ((b.bw_log - 1).max(0), (b.bh_log - 1).max(0));
@@ -1800,7 +1830,6 @@ unsafe fn blend_entries(first: *mut u16, count: usize, value: std::arch::x86_64:
 ///
 /// # Safety
 /// As for [`intra_block_edges`].
-#[expect(clippy::too_many_arguments, reason = "the arguments of intra_block_edges, and the plane")]
 #[inline]
 #[target_feature(enable = "sse4.1")]
 unsafe fn intra_plane<const CHROMA: bool>(
@@ -1809,7 +1838,6 @@ unsafe fn intra_plane<const CHROMA: bool>(
     mi: &MB_MODE_INFO,
     tile: &mut av1_tile_data,
     edges: &mut WavePlane,
-    map: *mut c_int,
     b: &IntraBlock,
     luma_under: u16,
 ) -> u16 {
@@ -1821,7 +1849,7 @@ unsafe fn intra_plane<const CHROMA: bool>(
         let (bw_log, bh_log) =
             if CHROMA { ((b.bw_log - 1).max(0), (b.bh_log - 1).max(0)) } else { (b.bw_log, b.bh_log) };
         if (txw ^ bw_log) | (txh ^ bh_log) | c_int::from(b.is_inter_intra) != 0 {
-            return intra_plane_edges::<CHROMA>(cm, xd, mi, tile, edges, map, b, luma_under);
+            return intra_plane_edges::<CHROMA>(cm, xd, mi, tile, edges, b, luma_under);
         }
         let ss = c_int::from(CHROMA);
         let (w, h) = (1 << txw, 1 << txh);
@@ -1886,7 +1914,8 @@ unsafe fn intra_plane<const CHROMA: bool>(
         if have_top & have_left & (rule & RULE_CORNER != 0) {
             entry = entry.min(*edges.corner.as_ptr().add(first));
         }
-        entry = entry.wrapping_sub(1).max((0xFFFE - tile.gen_intra_max_iter).max(0) as u16);
+        // (An entry is never 0: `longest_chain`.)
+        entry = entry.wrapping_sub(1);
         // `WavePlane::commit`.
         let value = _mm_set1_epi16(entry as i16);
         let above_right = *columns.add(w as usize - 1);
@@ -1895,9 +1924,7 @@ unsafe fn intra_plane<const CHROMA: bool>(
         blend_entries(edges.corner.as_mut_ptr().add(first), h as usize, value);
         *edges.corner.as_mut_ptr().add(first) = above_right;
         let iter = wave_iteration(entry);
-        if iter > tile.gen_intra_iter_set {
-            clear_iteration_lists(map, tile, iter);
-        }
+        let map = if iter > tile.gen_intra_iter_set { more_iterations(tile, iter) } else { tile.gen_block_map };
         let type_base = if use_filter { IntraBlockOffset } else { IntraBlockOffset - 1 - (txw + txh) };
         let number = take(map.offset((iter * IntraTypeCount + type_base) as isize), 1 + c_int::from(CHROMA));
         push_intra(tile.gen_indexes, &mut tile.gen_index_ptr, number, corners, iter);
@@ -1916,7 +1943,6 @@ unsafe fn intra_plane<const CHROMA: bool>(
 ///
 /// # Safety
 /// As for [`intra_block_edges`].
-#[expect(clippy::too_many_arguments, reason = "the arguments of intra_block_edges, and the plane")]
 #[inline(never)]
 #[target_feature(enable = "sse4.1")]
 unsafe fn intra_plane_edges<const CHROMA: bool>(
@@ -1925,7 +1951,6 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
     mi: &MB_MODE_INFO,
     tile: &mut av1_tile_data,
     edges: &mut WavePlane,
-    map: *mut c_int,
     b: &IntraBlock,
     luma_under: u16,
 ) -> u16 {
@@ -2002,8 +2027,8 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
 
         let index_arr = tile.gen_indexes;
         let mut index_ptr = tile.gen_index_ptr;
+        let mut map = tile.gen_block_map;
         let mut iter_set = tile.gen_intra_iter_set;
-        let max_entry = (0xFFFE - tile.gen_intra_max_iter).max(0) as u16;
         let take_by = 1 + c_int::from(CHROMA);
         let mut highest = NO_ENTRY;
         for unit_y in 0..=b.unit_y_log {
@@ -2098,13 +2123,13 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
                         if have_top && have_left && rule & corner_rule != 0 {
                             entry = entry.min(*edges.corner.as_ptr().add(first));
                         }
-                        entry = entry.wrapping_sub(1).max(max_entry);
+                        // (An entry is never 0: `longest_chain`.)
+                        entry = entry.wrapping_sub(1);
                         edges.commit(col, row, w, h, entry);
                         highest = highest.min(entry);
                         let iter = wave_iteration(entry);
-                        // The first block of an iteration the tile has not had: its lists start empty.
                         if iter > iter_set {
-                            clear_iteration_lists(map, tile, iter);
+                            map = more_iterations(tile, iter);
                             iter_set = tile.gen_intra_iter_set;
                         }
                         let number = take(map.offset((iter * IntraTypeCount + type_base) as isize), take_by);
@@ -2129,7 +2154,7 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
 /// CFL block. The block of `plane` at `col`, `row` of the plane is entered at the edges with it.
 ///
 /// An intra block copy block reads samples anywhere in what the tile has decoded, so it takes an iteration of
-/// its own behind the last one of the tile (`last_iter`). `max_iter` is where the tile's lists end.
+/// its own behind the last one of the tile (`last_iter`).
 ///
 /// # Safety
 /// `edges` are the edges of the block's tile in the plane, with every block the tile has decoded; the
@@ -2147,7 +2172,6 @@ unsafe fn wavefront_iteration(
     left_available: c_int,
     other: c_int,
     last_iter: c_int,
-    max_iter: c_int,
 ) -> c_int {
     let (w, h) = (1 << plane.txw, 1 << plane.txh);
     // SAFETY: the caller's contract: the columns read are columns of the tile.
@@ -2189,7 +2213,6 @@ unsafe fn wavefront_iteration(
         if plane.is_intrabc {
             iter = last_iter + 1;
         }
-        iter = iter.min(max_iter);
         edges.commit(col, row, w, h, iter);
         iter
     }

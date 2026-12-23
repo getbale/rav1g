@@ -26,16 +26,20 @@ use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::core::Interface;
 
+use super::blocks::block_map_len;
 use super::completion::av1_drain_gpu_decoder;
 use super::compute::{prepare_for_decoder, unfinished_states, upload_luts};
 use super::log::{clear_create_error, log, log_create_error};
 use super::memory::{Allocator, Plan, log_video_memory, memory_type_name};
 use super::pool::{COEF_CHUNK, KINDS, Kind, MODE_INFO_CHUNK, Pools, TXB_CHUNK};
-use super::stage_buffers::{GRID_RUNS, IDCT_BLOCKS, INDEX_LIST, PRED_BLOCKS, PRED_BLOCKS_WARP, RECORD, initial_bytes};
+use super::stage_buffers::{
+    BLOCK_MAP, GRID_RUNS, IDCT_BLOCKS, INDEX_LIST, PRED_BLOCKS, PRED_BLOCKS_WARP, RECORD, initial_bytes,
+    initial_map_bytes,
+};
 use super::types::{
     Av1Core, DeviceOnly, DeviceOnlyConst, DeviceUpload, FrameThreadDataCount, FrameThreadDataDefault, GpuBufferObject,
-    HostRW, ImagePoolSize, MemoryType, OutputCbSize, OutputThreadDataCount, ReadBack, RefFrameBufferCount,
-    RefFrameBufferCountSharedBack, UploadUAV, av1_frame_thread_data,
+    HostRW, ImagePoolSize, IntraTypeCount, MemoryType, OutputCbSize, OutputThreadDataCount, ReadBack,
+    RefFrameBufferCount, RefFrameBufferCountSharedBack, UploadUAV, av1_frame_thread_data,
 };
 use crate::gpu::d3d12::{com_ref, com_release, com_store, wrapped_ref};
 use crate::gpu::{self, CommandAllocator, Device, Event, SemiPlanar, VideoMemory, create_hardware_device};
@@ -463,6 +467,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         ((block_count_4x4 >> 2) * 48) as usize,
         size_of::<i32>() * block_count_4x4 as usize * 2,
         0,
+        0,
     ];
     request!(
         assign,
@@ -524,9 +529,12 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     if gpu_grid {
         stage_worst[GRID_RUNS] = RECORD[GRID_RUNS] * (max_tiles as usize + 1);
     }
+    // The block map of a slot: for every tile the counters it has without intra blocks, and the lists of a step of
+    // the intra wavefront for every 8x8 of the frame (stage_buffers.rs: not a limit).
+    stage_worst[BLOCK_MAP] =
+        RECORD[BLOCK_MAP] * (block_map_len(0) * max_tiles as usize + ((mi_size >> 2) * IntraTypeCount) as usize);
     dec.stage_worst = stage_worst;
 
-    dec.pred_map_size = (256 + 32) * max_tiles + (mi_size >> 2) * 10;
     request!(
         assign,
         dec.prediction_blocks,
@@ -592,7 +600,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         request!(
             assign,
             td.gen_block_map,
-            mem.buffer(dec.pred_map_size as usize * size_of::<i32>(), HostRW, c"gen_block_map", i)
+            mem.buffer(initial_map_bytes(stage_worst[BLOCK_MAP]), HostRW, c"gen_block_map", i)
         );
         td.kept_grid = [0; 3];
         td.kept_grid_bytes = 0;
@@ -757,7 +765,7 @@ fn configure_parser_buffers(dec: &mut Av1Core, bits: c_int) {
 }
 
 /// What the buffers of the stages that grow with the frames can add to what they are created with: the
-/// block index list in each of the `slots`.
+/// block index list and the block map in each of the `slots`.
 fn stage_growth_bytes(dec: &Av1Core, slots: usize) -> usize {
     let aligned = |bytes: usize| (bytes + 255) & !255;
     let growth = |index: usize| {
@@ -768,7 +776,8 @@ fn stage_growth_bytes(dec: &Av1Core, slots: usize) -> usize {
         + growth(PRED_BLOCKS)
         + growth(PRED_BLOCKS_WARP)
         + slots
-            * (growth(INDEX_LIST)
+            * (growth(INDEX_LIST) + aligned(dec.stage_worst[BLOCK_MAP])
+                - aligned(initial_map_bytes(dec.stage_worst[BLOCK_MAP]))
                 + aligned(dec.stage_worst[GRID_RUNS])
                     .saturating_sub(aligned(RECORD[GRID_RUNS] * (dec.pool_total[Kind::ModeInfo as usize] + 1))))
 }
@@ -911,13 +920,14 @@ unsafe fn log_memory_summary(is_error: bool, label: &str, dec: &Av1Core, rcfg: &
             is_error,
             &format!(
                 "MEMORY {label} stage buffers: idct_blocks {}, prediction_blocks {}, prediction_blocks_warp {}, \
-                 gen_mi_block_indexes {} a slot: a part of the worst case, grown before the frame that writes \
-                 more is recorded (up to {:.1} MiB more in all, held against the budget with a margin of {:.1} \
+                 gen_mi_block_indexes {} a slot, gen_block_map {} a slot: a part of the worst case, grown before the \
+                 frame that writes more is recorded (up to {:.1} MiB more in all, held against the budget with a margin of {:.1} \
                  MiB; a growth that is refused is a decode error of the frame)",
                 part(dec.idct_blocks, IDCT_BLOCKS),
                 part(dec.prediction_blocks, PRED_BLOCKS),
                 part(dec.prediction_blocks_warp, PRED_BLOCKS_WARP),
                 part(dec.frame_thread_data[0].gen_mi_block_indexes, INDEX_LIST),
+                part(dec.frame_thread_data[0].gen_block_map, BLOCK_MAP),
                 to_mib(stage_growth_bytes(dec, rcfg.gpu_pipeline_depth as usize) as u64),
                 to_mib(super::stage_buffers::MEMORY_GUARD_MARGIN_BUFFER)
             ),

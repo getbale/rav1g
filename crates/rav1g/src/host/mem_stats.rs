@@ -124,6 +124,7 @@ struct State {
     items: [Series; ITEMS],
     pred_blocks: Series,
     warp_blocks: Series,
+    block_map: Series,
     cpu: [Series; CPU],
     cpu_total: Series,
     fb_in_use: Histogram,
@@ -143,8 +144,8 @@ pub(crate) struct MemStats {
     /// The most of an item the frames in flight had at once, looked at when a tile ends.
     at_once: [AtomicU64; ITEMS],
     /// The records `gen_pred_blocks` writes for the frame that is being recorded: prediction blocks, and
-    /// those of warped motion.
-    pred: [AtomicU64; 2],
+    /// those of warped motion; and the counters of its block maps.
+    pred: [AtomicU64; 3],
     state: Mutex<State>,
 }
 
@@ -154,7 +155,7 @@ impl MemStats {
             live: [const { [const { AtomicU64::new(0) }; ITEMS] }; SLOTS],
             palette_blocks: [const { AtomicU64::new(0) }; SLOTS],
             at_once: [const { AtomicU64::new(0) }; ITEMS],
-            pred: [const { AtomicU64::new(0) }; 2],
+            pred: [const { AtomicU64::new(0) }; 3],
             state: Mutex::new(State::default()),
         }
     }
@@ -305,11 +306,12 @@ pub(crate) unsafe fn palette_block(dec: *mut Av1Core, td: *const av1_frame_threa
     }
 }
 
-/// `gen_pred_blocks` of the frame that is being recorded writes this many records.
+/// `gen_pred_blocks` of the frame that is being recorded writes this many records, from block maps of `map`
+/// counters.
 ///
 /// # Safety
 /// `dec` is the decoder.
-pub(crate) unsafe fn pred_blocks(dec: *mut Av1Core, blocks: c_int, warp: c_int) {
+pub(crate) unsafe fn pred_blocks(dec: *mut Av1Core, blocks: c_int, warp: c_int, map: usize) {
     if level() == 0 {
         return;
     }
@@ -318,6 +320,7 @@ pub(crate) unsafe fn pred_blocks(dec: *mut Av1Core, blocks: c_int, warp: c_int) 
         let stats = &(*dec).mem_stats;
         stats.pred[0].store(blocks.max(0) as u64, Ordering::Relaxed);
         stats.pred[1].store(warp.max(0) as u64, Ordering::Relaxed);
+        stats.pred[2].store(map as u64, Ordering::Relaxed);
     }
 }
 
@@ -342,7 +345,7 @@ pub(crate) unsafe fn frame_recorded(dec: *mut Av1Core, cm: &AV1_COMMON) {
         let items: [u64; ITEMS] = std::array::from_fn(|item| stats.live[slot][item].load(Ordering::Relaxed));
         let palette_blocks = stats.palette_blocks[slot].load(Ordering::Relaxed);
         let held = (*dec).pools.as_deref().map_or([0; KINDS], |pools| pools.held(slot));
-        let pred = [stats.pred[0].load(Ordering::Relaxed), stats.pred[1].load(Ordering::Relaxed)];
+        let pred: [u64; 3] = std::array::from_fn(|list| stats.pred[list].load(Ordering::Relaxed));
         // The lists of CDEF, when the thread that records writes them: none of the CPU's bytes in a
         // decoder whose command lists write them (`Av1Core::gpu_cdef_lists`).
         let cdef = if td.do_cdef != 0 && (*dec).gpu_cdef_lists == 0 {
@@ -380,6 +383,7 @@ pub(crate) unsafe fn frame_recorded(dec: *mut Av1Core, cm: &AV1_COMMON) {
         }
         state.pred_blocks.add(pred[0]);
         state.warp_blocks.add(pred[1]);
+        state.block_map.add(pred[2]);
         for part in 0..CPU {
             state.cpu[part].add(cpu[part]);
         }
@@ -547,7 +551,7 @@ pub(crate) unsafe fn summary(dec: *mut Av1Core) {
                 percent(series.mean(), records),
             ));
         };
-        use super::stage_buffers::{IDCT_BLOCKS, INDEX_LIST, PRED_BLOCKS, PRED_BLOCKS_WARP, RECORD};
+        use super::stage_buffers::{BLOCK_MAP, IDCT_BLOCKS, INDEX_LIST, PRED_BLOCKS, PRED_BLOCKS_WARP, RECORD};
         // The index list: the largest of the slots' buffers.
         let index_now = (0..slots).map(|slot| size((*dec).frame_thread_data[slot].gen_mi_block_indexes)).max();
         buffer(
@@ -557,6 +561,16 @@ pub(crate) unsafe fn summary(dec: *mut Av1Core) {
             true,
             &state.items[INDEX],
             Some((index_now.unwrap_or(0), (*dec).stage_growths[INDEX_LIST])),
+        );
+        // The same for the block map.
+        let map_now = (0..slots).map(|slot| size((*dec).frame_thread_data[slot].gen_block_map)).max();
+        buffer(
+            "gen_block_map",
+            (*dec).stage_worst[BLOCK_MAP],
+            RECORD[BLOCK_MAP],
+            true,
+            &state.block_map,
+            Some((map_now.unwrap_or(0), (*dec).stage_growths[BLOCK_MAP])),
         );
         let grown = |object: *mut super::types::GpuBufferObject, index: usize, series: &Series| {
             let name = ["idct_blocks", "prediction_blocks", "prediction_blocks_warp"][index];

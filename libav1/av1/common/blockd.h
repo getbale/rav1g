@@ -445,13 +445,11 @@ typedef struct
     int gen_index_base;
     int * gen_block_map;
     int * gen_block_map_wrp;
+    void * gen_block_map_store;  // the memory of the two, which grows with the tile (the host's Vec<c_int>)
     int gen_intra_iter_y;
     int gen_pred_map_max;
     int gen_intra_iter_uv;
-    int gen_intra_max_iter;
     int gen_intra_iter_set;
-    int gen_iter_clear_offset;
-    int gen_iter_clear_size;
     int gen_block_map_offset;
     int gen_block_warp_offset;
     int mi_offset;
