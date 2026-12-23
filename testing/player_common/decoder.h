@@ -44,6 +44,7 @@
 #include "common/md5_utils.h"
 #include "dx/av1_perf.h"
 #include "perf_stats.h"
+#include "process_time.h"
 #include "common/stage_dump.h"
 
 #define DROP_TIME 8000
@@ -322,7 +323,10 @@ class AV1Decoder {
   }
 
  protected:
-  static void RunDecoderLoop(AV1Decoder* ptr) { ptr->DecodeLoop(); }
+  static void RunDecoderLoop(AV1Decoder* ptr) {
+    NameThread(L"player: decode");
+    ptr->DecodeLoop();
+  }
   int DecodeLoop();
   int DecodeOne();
   void LogMemory(const char* where) { LogMemory(dx_desources_.dx12_device.Get(), where); }

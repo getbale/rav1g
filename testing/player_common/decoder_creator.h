@@ -63,7 +63,10 @@ class Decoders {
   void WaitForFinish() { work_thread_.join(); }
 
  protected:
-  static void RunDecoderLoop(Decoders* ptr) { ptr->DecodeLoop(); }
+  static void RunDecoderLoop(Decoders* ptr) {
+    NameThread(L"player: tasks");
+    ptr->DecodeLoop();
+  }
   int DecodeLoop();
   int process_directory(CParameters& params);
 
