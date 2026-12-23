@@ -25,6 +25,7 @@ bitflags! {
         const SSE2 = 1 << 0;
         const SSSE3 = 1 << 1;
         const SSE41 = 1 << 2;
+        /// rav1g: AVX2 with BMI1 and BMI2, as dav1d's flag, and LZCNT.
         const AVX2 = 1 << 3;
 
         /// F/CD/BW/DQ/VL/VNNI/IFMA/VBMI/VBMI2/
@@ -66,7 +67,12 @@ impl CpuFlags {
             CpuFlags::SSSE3,
             #[cfg(target_feature = "sse4.1")]
             CpuFlags::SSE41,
-            #[cfg(target_feature = "avx2")]
+            #[cfg(all(
+                target_feature = "avx2",
+                target_feature = "bmi1",
+                target_feature = "bmi2",
+                target_feature = "lzcnt",
+            ))]
             CpuFlags::AVX2,
             #[cfg(all(
                 target_feature = "avx512f",
@@ -128,7 +134,11 @@ impl CpuFlags {
             if is_x86_feature_detected!("sse4.1") {
                 flags |= Self::SSE41;
             }
-            if is_x86_feature_detected!("avx2") {
+            if is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("lzcnt")
+            {
                 flags |= Self::AVX2;
             }
             if is_x86_feature_detected!("avx512f")
