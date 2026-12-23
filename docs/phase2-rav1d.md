@@ -882,10 +882,11 @@ are those of the reference; no lost device), with rav1d's words for the error. M
 streams of that check and on the one-tile stream followed by itself whole: the frames from the next key
 frame on are the same with both parsers, frame for frame.
 
-Two things had to be right for this. `Parser::send` of the copy now leaves nothing of the data with
-the parser after an error: upstream's `gen_picture` keeps unread data when a picture is ready, also
+Two things had to be right for this. `Parser::send` of the copy leaves nothing of the data with the
+parser after an error: upstream's queue of pictures keeps unread data when a picture is ready, also
 behind an OBU it could not read, and the next call then read that OBU again in front of its own data
-and failed, key frame or not. And the sink's verdict on a frame reaches rav1d (`frame_end` returns
+and failed, key frame or not (since 2026-12-22 `Parser::send` reads the OBUs itself and the copy has no
+such queue). And the sink's verdict on a frame reaches rav1d (`frame_end` returns
 whether the frame stands), so that a frame the host could not take (a tile without room in two shares)
 is a failed frame in rav1d's bookkeeping as well.
 

@@ -19,13 +19,13 @@ use crate::include::dav1d::headers::{
     Rav1dContentLightLevel, Rav1dFrameHeader, Rav1dMasteringDisplay, Rav1dSequenceHeader,
     Rav1dWarpedMotionParams,
 };
-use crate::include::dav1d::picture::Rav1dPicture;
 use crate::in_range::InRange;
 use crate::internal::Rav1dContext;
 use crate::levels::{Av1Block, BlockSize, TxfmSize, TxfmType};
 use crate::log::Rav1dLogger;
+use crate::obu::rav1d_parse_obus;
 use crate::thread_task::rav1d_context_broken;
-use crate::{gen_picture, rav1d_close, rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
+use crate::{rav1d_close, rav1d_flush, rav1d_open};
 pub use crate::error::Rav1dError;
 
 /// The colour description of a sequence header as it is coded: `color_primaries`,
@@ -599,72 +599,29 @@ impl Parser {
         if self.broken() {
             return Err(Rav1dError::InvalidArgument);
         }
-        let mut data = Rav1dData::wrap(CRef::Box(Box::from(data)))?;
-        let result = if self.c.fc.len() > 1 {
-            self.send_frames(data)
-        } else {
-            self.send_all(&mut data)
-        };
-        if result.is_err() {
-            // `gen_picture` puts the data back when a picture is ready, also behind an OBU it could not
-            // read; a later call would then read that OBU again before its own data.
-            let state = &mut *self.c.state.try_lock().unwrap();
-            state.in_0 = Default::default();
+        let Rav1dData { data, m: props } = Rav1dData::wrap(CRef::Box(Box::from(data)))?;
+        let Some(mut data) = data else { return Ok(()) };
+        let state = &mut *self.c.state.try_lock().unwrap();
+        while !data.is_empty() {
+            // Where this OBU starts, for the sink.
+            state.data_left = data.len();
+            let parsed = rav1d_parse_obus(&self.c, state, &data, &props);
+            // The pictures are handles without samples here, and the sink is told how each frame ended:
+            // upstream's next picture and the error of an earlier frame that comes in its place are dropped.
             state.out = Default::default();
-            state.cache = Default::default();
-            state.frame_hdr = None;
-            state.tiles.clear();
-            state.n_tiles = 0;
-            state.skipping = false;
-        }
-        result
-    }
-
-    fn send_all(&self, data: &mut Rav1dData) -> Result<(), Rav1dError> {
-        loop {
-            match rav1d_send_data(&self.c, data) {
-                Ok(()) | Err(Rav1dError::TryAgain) => {}
-                Err(error) => return Err(error),
-            }
-            // The pictures are handles without samples here: taking them keeps the queue moving, and
-            // the call goes on with the data the parser has kept.
-            loop {
-                let mut picture = Rav1dPicture::default();
-                match rav1d_get_picture(&self.c, &mut picture) {
-                    Ok(()) => {}
-                    Err(Rav1dError::TryAgain) => break,
-                    Err(error) => return Err(error),
+            state.cached_error = None;
+            match parsed {
+                Ok(len) => data.slice_in_place(len..),
+                Err(error) => {
+                    state.frame_hdr = None;
+                    state.tiles.clear();
+                    state.n_tiles = 0;
+                    state.skipping = false;
+                    return Err(error);
                 }
             }
-            let sent = data.data.as_ref().is_none_or(|data| data.is_empty());
-            if sent && self.c.state.try_lock().unwrap().in_0.data.is_none() {
-                return Ok(());
-            }
         }
-    }
-
-    /// [`Self::send`] with more than one frame in parse. Upstream hands out pictures in the order of
-    /// the stream: a picture that is ready stops the parse of the data until it is taken, the second
-    /// call for a picture in a row waits for every frame in parse, and the error of an earlier frame
-    /// comes back in place of a picture and with it the rest of the data is dropped. The pictures
-    /// are handles without samples here and the sink is told how each frame ended, so the data is
-    /// parsed to its end and nothing is waited for but a free frame context.
-    fn send_frames(&self, data: Rav1dData) -> Result<(), Rav1dError> {
-        let state = &mut *self.c.state.try_lock().unwrap();
-        state.drain = false;
-        state.in_0 = data;
-        loop {
-            state.out = Default::default();
-            state.cache = Default::default();
-            state.cached_error = None;
-            state.cached_error_props = Default::default();
-            gen_picture(&self.c, state)?;
-            if state.in_0.data.is_none() {
-                state.out = Default::default();
-                state.cached_error = None;
-                return Ok(());
-            }
-        }
+        Ok(())
     }
 
     /// Waits until no frame is in parse: every frame that has begun has ended at the sink. The state
@@ -715,7 +672,7 @@ impl Parser {
     /// parsed through ([`ParseSink::frame_end`]). Nothing waits for the parse of a dropped frame; a sink
     /// call of a worker that waits for room the frames in parse hold has to return when the sink is told
     /// of the flush (rav1g's host stops its pools for it). The eight reference slots are empty and not
-    /// valid (RefValid 0, 7.20), and the data the parser kept is dropped.
+    /// valid (RefValid 0, 7.20).
     ///
     /// Kept, where upstream forgets it: the sequence header and the HDR metadata that goes with it
     /// ([`ParseHdrMetadata`]), so that a stream whose sequence header is only in the codec data of its

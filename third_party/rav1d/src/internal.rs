@@ -196,7 +196,6 @@ pub struct Rav1dState {
     // decoded output picture queue
     pub(crate) in_0: Rav1dData,
     pub(crate) out: Rav1dThreadPicture,
-    pub(crate) cache: Rav1dThreadPicture,
     pub(crate) frame_thread: Rav1dContextFrameThread,
 
     // reference/entropy state
@@ -218,7 +217,6 @@ pub struct Rav1dState {
 
     pub(crate) operating_point_idc: c_uint,
     pub(crate) max_spatial_id: u8,
-    pub(crate) drain: bool,
     pub(crate) frame_flags: PictureFlags,
     pub(crate) event_flags: Rav1dEventFlags,
     pub(crate) cached_error_props: Rav1dDataProps,
