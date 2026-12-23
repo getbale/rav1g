@@ -580,6 +580,7 @@ GPUTIME cpu clears, completion thread             ...                           
 GPUTIME gpu clears, end of the command list       ...                                        N.N MB cleared per frame
 GPUTIME cleared per frame, bytes: cpu decode and tile threads N, cpu completion thread N, gpu N
 GPUTIME blocked, decode thread, all waits         ...                                        NN.N % of wall
+GPUTIME cpu of the process: NN.NNN ms a decoded frame (user .., kernel ..), NN.NNN ms an output frame; N.NN processors busy over N.NN s
 GPUTIME per OUTPUT frame (1.00 decoded frames each): wall .. ms, gpu busy .. ms, cpu decode thread .. ms, ...
 GPUTIME stage                    frames     mean      p50      p95      max      avg   share
 GPUTIME gpu intra                   290    ...
@@ -592,6 +593,12 @@ GPUTIME ==== end of summary ====
 In the stage table, `mean`/`p50`/`p95`/`max` are over the frames that ran the stage,
 `avg` spreads the stage over all measured frames (the `avg` column adds up to the
 "gpu busy" mean), and `share` is the stage's part of all GPU time.
+
+`cpu of the process` is what the task took of the processors, with all threads of the program
+and the driver's (`GetProcessTimes`, `testing/player_common/process_time.h`): the number to
+compare when a change is meant to save CPU time. The timers above it are parts, and wall time:
+a thread that waits for a processor counts in them. The line covers the whole task, its first
+frames included, but not the creation of the decoder.
 
 The `output images` line counts how the measured records put their frame into the output
 image (`av1_perf_frame::output_path`): written by the last postfilter stage (fused), by film

@@ -17,6 +17,7 @@
 #include "decoder.h"
 #include "semi_planar.h"
 #include "decoder_creator.h"
+#include "process_time.h"
 #include <direct.h>
 
 #define PLANE_WIDTH_ALIGMENT 256
@@ -738,6 +739,7 @@ int AV1Decoder::DecodeOne() {
   {
     std::lock_guard<std::mutex> lock(perf_cs_);
     perf_stats_.Reset();
+    perf_stats_.BeginProcess(ReadProcessTime());
   }
   rav1g_set_perf_callback(params_.gputime_ ? PerfFrame : NULL, this);
   perf_installed_ = params_.gputime_ ? 1 : 0;
@@ -1109,6 +1111,7 @@ void AV1Decoder::PerfReport() {
   std::vector<std::string> frames;
   {
     std::lock_guard<std::mutex> lock(perf_cs_);
+    perf_stats_.EndProcess(ReadProcessTime());
     summary = perf_stats_.Summary(waits);
     // Per-frame lines are kept in memory during the run and written only now,
     // so the timing run adds no log I/O to the decode loop.

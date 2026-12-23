@@ -290,6 +290,14 @@ int main() {
       CHECK(lines[i].find("inf") == std::string::npos);
       CHECK(lines[i].size() < 300);
     }
+    // The processor time of the process: none read, then 2 s of 5 for 100 decoded frames, 80 of them output.
+    CHECK(!Has(lines, "cpu of the process"));
+    const ProcessTime begin = {1000.0, 500.0, 70000.0}, end = {2800.0, 700.0, 75000.0};
+    st.BeginProcess(begin);
+    CHECK(!Has(st.Summary(waits), "cpu of the process"));
+    st.EndProcess(end);
+    CHECK(Has(st.Summary(waits), "cpu of the process: 20.000 ms a decoded frame (user 18.000, kernel 2.000), 25.000 ms an "
+                                 "output frame; 0.40 processors busy over 5.00 s"));
     st.Reset();
     CHECK(st.Frames() == 0 && st.Outputs() == 0);
   }
