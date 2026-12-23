@@ -2344,12 +2344,13 @@ jobs:
           enableCrossOsArchive: true
           fail-on-cache-miss: true
 
-      # The 4K stress stream test22266 can reach five minutes on hosted WARP.
+      # The slowest stress streams need more than seven minutes on hosted WARP (test9992, test79931): the one
+      # shader for intra prediction takes about twice as long there as the shaders before it.
       # Exercise frame-parallel parsing on small streams too and compare the full stream hash.
       - name: Argon Profile 0 on WARP
         run: >-
           python testing/argon/run.py --tool out/rav1g-dec/rav1g-dec.exe
-          --streams argon-streams --out out/argon/default --shards 8 --shard ${{ matrix.shard }} --timeout 450
+          --streams argon-streams --out out/argon/default --shards 8 --shard ${{ matrix.shard }} --timeout 900
           --decoder-arg=-parseframes --decoder-arg=2
 
       - name: Argon Profile 0 on WARP with opt-in decoder switches
@@ -2373,7 +2374,7 @@ jobs:
             $passArgs = @($decoderSwitch -split ' ' | ForEach-Object { "--decoder-arg=$_" })
             $passDir = $decoderSwitch -replace ' ', '_'
             python testing/argon/run.py --tool out/rav1g-dec/rav1g-dec.exe `
-              --streams argon-streams --out "out/argon/$passDir" --shards 8 --shard ${{ matrix.shard }} --timeout 450 `
+              --streams argon-streams --out "out/argon/$passDir" --shards 8 --shard ${{ matrix.shard }} --timeout 900 `
               --decoder-arg=-parseframes --decoder-arg=2 @passArgs
             if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
