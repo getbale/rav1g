@@ -48,7 +48,7 @@ inter_scale_warp_compound	64	64	70	44	5120	0	6	lds	40
 inter_ext_borders	64	64	10	16	0	0	16	waves	3
 reconstruct_block	64	64	14	27	0	0	16	waves	5
 loopfilter_vert	64	64	37	26	1536	0	12	vgprs	7
-loopfilter_hor	64	64	79	32	4608	0	6	vgprs	12
+loopfilter_hor	64	64	83	32	4608	0	5	vgprs	12
 inter_2x2chroma_hbd	64	64	45	22	0	0	10	vgprs	2
 inter_compound_diff_chroma_hbd	64	64	166	24	0	0	3	vgprs	20
 inter_compound_diff_luma_hbd	64	64	167	26	512	0	3	vgprs	21
