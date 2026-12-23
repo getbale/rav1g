@@ -22,14 +22,9 @@ use crate::sys::{AV1_PERF_GPU_IDCT, TX_4X4, TX_4X8, TX_8X4, TX_8X8, TX_SIZES_ALL
 /// Transform types of the sort: the transform sizes and the lossless transform.
 const TX_TYPES: usize = TX_SIZES_ALL as usize + 1;
 
-/// The constants of `idct_sort_blocks.hlsl` for one tile.
-#[repr(C)]
-struct SortData {
-    count: c_int,
-    src_offset: c_int,
-    reserved: [c_int; 2],
-    offsets: [[c_int; 4]; 20],
-}
+/// Where the blocks of each type of a tile start in the sorted list: what `idct_sort_blocks.hlsl` has for every
+/// tile of the frame.
+type SortStarts = [c_int; TX_TYPES];
 
 /// The constants of the transform shaders for the frame.
 #[repr(C)]
@@ -95,17 +90,16 @@ pub(crate) unsafe fn idct_front(dec: *mut Av1Core) {
         // The records of the tiles: the pool of all frames, where a tile's records are in pieces: a
         // dispatch for each run of pieces that follow each other.
         commands.bind_read(0, buffer(td.parse_buffers[super::pool::Kind::Txb as usize]).location());
-        commands.bind_write(1, blocks.location());
+        // The starts of all tiles in one table, 80 bytes a tile: a decoder for 3840x2160 takes frames of up to 2,040
+        // tiles, and the constants of a frame have a fixed size.
+        let starts = alloc_constant_bytes(&mut td.command_buffer, size_of::<SortStarts>() * tiles.len());
+        commands.bind_read(1, starts.location);
+        commands.bind_write(2, blocks.location());
         for (index, tile) in tiles.iter().enumerate() {
+            starts.data.cast::<SortStarts>().add(index).write(std::array::from_fn(|t| tile.idct_blocks_sizes[t]));
             for run in joined_runs(&td.pieces[index].txb) {
-                let sort = alloc_constants::<SortData>(&mut td.command_buffer);
-                for tx_type in 0..TX_TYPES {
-                    (*sort.data).offsets[tx_type][0] = tile.idct_blocks_sizes[tx_type];
-                }
-                (*sort.data).count = run.count;
-                (*sort.data).src_offset = run.first;
                 if run.count != 0 {
-                    commands.bind_constants(2, sort.location);
+                    commands.set_inline_constants(3, &[run.count, run.first, index as c_int], 0);
                     commands.dispatch(((run.count + 63) / 64) as u32, 1, 1);
                 }
             }

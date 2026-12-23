@@ -88,8 +88,6 @@ hands over.
   ([stage-fusion.md](stage-fusion.md), "Tried: two pipelines a mode"). 0.6 % of a 60 fps
   frame: left unless the GPU comes near its ceiling.
 - **Limits that only a stream made for them reaches** (a review, 2026-12-22; no stream known does).
-  - A frame of more than about 1,700 tiles fills the constants of its slot, and the decoder stops with an
-    error. Level 31 ("maximum parameters") is the only one that allows more than 128 (AV1 annex A.3).
   - The filter intra blocks of an inter frame that do not depend on each other are one dispatch with a group
     a block, and D3D12 allows 65,535 groups.
 - **Buffers stay in the state UNORDERED_ACCESS** and are read through root shader resource views behind a UAV

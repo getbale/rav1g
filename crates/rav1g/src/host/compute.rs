@@ -401,7 +401,7 @@ fn not_ready(lib: &ShaderLib, slots: &[usize]) -> usize {
 /// The layouts of the library, by the name of their field (`sig_<name>`).
 struct Layouts {
     idct: Layout,
-    common111: Layout,
+    idct_sort: Layout,
     common0102: Layout,
     common0110: Layout,
     copy_plane: Layout,
@@ -444,7 +444,8 @@ unsafe fn create_layouts(device: Device<'_>, lib: *mut compute_shader_lib) -> Re
     };
     let layouts = Layouts {
         idct: layout(1, 2, 2, 2)?,
-        common111: layout(1, 1, 1, 0)?,
+        // idct_sort_blocks.hlsl: the transform block records, the starts of the tiles' lists, 3 inline constants.
+        idct_sort: layout(2, 1, 0, 3)?,
         common0102: layout(0, 1, 0, 2)?,
         common0110: layout(0, 1, 1, 0)?,
         copy_plane: layout(0, 1, 0, 6)?,
@@ -476,7 +477,7 @@ unsafe fn create_layouts(device: Device<'_>, lib: *mut compute_shader_lib) -> Re
     // SAFETY: the fields are null COM pointers of root signatures (the caller's contract).
     unsafe {
         com_store(&raw mut (*lib).sig_idct, layouts.idct.clone().into_raw());
-        com_store(&raw mut (*lib).sig_common111, layouts.common111.clone().into_raw());
+        com_store(&raw mut (*lib).sig_idct_sort, layouts.idct_sort.clone().into_raw());
         com_store(&raw mut (*lib).sig_common0102, layouts.common0102.clone().into_raw());
         com_store(&raw mut (*lib).sig_common0110, layouts.common0110.clone().into_raw());
         com_store(&raw mut (*lib).sig_copy_plane, layouts.copy_plane.clone().into_raw());
@@ -531,7 +532,7 @@ unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Resul
             ("idct4x8_v2", &layouts.idct, idct(TX_4X8)),
             ("idct8x4_v2", &layouts.idct, idct(TX_8X4)),
             ("idct8x8_v2", &layouts.idct, idct(TX_8X8)),
-            ("idct_sort_blocks", &layouts.common111, &raw mut (*lib).shader_idct_sort),
+            ("idct_sort_blocks", &layouts.idct_sort, &raw mut (*lib).shader_idct_sort),
             ("fill_buffer", &layouts.common0102, &raw mut (*lib).shader_fill_buffer),
             ("loop_restoration", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest),
             ("loop_restoration_wiener", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest_wiener),

@@ -153,7 +153,7 @@ pub struct compute_shader_lib {
     pub shaders_hbd: bitdepth_dependent_shaders,
     pub sig_idct: Option<ID3D12RootSignature>,
     pub sig_copy_plane: Option<ID3D12RootSignature>,
-    pub sig_common111: Option<ID3D12RootSignature>,
+    pub sig_idct_sort: Option<ID3D12RootSignature>,
     pub sig_common0102: Option<ID3D12RootSignature>,
     pub sig_common0110: Option<ID3D12RootSignature>,
     pub sig_pred_blocks: Option<ID3D12RootSignature>,

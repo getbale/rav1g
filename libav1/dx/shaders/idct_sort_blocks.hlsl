@@ -21,11 +21,12 @@
 cbuffer cb_sort_data : register(b0) {
   uint cb_count;
   uint cb_src_offset;
-  int2 reserved;
-  int4 cb_offsets[Types];
+  uint cb_tile;
 };
 
 ByteAddressBuffer src : register(t0);
+// Where the blocks of each type start in the sorted list: Types words for every tile of the frame.
+ByteAddressBuffer starts : register(t1);
 RWByteAddressBuffer dst : register(u0);
 
 [numthreads(64, 1, 1)] void main(uint3 thread
@@ -36,6 +37,7 @@ RWByteAddressBuffer dst : register(u0);
   uint offset = block.w >> TypeSize;
   if (type >= Types) return;
 
-  int index = cb_offsets[type].x + offset;
+  // The compiler makes the load unconditional, also for a thread behind the records, which has any type.
+  uint index = starts.Load(4 * (cb_tile * Types + min(type, Types - 1))) + offset;
   dst.Store4(index * 16, block);
 }
