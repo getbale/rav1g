@@ -4,14 +4,16 @@
 Every shader of crates/rav1g-sys/shaders.txt is compiled by DXC to SPIR-V, with the arguments of the
 real build (testing/shader_cache/shaders.py) and the SPIR-V flags below, then by LLPC, the Vulkan
 compiler that AMD's Radeon GPU Analyzer (RGA) ships, for gfx1030 in wave64. RGA's binary analysis mode
-(rga -s bin) reads the registers and the group memory (LDS) of the code object, the code object's PAL
-metadata its wave size and thread group. The theoretical waves per SIMD follow from those
-(occupancy() below). This is AMD's desktop compiler, not the console's: a change from one commit to
-the next means something, the absolute numbers are approximate (testing/shader_regs/README.md).
+(rga -s bin) reads the registers and the group memory (LDS) of the code object and writes out its
+instructions, the code object's PAL metadata its wave size and thread group. The theoretical waves per
+SIMD follow from those (occupancy() below), and the instructions say how many products are slow ones.
+This is AMD's desktop compiler, not the console's: a change from one commit to the next means something,
+the absolute numbers are approximate (testing/shader_regs/README.md).
 
     shader_regs.py fetch     download the pinned RGA and DXC releases into a tools directory, verified
     shader_regs.py measure   compile every shader, write the TSV (and the failures)
-    shader_regs.py compare   hold a TSV against the baseline; exit 1 on a drop in waves or new scratch
+    shader_regs.py compare   hold a TSV against the baseline; exit 1 on a drop in waves, new scratch or many
+                             more slow products
     shader_regs.py have      exit 0 when the pinned tools are in the tools directory (for precheck.sh)
     shader_regs.py key       key=<the pins>, a cache key for the archives (the job shader-regs)
 
@@ -22,6 +24,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -88,7 +91,15 @@ LDS_PER_CU = 65536
 LDS_GRANULE = 512
 SIMDS_PER_CU = 2
 
-COLUMNS = ['shader', 'threads', 'wave', 'vgprs', 'sgprs', 'lds_bytes', 'scratch_bytes', 'waves_per_simd', 'limit']
+COLUMNS = ['shader', 'threads', 'wave', 'vgprs', 'sgprs', 'lds_bytes', 'scratch_bytes', 'waves_per_simd', 'limit',
+           'slow_products']
+
+# The products of two integers of 32 bits, which RDNA2 executes at a quarter of the rate of its other
+# instructions. Two factors the compiler knows to fit 24 bits have a fast one (libav1/dx/shaders/int24.h).
+SLOW_PRODUCT = re.compile(r'^\s*v_(mul_(lo|hi)_[iu]32|mad_[iu]64_[iu]32)\b')
+# More slow products than this fail the comparison: a quarter more, and eight at least, so that an address
+# more or less does not ask for a new baseline.
+SLOW_PRODUCTS_MARGIN = 8
 
 
 def fail(message):
@@ -372,10 +383,17 @@ def measure_one(name, tool_paths, work):
         return None, 'LLPC made wave%s code for a group of %d threads' % (wave, threads)
     # RGA's analysis of the code object.
     analysis = os.path.join(directory, 'analysis.csv')
-    code, out = run([tool_paths['rga'], '-s', 'bin', '-a', analysis, '--co', elf], cwd=directory, env=env)
+    code, out = run([tool_paths['rga'], '-s', 'bin', '-a', analysis, '--isa', os.path.join(directory, 'isa.txt'),
+                     '--co', elf], cwd=directory, env=env)
     csvs = [f for f in os.listdir(directory) if f.startswith(TARGET) and f.endswith('.csv')]
-    if code != 0 or len(csvs) != 1:
+    isas = [f for f in os.listdir(directory) if f.startswith(TARGET) and f.endswith('.txt')]
+    if code != 0 or len(csvs) != 1 or len(isas) != 1:
         return None, 'RGA analysis: ' + last_lines(out)
+    with open(os.path.join(directory, isas[0]), encoding='utf-8', errors='replace') as f:
+        isa = f.read().splitlines()
+    if not any('s_endpgm' in line for line in isa):
+        return None, 'RGA analysis: no instructions in %s' % isas[0]
+    slow_products = sum(1 for line in isa if SLOW_PRODUCT.match(line))
     with open(os.path.join(directory, csvs[0]), encoding='utf-8') as f:
         lines = [line.strip().split(',') for line in f if line.strip()]
     if len(lines) != 2:
@@ -398,7 +416,8 @@ def measure_one(name, tool_paths, work):
     waves, limit = occupancy(vgprs, lds, threads)
     shutil.rmtree(directory, ignore_errors=True)
     return {'shader': name, 'threads': threads, 'wave': wave, 'vgprs': vgprs, 'sgprs': sgprs, 'lds_bytes': lds,
-            'scratch_bytes': scratch, 'waves_per_simd': format_waves(waves), 'limit': limit}, None
+            'scratch_bytes': scratch, 'waves_per_simd': format_waves(waves), 'limit': limit,
+            'slow_products': slow_products}, None
 
 
 def format_waves(waves):
@@ -522,6 +541,11 @@ def command_compare(args):
             if scratch > int(old['scratch_bytes']):
                 problems.append('%s: scratch %s -> %s bytes (spills)' % (name, old['scratch_bytes'], scratch))
                 change = (change + ', ' if change else '') + 'scratch %s -> %s' % (old['scratch_bytes'], scratch)
+            slow, slow_before = int(new['slow_products']), int(old['slow_products'])
+            if slow - slow_before > max(SLOW_PRODUCTS_MARGIN, slow_before // 4):
+                problems.append('%s: slow products %d -> %d: factors the compiler does not know to fit 24 bits '
+                                '(libav1/dx/shaders/int24.h)' % (name, slow_before, slow))
+                change = (change + ', ' if change else '') + 'slow products %d -> %d' % (slow_before, slow)
             if not change:
                 diffs = ['%s %s -> %s' % (c, old[c], new[c]) for c in COLUMNS[1:] if old[c] != new[c]]
                 if diffs:
@@ -540,9 +564,9 @@ def command_compare(args):
     if args.summary:
         write_summary(args.summary, table, problems, notes, known, failures)
     if problems:
-        print('shader_regs.py: a drop in waves per SIMD or new scratch is a decision: if it is meant, update '
-              'testing/shader_regs/baseline.tsv in the same commit (copy the measured TSV) and say why in the '
-              'commit message')
+        print('shader_regs.py: a drop in waves per SIMD, new scratch or many more slow products are a decision: if '
+              'meant, update testing/shader_regs/baseline.tsv in the same commit (copy the measured TSV) and say '
+              'why in the commit message')
         return 1
     return 0
 
@@ -562,12 +586,13 @@ def write_summary(path, table, problems, notes, known, failures):
                 f.write('- %s\n' % line)
             f.write('\n</details>\n\n')
         f.write('Lowest occupancy first.\n\n')
-        f.write('| shader | threads | VGPRs | SGPRs | LDS bytes | scratch | waves/SIMD | limit | change |\n')
-        f.write('| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |\n')
+        f.write('| shader | threads | VGPRs | SGPRs | LDS bytes | scratch | waves/SIMD | limit | slow products | '
+                'change |\n')
+        f.write('| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |\n')
         for name, row, change in sorted(table, key=lambda t: (waves_value(t[1]['waves_per_simd']), t[0])):
-            f.write('| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' % (
+            f.write('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' % (
                 name, row['threads'], row['vgprs'], row['sgprs'], row['lds_bytes'], row['scratch_bytes'],
-                row['waves_per_simd'], row['limit'], change))
+                row['waves_per_simd'], row['limit'], row['slow_products'], change))
         not_compiled = [n for n in failures]
         if not_compiled:
             f.write('\nNot compiled:\n\n')

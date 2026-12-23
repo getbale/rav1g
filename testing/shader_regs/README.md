@@ -4,7 +4,8 @@ How many waves of a shader fit on the GPU at once depends on its registers (VGPR
 (LDS), and occupancy is what hides memory latency, for example in the intra wavefront. There is no
 profiler on the console. This check compiles every shader of the decoder offline for an RDNA2 target and
 records, per shader, what the compiler gave it. The CI job `shader-regs` holds the numbers against
-[`baseline.tsv`](baseline.tsv) and fails when a shader loses occupancy or starts to spill.
+[`baseline.tsv`](baseline.tsv) and fails when a shader loses occupancy, starts to spill or has many more
+of the slow products of 32 bits.
 
 **What the numbers are.** This is AMD's desktop Vulkan compiler, not the console's: the console takes
 DXIL through its own driver and compiler. The absolute numbers are approximate. What means something is a
@@ -25,7 +26,7 @@ For each shader of `crates/rav1g-sys/shaders.txt` (`shader_regs.py measure`):
    compiled again: the code object.
 3. RGA's binary analysis (`rga -s bin -a`) reads the VGPRs, SGPRs, LDS bytes, scratch and spills of the
    code object. Its PAL metadata gives the wave size and the thread group, and has to agree with RGA on
-   VGPRs, LDS and scratch.
+   VGPRs, LDS and scratch. The listing of the code (`--isa`) gives the slow products.
 4. The theoretical waves per SIMD follow from these (below).
 
 `measure` takes about 45 s for the embedded shaders with 4 jobs.
@@ -56,25 +57,33 @@ to memory, which costs far more than a lost wave).
 
 ## Columns of the TSV
 
-`shader threads wave vgprs sgprs lds_bytes scratch_bytes waves_per_simd limit`
+`shader threads wave vgprs sgprs lds_bytes scratch_bytes waves_per_simd limit slow_products`
 
 `scratch_bytes` is the scratch memory per lane LLPC reserves (spills or a stack). Today no shader has
 scratch (the one that had, `intra_main_hbd_legacy`, 48 bytes, the `-Od` comparison kernel of `-intraod`,
 is retired).
+
+`slow_products` counts the instructions that multiply two integers of 32 bits (`v_mul_lo_u32` and its
+relatives), which RDNA2 executes at a quarter of the rate of its other instructions. Factors that fit 24 bits
+have a fast product, which the compiler takes only where it sees that they fit
+([docs/gpu-av1-decoder.md](../../docs/gpu-av1-decoder.md), "Products of 24 bits"). On the console this was a fifth
+of the motion prediction's time.
 
 ## The baseline
 
 `shader_regs.py compare` holds the measured TSV against `baseline.tsv`:
 
 - **Fails** when a shader has fewer `waves_per_simd` than its baseline row, when it has more
-  `scratch_bytes`, when a new shader (no baseline row) has scratch, or when a shader does not compile
-  and is not in [`known_failures.txt`](known_failures.txt).
+  `scratch_bytes`, when it has a quarter more `slow_products` and more than eight more, when a new shader
+  (no baseline row) has scratch, or when a shader does not compile and is not in
+  [`known_failures.txt`](known_failures.txt).
 - **Notes**, without failing: other changes (VGPRs up or down within the same occupancy, more waves),
   new shaders without scratch, baseline rows of shaders that are gone, and known failures that compile
   again.
 
-A drop in occupancy or new scratch can be right (a faster kernel that needs more registers): then the
-same commit updates the baseline, and its commit message says why. To update it, copy the measured TSV:
+A drop in occupancy, new scratch or more slow products can be right (a faster kernel that needs more
+registers): then the same commit updates the baseline, and its commit message says why. To update it, copy the
+measured TSV:
 from the artifact `rav1g-shader-regs-<run id>` of the job (`shader_regs.tsv`), or from a local run:
 
 ```sh
