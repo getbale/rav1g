@@ -392,8 +392,10 @@ impl Pools {
 
     /// `cells` more cells of the slot's frame are parsed. A tile's thread.
     pub(crate) fn progress(&self, slot: usize, cells: usize) {
-        self.remaining[slot].fetch_sub(cells as i32, Ordering::AcqRel);
-        if self.waiting.load(Ordering::Acquire) != 0 {
+        // Sequentially consistent, as in `take_growing`: this thread writes `remaining` and reads `waiting`, that
+        // one writes `waiting` and reads `remaining`, and one of the two has to see what the other wrote.
+        self.remaining[slot].fetch_sub(cells as i32, Ordering::SeqCst);
+        if self.waiting.load(Ordering::SeqCst) != 0 {
             // Under the lock, so that a thread that is about to wait does not miss it.
             let _state = self.state();
             self.changed.notify_all();
@@ -438,6 +440,8 @@ impl Pools {
         let want = want.max(1);
         let mut state = self.state();
         let mut waited = [false; 2];
+        // Whether this thread is among `waiting`.
+        let mut announced = false;
         let taken = loop {
             if state.stop || state.flushing {
                 break Take::Stopped;
@@ -457,7 +461,7 @@ impl Pools {
                 let bound = if grown {
                     front.cells
                 } else {
-                    let remaining = usize::try_from(self.remaining[other].load(Ordering::Acquire)).unwrap_or(0);
+                    let remaining = usize::try_from(self.remaining[other].load(Ordering::SeqCst)).unwrap_or(0);
                     front.bound[k].min(front.held[k] + front.can_need(remaining, state.chunks[k].rule))
                 };
                 let front_order = front.order;
@@ -471,6 +475,7 @@ impl Pools {
             // The test switch: behind its first piece the frame finds the pool empty while a frame in
             // front holds something.
             let empty = state.test_wait && in_front && state.frames[slot].held[k] != 0;
+            let why = usize::from(allowed == 0);
             if allowed != 0 {
                 let taken = if empty { None } else { state.chunks[k].take(allowed) };
                 if let Some((first, chunks)) = taken {
@@ -507,14 +512,20 @@ impl Pools {
                     }
                     break Take::Full;
                 }
-                waited[0] = true;
-            } else {
-                waited[1] = true;
             }
-            self.waiting.fetch_add(1, Ordering::AcqRel);
+            if !announced {
+                // The progress of a frame, which does not take the lock, wakes this thread only from here on:
+                // look once more at what is parsed.
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                announced = true;
+                continue;
+            }
+            waited[why] = true;
             state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-            self.waiting.fetch_sub(1, Ordering::AcqRel);
         };
+        if announced {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         for why in 0..2 {
             state.waits[k][why] += u64::from(waited[why]);
             state.stat_waits[k][why] += u64::from(waited[why]);
@@ -658,7 +669,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -755,6 +766,56 @@ mod tests {
         let stats = pools.stats();
         assert_eq!((stats.waits_for_gpu, stats.waits_for_frame), (0, 2));
         assert_eq!(stats.peak[0], 20);
+    }
+
+    /// The progress of the frame in front that comes while the frame behind is about to wait for it wakes it: it
+    /// may be the last one for long.
+    #[test]
+    fn progress_at_the_begin_of_a_wait_is_not_missed() {
+        const ROUNDS: usize = 20_000;
+        let spin = |until: &dyn Fn() -> bool| {
+            let mut spins = 0;
+            while !until() {
+                spins += 1;
+                if spins % 1024 == 0 { thread::yield_now() } else { std::hint::spin_loop() }
+            }
+        };
+        let pools = Pools::new([20, 20, 20], [20, 20, 20]);
+        let (begun, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut missed = None;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    spin(&|| begun.load(Ordering::Acquire) == round);
+                    let take = pools.take(1, Kind::ModeInfo, 16);
+                    taken.store(round, Ordering::Release);
+                    if take == Take::Stopped {
+                        break;
+                    }
+                }
+            });
+            for round in 1..=ROUNDS {
+                pools.begin(0, 20);
+                pools.begin(1, 20);
+                begun.store(round, Ordering::Release);
+                for _ in 0..round % 32 {
+                    std::hint::spin_loop();
+                }
+                pools.progress(0, 20);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                spin(&|| taken.load(Ordering::Acquire) == round || Instant::now() > deadline);
+                if taken.load(Ordering::Acquire) != round {
+                    missed = Some(round);
+                    pools.stop();
+                    break;
+                }
+                for slot in 0..2 {
+                    pools.parsed(slot);
+                    pools.release(slot, |_, _, _| {});
+                }
+            }
+        });
+        assert_eq!(missed, None, "the round in which the frame behind was not woken");
     }
 
     #[test]
