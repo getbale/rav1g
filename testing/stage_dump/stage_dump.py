@@ -31,6 +31,11 @@
   stage_dump.py mi <file.stages> <mi column> <mi row>
       the mode info record of a 4x4 unit, field by field
 
+  stage_dump.py lists <file or directory>...
+      holds the intra lists (intra_lists) against the block records (pred_blocks): every record of a list
+      is of the list's kind. A thread group of the intra shader has blocks of one list, and the kinds have
+      group syncs of their own. compare does the same on both sides. Exit code 1 when a record is not
+
   stage_dump.py digest <file.stages or directory> <output directory>
       writes <name>.digest: the same dumps with the samples replaced by a hash per row and a CRC per 8x8
       block. A digest has no samples (it is not media) and is small; compare takes it in place of a dump
@@ -684,6 +689,39 @@ def compare_records(da, db, dumps_a, dumps_b, limit, out, reordered):
     return False
 
 
+INTRA_KIND_FILTER = 6  # INTRA_FILTER of intra_record.h; the other lists have the kinds 0 to `kinds` - 1
+
+
+def check_intra_lists(dumps, limit, out):
+    """The records of every intra list are of its kind. True, False, or None for a dump without the lists (or a digest)."""
+    lists, blocks = sibling(dumps, "intra_lists"), sibling(dumps, "pred_blocks")
+    if lists is None or blocks is None or lists.data is None or blocks.data is None:
+        return None
+    in_step, kinds, filter_list = lists.num("lists"), lists.num("kinds"), lists.num("filter")
+    starts = words_of(lists.data, 0, len(lists.data) // 4)
+    record = blocks.num("record")
+    bad = []
+    for number in range(len(starts) - 1):
+        step, place = divmod(number, in_step)
+        kind = INTRA_KIND_FILTER if place == filter_list else (place - (place > filter_list)) % kinds
+        for at in range(starts[number], starts[number + 1]):
+            words = struct.unpack_from("<4I", blocks.data, at * record)
+            if words[1] >> 28 & 7 != kind:
+                bad.append((at, step, place, kind, words))
+    count = starts[-1] - starts[0]
+    if starts[-1] != blocks.num("count") or starts[0] != blocks.num("intra"):
+        out("      the lists have the records %d to %d, pred_blocks has %d, intra ones from %d on"
+            % (starts[0], starts[-1], blocks.num("count"), blocks.num("intra")))
+        return False
+    if not bad:
+        out("      %d records in %d steps, each in a list of its kind" % (count, (len(starts) - 1) // in_step))
+        return True
+    out("      %d of %d records are in a list of ANOTHER KIND" % (len(bad), count))
+    for at, step, place, kind, words in bad[:limit]:
+        out("        record %d, step %d, list %d of kind %d: %s" % (at, step, place, kind, " ".join("%08x" % w for w in words)))
+    return False
+
+
 def in_front_of_intra(d, first):
     """The records of pred_blocks in front of those of the intra lists, of which the first one is `first`."""
     part = copy.copy(d)
@@ -1137,6 +1175,14 @@ def cmd_compare(args):
                 else:
                     print("  stage %-13s only in B" % db.label())
                     all_equal = False
+        for side, dumps in (("A", dumps_a), ("B", dumps_b)):
+            lines = []
+            if check_intra_lists(dumps, args.samples, lines.append) is False:
+                print("  data  intra_lists      WRONG in %s" % side)
+                all_equal = False
+                data_bad.append("intra_lists of " + side)
+                for line in lines:
+                    print(line)
         print("  frame %d: %s%s" % (dumps_a[0].frame if dumps_a else -1,
                                    "all stages equal" if first_bad is None else "first difference at stage " + first_bad,
                                    "; data that differs: " + ", ".join(data_bad) if data_bad else "") +
@@ -1227,6 +1273,19 @@ def cmd_mi(args):
     return 0
 
 
+def cmd_lists(args):
+    result = 0
+    for path in args.paths:
+        for _, name in sorted(stage_files(path).items(), key=lambda kv: (kv[0][0], kv[0][1])):
+            lines = []
+            right = check_intra_lists(read_file(name), args.samples, lines.append)
+            print("%s: %s" % (name, "no intra lists" if right is None else "right" if right else "WRONG"))
+            for line in lines:
+                print(line)
+            result = result or int(right is False)
+    return result
+
+
 def cmd_extract(args):
     d = find_dump(args.file, args.stage, args.occurrence)
     with open(args.out, "wb") as f:
@@ -1312,6 +1371,10 @@ def main_with(argv):
     p.add_argument("col", type=int)
     p.add_argument("row", type=int)
     p.set_defaults(func=cmd_mi)
+    p = sub.add_parser("lists")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--samples", type=int, default=12)
+    p.set_defaults(func=cmd_lists)
     p = sub.add_parser("extract")
     p.add_argument("file")
     p.add_argument("stage")
