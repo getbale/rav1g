@@ -139,7 +139,9 @@ class OutBufferStorage {
   // Who creates the textures of images of the types fbtNV12 and fbtP010.
   void SetSemiPlanarTextures(std::shared_ptr<SemiPlanarTextures> textures) { semi_planar_ = textures; }
 
-  // Timing runs: log and count every time GetFreeBuffer finds the pool empty.
+  // Timing runs: count every time GetFreeBuffer finds the pool empty, and log the first ones and those that take long.
+  // A paced run waits at every frame, and the two lines of a wait take the thread that records the frames about a
+  // millisecond on the console.
   void SetWaitLogging(bool on) { wait_logging_ = on; }
   void ResetWaitStats() {
     std::unique_lock<std::mutex> lock(cs_);

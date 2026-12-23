@@ -62,6 +62,12 @@ void OutBufferWrapper::ReleaseRented() {
   }
 }
 
+namespace {
+// The waits for a free buffer a timing run logs: the first of a task, and those that take longer than this.
+const int kLoggedWaits = 8;
+const std::chrono::milliseconds kLongWait(1000);
+}  // namespace
+
 OutBufferStorage::OutBufferStorage(int queue_size, ID3D12Device* dx12_device)
     : storage_(queue_size), queue_free_(queue_size), queue_size_(queue_size), dx12_device_(dx12_device) {
   for (int i = 0; i < queue_size_; i++) {
@@ -85,15 +91,22 @@ std::shared_ptr<OutBufferWrapper> OutBufferStorage::GetFreeBuffer(uint32_t width
   uint64_t readback_bytes = 0;
   int readback_buffers = 0;
   int wait_no = 0;
+  bool wait_logged = false;
   std::chrono::steady_clock::time_point wait_start;
   if (wait_logging_ && queue_free_.IsEmpty()) {
-    size_t rented = 0;
     {
       std::unique_lock<std::mutex> lock(cs_);
       wait_no = ++wait_count_;
-      rented = rented_.size();
     }
     wait_start = std::chrono::steady_clock::now();
+    wait_logged = wait_no <= kLoggedWaits || !queue_free_.WaitNotEmptyFor(kLongWait);
+  }
+  if (wait_logged) {
+    size_t rented = 0;
+    {
+      std::unique_lock<std::mutex> lock(cs_);
+      rented = rented_.size();
+    }
     // "held by decoder" buffers are rented and not yet handed back as a ready frame: the frames that are
     // output and still in flight on the GPU (a frame that is not shown rents none). At most one per
     // pipeline slot and per show_existing_frame copy in flight. The rest sit in the player's display queue.
@@ -245,7 +258,7 @@ std::shared_ptr<OutBufferWrapper> OutBufferStorage::GetFreeBuffer(uint32_t width
       wait_total_ms_ += waited_ms;
       if (waited_ms > wait_max_ms_) wait_max_ms_ = waited_ms;
     }
-    XB_LOGI << "GPUTIME output-buffer wait #" << wait_no << " resumed after " << waited_ms << " ms";
+    if (wait_logged) XB_LOGI << "GPUTIME output-buffer wait #" << wait_no << " resumed after " << waited_ms << " ms";
   }
   if (!(flags & CBUFREADBACK)) {
     buffer->DropReadback();

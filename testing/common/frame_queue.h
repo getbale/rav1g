@@ -17,6 +17,7 @@
 #pragma once
 #include <thread>
 #include <mutex>
+#include <chrono>
 #include <condition_variable>
 #include <queue>
 
@@ -62,6 +63,11 @@ class myqueue {
     std::unique_lock<std::mutex> lock(cs_get_);
     wait_ = false;
     cv_get_.notify_one();
+  }
+  // Whether there is a value within this time.
+  bool WaitNotEmptyFor(std::chrono::milliseconds time) {
+    std::unique_lock<std::mutex> lock(cs_);
+    return cv_.wait_for(lock, time, [this] { return !this->queue_.empty(); });
   }
   bool IsEmpty() {
     std::lock_guard<std::mutex> lock(cs_);
