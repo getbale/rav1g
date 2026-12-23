@@ -56,8 +56,8 @@ Not measured, because the stream does not change them: the residuals
 ## Defaults above 2560x1440
 
 The decoder starts with four pipeline slots, four frames in parse and four parser threads.
-At 3840x2176 10-bit it begins with 362.1 MiB of device buffers, and with three slots with
-357.3 MiB; a stream that needs more moves it to larger pools once, 47.7 MiB more
+At 3840x2176 10-bit it begins with 362.5 MiB of device buffers, and with three slots with
+357.6 MiB; a stream that needs more moves it to larger pools once, 47.7 MiB more
 ([below](#small-pools-first)). The budget guard tries three slots with two frames in parse, then two slots
 with one frame in parse. The GPU builds the mode info grid, so the sink skips the grid
 writes, 1.98 MiB per 4K frame.
@@ -903,7 +903,8 @@ transform block records. What one frame of a stream takes at most, in chunks:
 A decoder with the parts `AV1_LOW_MEMORY_MODE_INFO` and `AV1_LOW_MEMORY_COEFS`, the default above 1920x1088, now
 begins with a first set of pools of a quarter, a third and half of the worst case (`first_pool_chunks` of
 `create.rs`): 37.9 MiB, **47.7 MiB less**. The decoder for 3840x2160 10-bit with four slots begins with 379650816
-bytes of device buffers (362.1 MiB; 409.7 before), the one for 8 bits with 229.1 MiB (276.8 before).
+bytes of device buffers (362.1 MiB; 409.7 before), the one for 8 bits with 229.1 MiB (276.8 before). (380140288 and 229.6
+since 0.9.0-alpha.10, with the larger [block maps](#a-slot-without-the-wavefront-grid).)
 
 - *What small pools can cost.* The pools hold several frames: some are on the GPU, and those behind them are
   parsed ahead. When the pools are too small for that, tiles wait until the GPU gives a frame back, and the parse

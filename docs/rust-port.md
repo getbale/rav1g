@@ -72,7 +72,7 @@ At the end no C++ remains in the decoder: the C parser, the HLSL and Rust.
 | `tools/rav1g-dec` | command-line decoder for conformance, md5 and stage dumps |
 | `tools/rav1g-header` | writes `rav1g.h` from `crates/rav1g/src/capi.rs` with `cbindgen`, or checks it |
 | `tools/rav1g-tables` | prints the host's copies of tables and inline functions of libaom's headers, for `testing/tables_check` (Linux; [Own types, no libaom headers](#own-types-no-libaom-headers)) |
-| `libav1/` | the shaders (`dx/shaders`), `dx/av1_perf.h` (the records of the timing run and of the stage dumps, for the test player) and, until 0.8.0-alpha.3, `dx/intra_v2_sched.h` (for the intra check; now in `testing/intra_check`), and what is left of libaom: the 17 C files and 75 headers that the shader checks of `testing/` compile as the reference, the readers of the test player include, or `crates/rav1g/build.rs` and the tests read as text. Nothing of it is compiled into the decoder |
+| `libav1/` | the shaders (`dx/shaders`), `dx/av1_perf.h` (the records of the timing run and of the stage dumps, for the test player) and, until 0.8.0-alpha.3, `dx/intra_v2_sched.h` (for the intra check), and what is left of libaom: the 17 C files and 75 headers that the shader checks of `testing/` compile as the reference, the readers of the test player include, or `crates/rav1g/build.rs` and the tests read as text. Nothing of it is compiled into the decoder |
 | `testing/` | the test player (C++, on `rav1g.h`), the conformance scripts, the host checks of the shaders |
 
 Dependencies: `windows` (D3D12/DXGI bindings), `cc` (for the C++ of `rav1g-dec` and for rav1d's assembly; the library compiles no C), `cbindgen` (`bindgen` until 2026-11-14). Edition 2024, stable Rust.
@@ -87,8 +87,7 @@ Agreed on 2026-11-12, in addition to the steps above:
   fetches) for `x86_64-pc-windows-msvc`, the C parser through `cc` the same way, and the shaders with DXC's
   native Linux release. The UWP test player is C++/CX and stays an MSVC build in CI, as does the MSIX
   packaging. Running the decoder still needs D3D12 (WARP in CI, or the console).
-- **Signed DXIL.** DXC builds the decoder shaders for `cs_6_0`, with `-O3` by default
-  and `-Od` for `intra_main_legacy` and `intra_main_hbd_legacy`. The console accepts
+- **Signed DXIL.** DXC builds the decoder shaders for `cs_6_0`, with `-O3`. The console accepts
   Shader Model 6.4 at most, with waves of 64 lanes and no native 16-bit operations or
   `[WaveSize]`. WARP uses waves of 4.
   The `shader-pick` experiment adds DXC `-Od` bytecode for driver diagnostics.
@@ -562,8 +561,8 @@ Module 6, everything of `prediction.cpp`, as three Rust modules:
   its wavefront or by the schedule of `-intrav2` (`av1_prediction_run_all`), the borders
   (`av1_inter_ext_borders`), and the dispatch counters of the inter breakdown.
 - `host/intra_v2.rs`: the schedule of `-intrav2` (`intra_v2_place`, `intra_v2_sort`,
-  `intra_v2_next_dispatch` of `dx/intra_v2_sched.h`, which stays for the host check
-  `testing/intra_check`).
+  `intra_v2_next_dispatch` of `dx/intra_v2_sched.h`, which stayed for the host check
+  `testing/intra_check` until 0.9.0-alpha.10).
 
 What is kept: the lists and the order of every index a block writes, the dispatches with their inline
 constants and the barriers between the passes, the pipeline set only when it changes, the fields of the

@@ -43,15 +43,12 @@ one commit each:
   AV1 7.15 reference lives in `testing/cdef_check`, which is not part of the player build.
 - **Intra v2**: a second intra prediction path (`intra_v2.hlsl` with its scheduler), bit-exact
   but slower than the frame-wide wavefront, retired in 0.8.0-alpha.3 with its flag `-intrav2`;
-  see [Intra v2](#intra-v2-retired--intrav2). Its shaders and scheduler stay in
-  `testing/intra_check` as the reference of the host-side comparison of the intra kernels, and the
-  intra dispatch counters it added to the `-gputime` output stay.
-- **Intra optimisation A/B** uses DXC-optimized `intra_main` and `intra_main_hbd`. `-intraod`,
-  which selected the previous DXC `-Od` kernels, is retired. See
-  [Intra optimisation A/B](#intra-optimisation-ab--intraod).
-- **High-bit-depth intra**: `intra_main_hbd.hlsl` prepares both edges together and shares the
-  DC and CFL reductions across a block's threads in the group. It uses three group syncs. See
-  [High-bit-depth intra shader](#high-bit-depth-intra-shader).
+  see [Intra v2](#intra-v2-retired--intrav2). The intra dispatch counters it added to the
+  `-gputime` output stay.
+- **Intra optimisation A/B**: `-intraod`, which selected intra kernels built with DXC `-Od`, is
+  retired. See [Intra optimisation A/B](#intra-optimisation-ab--intraod).
+- **Intra prediction**: one shader for both bit depths, `intra_pred.hlsl` and `intra_pred_hbd.hlsl`,
+  with a dispatch for each step of the wavefront. See [The intra shader](#the-intra-shader).
 - **Pipeline slots and clears**: the number of frames the decoder keeps between CPU decode
   and GPU completion becomes a decoder creation parameter
   (`aom_codec_dec_cfg_t::frame_slots`, player flag `-slots`), and the per-frame clears of a
@@ -445,14 +442,14 @@ per-frame md5 of the conformance set and Argon).
 | `-intralistslegacy` (`av1_set_intra_lists_legacy`) | the intra block lists with the previous loops of `av1_mi_push_block` and four stamped edge arrays | `intra_block_edges`: 90 to 93 % of the cycles of the intra lists (about 1.5 ms of a 4K key frame); console A/B done. The loops stay for the intra step timing and as the reference of `rav1g-parse-check` |
 | `-parselistslegacy` (`av1_set_parse_lists_legacy`) | the block lists of a tile counted on its parse thread, superblock by superblock | the lists a superblock row behind the entropy decoder: 32.8 → 30.4 ms mean frame wall on `j4k40` (laptop, 4 workers, 2 frames in parse); console A/B done. One parse thread still counts superblock by superblock |
 | `-parseopt latelists` (`RAV1G_PARSER_OPTION_LATE_LISTS`) | the block lists of a tile counted in one pass at its end | the lists superblock by superblock since package 0.2.141: 4.7 ms less of a heavy 4K frame on the console |
-| `-intraod` (`rav1g_set_intra_opt(false)`) | the conservative intra kernels, `intra_main_legacy(_hbd)`, built with DXC `-Od` | the optimized kernels are faster; the conservative code stays as the reference of `testing/intra_check` (its wrappers moved there) and in the od set of the shader-pick package |
+| `-intraod` (`rav1g_set_intra_opt(false)`) | the conservative intra kernels, `intra_main_legacy(_hbd)`, built with DXC `-Od` | the optimized kernels are faster; the conservative code was a reference of `testing/intra_check` until 0.9.0-alpha.10 |
 | `-parseopt gpublists` (`RAV1G_PARSER_OPTION_GPU_PRED_LISTS`) | the inter, warp and reconstruction lists counted by the GPU (`pred_list_count`, `pred_list_scan`, `gen_pred_blocks_gpu`, indirect dispatches) | 4 % slower on the console |
 | `-parseopt cleargrid` (`RAV1G_PARSER_OPTION_CLEAR_GRID`) | the mode info grid of a slot cleared for every frame | the grid kept between frames of one size: 4.2 MB a 4K frame the CPU does not write |
 | `-parseopt gridcheck` (`RAV1G_PARSER_OPTION_GPU_GRID_CHECK`) | a second grid by the GPU, held against the sink's (`GRIDCHECK`) | the step before the default `gpugrid`, which has no sink grid to hold against; the stage dump `mi_grid` holds the GPU's grid against a decoder whose sink writes it |
 | `-lfhsplit 1|2` (`rav1g_set_lf_h_split`), `-intraedgefix` (`rav1g_set_intra_edge_fix`) | the horizontal loop filter in rows of blocks; the 8-bit above edge filter bound of `intra_main.hlsl` | tools of an old console-bug hunt ([Experiments](#experiments)): none changed the console's output |
-| `-intrafilterlegacy` (`av1_set_intra_filter_legacy`) | the previous 8-bit filter intra kernel, `intra_filter_legacy.hlsl` (two group syncs, the residual in a separate pass; AV1 7.11.2.3) | retired by the owner's decision (2026-11-27) without a console A/B, for one pipeline state less at `rav1g_device_create`; the packed-pair kernel `intra_filter_prefetch` was already the default. The old kernel stays in `testing/intra_check` as the filter intra reference of its legacy run |
-| `-intrasingleedgelegacy` (`av1_set_intra_single_edge_legacy`) | the angle-specific intra wavefront of `893f8b0` (the wait for both edges of every directional angle) with the prefetch kernels `intra_main_prefetch(_hbd)` for every frame | retired by the owner's decision (2026-11-27) without a console A/B. The single-edge dependencies (AV1 7.11.2.4) shorten the critical path: the D2 peak 1475 → 1329 steps and the 8-bit 2160p sample's 1304 → 1227 in a parse replay. The prefetch kernels stay: the default takes them for a frame without one-edge angles. The switch had no pipeline of its own |
-| `-intrav2` (`rav1g_set_intra_v2`, `Rav1gSettings::intra_v2`) | intra prediction through `intra_v2.hlsl` (`intra_v2_hbd.hlsl`, and `intra_main(_hbd)` for its frames with intra block copy), one 384-thread group per 64x64 region with its own schedule and buffers (AV1 7.11.2) | bit-exact but 2.3 to 2.4 times slower on the console ([Intra v2](#intra-v2-retired--intrav2)); retired in 0.8.0-alpha.3, four pipeline states fewer. `rav1g.h` kept the declarations until interface version 4 removed them ([integration.md](integration.md#interface-version-4-rav1g_decoder_flush-the-pipeline-states-on-demand-the-retired-declarations-out)). The shaders and the scheduler stay in `testing/intra_check` as its independent reference (the only one of the 10-bit filter intra path) |
+| `-intrafilterlegacy` (`av1_set_intra_filter_legacy`) | the previous 8-bit filter intra kernel, `intra_filter_legacy.hlsl` (two group syncs, the residual in a separate pass; AV1 7.11.2.3) | retired by the owner's decision (2026-11-27) without a console A/B, for one pipeline state less at `rav1g_device_create`; the packed-pair kernel `intra_filter_prefetch` was already the default (since 0.9.0-alpha.10 filter intra is part of `intra_pred`) |
+| `-intrasingleedgelegacy` (`av1_set_intra_single_edge_legacy`) | the angle-specific intra wavefront of `893f8b0` (the wait for both edges of every directional angle) with the prefetch kernels `intra_main_prefetch(_hbd)` for every frame | retired by the owner's decision (2026-11-27) without a console A/B. The single-edge dependencies (AV1 7.11.2.4) shorten the critical path: the D2 peak 1475 → 1329 steps and the 8-bit 2160p sample's 1304 → 1227 in a parse replay. The prefetch kernels stayed for the frames without one-edge angles until 0.9.0-alpha.10, whose shader has no such difference. The switch had no pipeline of its own |
+| `-intrav2` (`rav1g_set_intra_v2`, `Rav1gSettings::intra_v2`) | intra prediction through `intra_v2.hlsl` (`intra_v2_hbd.hlsl`, and `intra_main(_hbd)` for its frames with intra block copy), one 384-thread group per 64x64 region with its own schedule and buffers (AV1 7.11.2) | bit-exact but 2.3 to 2.4 times slower on the console ([Intra v2](#intra-v2-retired--intrav2)); retired in 0.8.0-alpha.3, four pipeline states fewer. `rav1g.h` kept the declarations until interface version 4 removed them ([integration.md](integration.md#interface-version-4-rav1g_decoder_flush-the-pipeline-states-on-demand-the-retired-declarations-out)). The shaders and the scheduler were the independent reference of `testing/intra_check` until 0.9.0-alpha.10 |
 | `-interfast`, `-interfastlists`, `-interfastmode <n>` (`rav1g_set_inter_fast`, `RAV1G_INTER_FAST_*`, `Rav1gSettings::inter_fast`) | the inter blocks with one reference and the averaged compound blocks listed by the fraction of their motion vectors and predicted by `inter_fast` / `inter_compound_fast` (a copy, one filter pass or two; AV1 7.11.3.4), with room for the lists in the block maps | not faster on the console (the inter stage 7.2 → 9.5 and 11.0 → 12.4 ms on two 4K clips, 10 % less only on a compound-heavy one; [Inter fast path](#inter-fast-path-retired--interfast)); retired in 0.8.0-alpha.3, five pipeline states fewer. `rav1g.h` kept the declarations until interface version 4 removed them ([integration.md](integration.md#interface-version-4-rav1g_decoder_flush-the-pipeline-states-on-demand-the-retired-declarations-out)) |
 | `-gpuclear`, `-cpuclear` (`-asyncclear`), `-syncclear` (`rav1g_set_clears`, `rav1g_set_async_clear`) | the wavefront of intra prediction in the slot's grid, cleared for every frame by the GPU, the completion thread or the decode thread | the wavefront at the edges of the tiles since package 0.2.146.0: no clears, 3.5 MB a 4K frame the CPU does not write ([Clears](#clears)) |
 
@@ -1120,8 +1117,8 @@ replacement measured against it: bit-exact on the console, but 2.3 to 2.4 times 
 [gpu-av1-decoder.md](gpu-av1-decoder.md#step-1b-intra-v2-2026-11-11-negative)). The flag, its
 pipelines (`intra_v2`, `intra_v2_hbd`, and `intra_main` / `intra_main_hbd`, which only its frames
 with intra block copy still took), its buffers and `Rav1gSettings::intra_v2` were retired in
-0.8.0-alpha.3 ([Retired switches](#retired-switches)); the shaders and the scheduler stay as the
-reference of `testing/intra_check`.
+0.8.0-alpha.3 ([Retired switches](#retired-switches)); the shaders and the scheduler were the
+reference of `testing/intra_check` until 0.9.0-alpha.10, and are in the git history since.
 
 ### What it was
 
@@ -1143,10 +1140,10 @@ next one may start.
 | Filter intra | separate shader, relies on 64 threads running in lockstep | cells of the same group, one anti-diagonal of cells per pass |
 | Host, per frame | clears the iteration grid (5 bytes per 4x4 of the frame) and scans it for every block | scans a cell map for the same neighbours; the map is not cleared per frame (entries carry a frame stamp); one sort of the region list |
 
-The block records are the ones `gen_pred_blocks.hlsl` writes; that shader is unchanged
+The block records were the ones `gen_pred_blocks.hlsl` wrote for the other path
 (with `-intrav2` every block was "iteration 0" for it). The path bound two more
 buffers: the cell map with the region list, and the block map. The scheduler was a
-header (`intra_v2_sched.h`, now in `testing/intra_check`) with a port in the host.
+header (`intra_v2_sched.h`) with a port in the host.
 
 Group syncs inside a loop are only legal when the loop count is the same for all
 threads, so all groups of a dispatch run the pass count of the busiest region; regions
@@ -1173,13 +1170,13 @@ GPUTIME intra stage per frame with intra: dispatches mean 14.2 max 131, UAV barr
 
 The counters are plain integers kept by the host; without `-gputime` nothing is reported.
 
-### Host-side comparison of the intra kernels
+### Host-side comparison of the intra shader
 
-`testing/intra_check` compiles the decoder's intra shaders, the upstream and legacy kernels and the two
-`intra_v2` builds (test-only files of that directory since `-intrav2` was retired) as C++ (attributes,
-semantics and register bindings stripped by `sed`) and runs them on generated frames. `intra_v2` is the
-independent reference there: the 10-bit legacy run takes the default 10-bit filter intra kernel, so
-`intra_v2_hbd` is the only other implementation the 10-bit filter intra path is held against:
+`testing/intra_check` compiles `intra_pred.hlsl` and `intra_pred_hbd.hlsl` as C++ (attributes, semantics
+and register bindings stripped by `sed`) and runs them on generated frames. What must come out is worked
+out by `spec_intra.h`, the text of the specification as code, one sample after the other (AV1 7.11.2, 7.11.5,
+7.11.3.4, 7.11.3.14, 7.12.3). (Until 0.9.0-alpha.10 the references were intra shaders of earlier versions,
+`intra_v2` among them.)
 
 - frames are built from random AV1 partition trees (64 and 128 superblocks, all
   partition types the generator knows: none, split, horizontal, vertical and the two
@@ -1189,28 +1186,24 @@ independent reference there: the 10-bit legacy run takes the default 10-bit filt
   the smooth modes, Paeth, CFL with all alpha values, filter intra with all five filters,
   palette blocks (which are skipped), with and without residual, edge filter strengths,
   edge upsampling, top-right and bottom-left availability, transform splits;
-- the records are a port of the intra part of `gen_pred_blocks.hlsl`; the iterations of
-  the original path come from a port of the grid code in `av1_mi_push_block`; `intra_v2`
-  uses `intra_v2_sched.h`, the scheduler the decoder had; the lookup tables are pulled from the
-  decoder sources by the script;
+- what the host and `gen_pred_blocks.hlsl` find out about a block (its edges, the step of the wavefront, its list) and
+  the dispatches of a step come from ports of that code, the block's record from the shader's own function
+  (`intra_record.h`), and the lookup tables from the decoder's sources;
 - a thread group is emulated with one fiber per thread. Group syncs block until all
-  threads arrive. A plain `GroupMemoryBarrier()`, which the upstream shaders use where
-  they rely on a wave running in lockstep, lets all other threads reach their next
-  barrier first. Group memory starts as garbage, different in every run;
-- the **whole frame buffer** is compared, 8-bit and 10-bit. The original path is run
-  twice to show its result does not depend on the garbage;
-- the frame buffer is watched for reads that depend on GPU scheduling: a word read by
-  one thread group that another group wrote since the last UAV barrier, or (new path)
-  read by one thread that another thread wrote since the last group sync. Any such read,
-  an access outside a buffer or a group sync not reached by all threads fails the check;
-- the frames of a layout share the cell map like consecutive frames of the decoder, so
-  entries of earlier frames with an older stamp are present;
-- a second run limits a thread group to 6 passes instead of 250, which forces regions
-  to continue in later steps all the time;
-- `--mutate` then breaks one detail at a time in a copy (rounding of the corner filter,
-  an upsampling tap, the edge filter strength, a filter-intra neighbour, the CFL average,
-  the Paeth tie, the inter-intra blend, the pass order in the shader, the step and pass
-  order in the scheduler) and requires every such copy to be rejected.
+  threads arrive, and between two of them the threads take turns in an order drawn anew every time.
+  Group memory starts as garbage, different in every run, and records who reads and writes each word;
+- the **whole frame buffer** is compared, 8-bit and 10-bit;
+- the frame buffer is watched for what would depend on GPU scheduling: a word that one thread group reads
+  and another one of the same step writes, and a word written twice in a step. Any of these, an access outside a
+  buffer, a race in the group memory or a group sync not reached by all threads fails the check. Next to a
+  block without neighbours lie samples of another tile, so that one read by mistake shows;
+- besides the frames: intra block copy for every size, with whole and half samples, and filter intra with
+  every combination of extremes of its seven input samples, for each of the five filters;
+- every kind of prediction, every size and what the edges of a frame bring about must occur in the frames, or the
+  check fails;
+- `--mutate` then breaks one detail at a time in a copy of the shader or of the function that makes the records
+  (a rounding, a tap, the strength of the edge filter, the Paeth tie, a group sync, the threads behind the last
+  block of a list, ...: 31 copies) and requires every such copy to be rejected, each for its reason.
 
 From the repository root (needs `g++`, no GPU):
 
@@ -1218,30 +1211,33 @@ From the repository root (needs `g++`, no GPU):
 sh testing/intra_check/run.sh --mutate
 ```
 
-It compares the default and legacy main kernels with `intra_v2` byte for byte and
-reports one `mutant rejected as expected` line per mutation.
+It reports one `mutant rejected as expected` line per mutation. `--layouts <n>` behind it says how many
+partitions of a frame it goes through (120; 400 in CI).
 
-Not covered by this check: the compiled shaders and the real GPU (that is the md5 run);
+Not covered by this check: the compiled shaders and the real GPU (that is the md5 run, and the console's compiler has
+taken a branch of this very shader the wrong way,
+[gpu-av1-decoder.md](gpu-av1-decoder.md#a-branch-the-consoles-compiler-takes-the-wrong-way-2026-12-23));
 `gen_pred_blocks.hlsl` itself and the decoder's `has_top_right`/`has_bottom_left` tables
 (the generator treats a neighbour as available whenever it was decoded earlier, which
-includes every case of the tables); intra block copy (those frames keep the upstream
-shaders); frames larger than about 380 pixels a side.
+includes every case of the tables); frames larger than about 380 pixels a side.
 
 
-## High-bit-depth intra shader
+## The intra shader
 
-The default `intra_main_hbd` shader loads both edges and prepares the corner before a single
-group sync. The filter and upsampler read that shared data and keep their results in registers
-until the second sync, then put the results back in shared memory. The list generator guarantees
-that each edge is eligible for at most one of filtering and upsampling. A third sync makes the
-edge data visible to every thread before it predicts its row. Directional prediction reads just
-the edge selected for each pixel. Large DC and CFL reductions use a wave when it contains all
-participating lanes of the transform. Those lanes read the shared partial sums at wave-width
-strides and combine them with an integer wave sum. The first thread combines the partials
-serially for small reductions and when the wave membership check fails.
+Since 0.9.0-alpha.10 `intra_pred.hlsl` (8 bits) and `intra_pred_hbd.hlsl` predict every intra block that has no palette, with
+one dispatch for each step of the wavefront. How they work, what they were measured at and what else was tried is in
+[gpu-av1-decoder.md](gpu-av1-decoder.md#intra-prediction-by-one-shader-for-each-step-2026-12-23). A change of them is checked with
 
-The wavefront schedule, bindings and video buffers are those of the existing frame-wide path.
-DXC optimizes the default kernel. (`-intraod`, which selected the previous kernel built with `-Od`, is retired.)
+1. `sh testing/intra_check/run.sh --mutate` ([above](#host-side-comparison-of-the-intra-shader));
+2. the vectors on WARP (CI);
+3. the md5 lists **on the console, before any timing there is believed**: its shader compiler has made wrong
+   pictures of a form of this shader that was right everywhere else, and the wrong one was faster.
+
+### The 10-bit shader before it
+
+`intra_main_hbd` (until 0.9.0-alpha.9) loaded both edges and prepared the corner in front of its first group sync, filtered and
+upsampled in registers, and had three syncs where its predecessor had twelve. Large DC and CFL sums were taken by a
+wave when it had all threads of the transform.
 
 On the console (2026-11-18, package 0.2.218 against 0.2.220's default path, the same session after a
 restart, three runs of 300 frames each, the mean; the md5 set of 15 streams is unchanged):
@@ -1251,7 +1247,7 @@ restart, three runs of 300 frames each, the mean; the md5 set of 15 streams is u
 | `j4k40` | 11.49 / 8.56 / 25.4 → 7.09 / 5.30 / 15.7 | 18.6 → 14.2 | 53.7 → 64.5 |
 | `d2_300` | 1.70 / 0.52 / 8.1 → 1.36 / 0.32 / 7.0 | 9.97 → 9.63 | 58.0 → 58.6 |
 
-No other stage, the recording thread and the device buffers change. `j4k40` is then bound by the
+No other stage, the recording thread and the device buffers changed. `j4k40` was then bound by the
 parse threads, no longer by the GPU. A second shader with the same three syncs but its loads in
 front of the first and twice the group memory (21 KiB, behind `-parseopt intralean` on a branch
 that was not merged) was slower than the default on the same console: `j4k40` intra 12.39 ms,
@@ -1271,10 +1267,9 @@ another one's samples.
 
 ## Intra optimisation A/B (`-intraod`)
 
-`-intraod` is retired ([Retired switches](#retired-switches)): the optimized kernels are the only
-ones, and `-intraopt` is accepted and changes nothing. The conservative kernels it selected (the
-`INTRA_MAIN_LEGACY` parts of `intra_main.hlsl` and `intra_main_hbd.hlsl`) stay as the reference of
-`testing/intra_check`. The rest of this section is the record of the A/B.
+`-intraod` is retired ([Retired switches](#retired-switches)), and `-intraopt` is accepted and changes
+nothing. The kernels of both sides left with 0.9.0-alpha.10 ([The intra shader](#the-intra-shader)). The rest of
+this section is the record of the A/B.
 
 Use the same build and task settings on both sides of the comparison.
 
@@ -1284,10 +1279,6 @@ Use the same build and task settings on both sides of the comparison.
 | `-intraod` | Conservative wavefront with DXC `-Od` for `intra_main_legacy` and `intra_main_hbd_legacy` |
 
 The player logged the selected kernel, and `rav1g-dec` accepted the same flags.
-
-`-intrafilterlegacy`, the previous 8-bit filter intra shader, is retired too
-([Retired switches](#retired-switches)); `intra_filter_prefetch.hlsl` is the only 8-bit
-filter intra shader of the library.
 
 For timing, append `-progress -gputime -nopresent` to both tasks and compare intra time,
 GPU busy time, and recording time. For validation, use `-md5_frame_check` in separate
@@ -1439,9 +1430,9 @@ player):
 | 3840x2160 10-bit, before the pools (0.2.154) | 615.7 | (766.1 with one frame in parse) | 916.6 |
 | 3840x2160 10-bit, before the memory reductions | 597.6 | 646.5 | 695.3 |
 | 3840x2160 10-bit, the first releases (0.4.0) | 451.5 | 469.7 | 487.8 |
-| **3840x2160 10-bit, now** | **352.5** | **357.3** | **362.1** |
+| **3840x2160 10-bit, now** | **352.7** | **357.6** | **362.5** |
 | 1920x1080 10-bit, before | 166.9 | (207.9) | 248.8 |
-| 1920x1080 10-bit, now | 117.1 | 125.0 | 132.8 |
+| 1920x1080 10-bit, now | 117.2 | 125.0 | 132.9 |
 
 **The budget guard still decides**, and since package 0.2.157 it wants a
 [headroom](#the-headroom--headroom) behind the decoder (128 MiB since 0.2.159, 100 in 0.2.157): when the decoder of the frames in
@@ -3421,7 +3412,7 @@ DXIL as the default package. [DXC experiment](gpu-av1-decoder.md#dxc-experiment-
 
 | Set | What it is |
 | --- | --- |
-| `dxc` | The default DXC `cs_6_0` build. DXC uses `-O3` by default and `-Od` for the two legacy main intra kernels. |
+| `dxc` | The default DXC `cs_6_0` build, with DXC's default `-O3`. |
 | `od` | DXC `cs_6_0` with `-Od` for every shader. (Until 0.8.0-alpha.3 it defined `INTRA_MAIN_LEGACY` for `intra_main` and `intra_main_hbd`, pipelines that went with `-intrav2`.) |
 
 Both sets require Shader Model 6.0. The old `fxc=` selector is rejected. The frozen
@@ -3447,9 +3438,7 @@ does with `-sm6test`: it may stand on a line of its own or on the line of a stre
 of the file counts. One launch, one pick: a bisection is one launch per pick. In `rav1g-dec` it is a
 program flag (the command line, or `--tool-args` of `testing/conformance/run.py`).
 
-`-shaderpick od=intra_filter_prefetch_hbd` selects the high-bit-depth filter-intra
-kernel compiled with `-Od`. Both sets use the kernel that preloads the edges and taps and
-predicts two adjacent samples per lane.
+`-shaderpick od=intra_pred_hbd` selects the 10-bit intra shader compiled with `-Od`.
 
 ```text
 -shaderpick od=cdef_filter_v2,loopfilter_vert_hbd
@@ -3462,7 +3451,7 @@ player's log behind `MEMORY app before the pipeline states`; `rav1g-dec` prints 
 shaders of every set and the names of all but the largest set:
 
 ```text
-SHADERSET dxc: DXC 1.9.2602.17 cs_6_0: dxc -nologo -T cs_6_0 -E main -HV 2018 -WX -Wno-ambig-lit-shift; -Od for intra_main_hbd_legacy, intra_main_legacy
+SHADERSET dxc: DXC 1.9.2602.17 cs_6_0: dxc -nologo -T cs_6_0 -E main -HV 2018 -WX -Wno-ambig-lit-shift
 SHADERSET od: DXC 1.9.2602.17 cs_6_0: dxc -nologo -T cs_6_0 -E main -HV 2018 -WX -Wno-ambig-lit-shift -Od
 SHADERPICK od=cdef_filter_v3,loopfilter_vert_hbd: dxc 90 (all others); od 2 (cdef_filter_v3 loopfilter_vert_hbd)
 ```
@@ -3618,7 +3607,9 @@ differs is printed decoded, both sides (`--samples N` lists more than twelve ent
 - `cdef_info`, `lr_info`: the 64x64 and 8x8 blocks, or the units, that differ. Skip entries
   outside the part that is written for the frame are counted in a `NOTE` and are not a
   difference.
-- `pred_blocks`, `pred_blocks_warp`: the records that differ, as 32-bit words.
+- `pred_blocks`, `pred_blocks_warp`: the records that differ, as 32-bit words. Those of the intra lists have a layout
+  of their own since 0.9.0-alpha.10. A dump says at which record they begin (`intra=`), and in a comparison with
+  the C++ decoder (`--two-parsers`) only their number has to be the same.
 
 A buffer that only one side has (dumps of an older package, format 1) is named and left out
 of the result. Two more commands print one side on its own:

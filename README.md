@@ -71,24 +71,17 @@ both ([docs/rust-port.md](docs/rust-port.md), "Console results of step 5").
   the only CDEF now; upstream's shader and v2 are retired with their flags (`-cdefv1`,
   `-cdefv3legacy`).
 - **Intra v2** (`-intrav2`) was bit-exact but 2.3–2.4x slower: a negative result, retired in
-  0.8.0-alpha.3. Its shaders stay as the reference of the host check `testing/intra_check`.
-- **Intra prediction** uses angle-specific wavefront dependencies and direct prediction for
-  exact vertical and horizontal angles. (`-intraod`, the conservative wavefront with the DXC `-Od`
-  kernels, is retired.)
-  The optimized high-bit-depth kernels use wave sums for large DC and CFL reductions.
-  The default 10-bit shader prepares filtered and upsampled samples in separate ranges of
-  group memory, cutting one group sync. A chroma-from-luma plane with zero alpha uses
-  DC without reading luma.
-  A wavefront step now waits for two loads in a row instead of four: the main shader derives
-  the mode's flags from the record with arithmetic instead of a table load behind it, and loads
-  its residual and its other inputs beside its edges, before the first group sync. 8-bit frames
-  take the same shader (two group syncs instead of eight), with 8-bit loads and stores. Filter
-  intra (both bit depths) loads all residuals of a lane at the start instead of one diagonal
-  ahead.
-  For one-edge angles, both bit depths wait for the opposite edge only when it supplies a missing
-  primary edge. Frames without those angles use the original prefetch kernel.
-  The C++ stage-dump comparison compares prediction-record contents across wavefront orders,
-  and still compares every frame MD5.
+  0.8.0-alpha.3.
+- **Intra prediction** is one shader, `intra_pred` (`intra_pred_hbd` above 8 bits), and a step of its
+  wavefront one dispatch. The blocks of a thread group have one size and one kind of prediction, and the
+  group, which is one wave of the console's GPU, executes the code of that kind alone. What all threads
+  of a block would compute comes with its record from `gen_pred_blocks`. On the console the stage takes 0.24
+  to 2.64 ms of a 4K frame, 37 to 60 % less than with the shaders before it
+  ([docs/gpu-av1-decoder.md](docs/gpu-av1-decoder.md), "Intra prediction by one shader for each step").
+  The wavefront's dependencies are those of each angle: a mode that uses one edge waits for the
+  other one only when that supplies a missing one, and exact vertical and horizontal angles are copies.
+  The stage-dump comparison with the C++ decoder leaves out the records of the intra blocks, whose layout
+  is another one, and still compares every frame MD5.
 - **Entropy parsing** packs AC coefficient tokens in scan order and waits only for the
   reference rows whose motion fields or segmentation map the parser reads. On the console,
   the two changes cut mean parse wall time from 32.2 to 26.2 ms on a 4K 10-bit 50 fps stream.
@@ -106,8 +99,8 @@ both ([docs/rust-port.md](docs/rust-port.md), "Console results of step 5").
   in parse, and 646.5 MiB with two frames in parse on three slots, the default at 4K at that time,
   which fits the 1 GiB (it was 916.6 MiB and did not). Since then the buffers of the stages are sized
   for the frames, the mode info grid has four bytes a unit and the mode info pool of a decoder above
-  1920x1088 is half the worst case: 537.6 MiB, and today 362.1 MiB with four frames in parse on four
-  slots, the default at 4K, or 409.7 MiB for a stream that needs larger pools
+  1920x1088 is half the worst case: 537.6 MiB, and today 362.5 MiB with four frames in parse on four
+  slots, the default at 4K, or 410.2 MiB for a stream that needs larger pools
   ([docs/memory.md](docs/memory.md)). With `-lowmem` it is 663.4 MiB and with
   `-lowmem -slots 3` 773.5 MiB (measured). A decoder that
   does not fit is refused instead of losing the D3D12 device, and a destroyed decoder returns
