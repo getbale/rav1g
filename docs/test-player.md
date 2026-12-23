@@ -528,7 +528,7 @@ CPU timers (QueryPerformanceCounter, all in ms per frame):
 | `wait_fb`, `wait_image`, `wait_item` | blocked on the reference frame pool, the output image pool, the GPU work item pool |
 | `fence_wait`, `gpu_latency` | completion thread: time blocked on the frame's fence, and submit-to-fence time |
 | `grain_template` | time to generate the grain templates and write them into the frame's upload buffer (part of `rec_copy`, on the thread that records the frame) |
-| `notify` | time inside the frame-ready callback. With `-progress` this includes its two log writes per frame. |
+| `notify` | time inside the frame-ready callback. Up to `v0.9.0-alpha.10` `-progress` wrote two lines of log in it for every frame, 0.4 to 0.9 ms on the console. |
 | `async_clear` | completion thread: the slot's clear after the frame's fence. 0 since the slot has no wavefront grid any more (0.9.0-alpha.7). |
 
 ### Log lines
@@ -542,7 +542,11 @@ GPUTIME output-buffer wait #3 BLOCKED: pool 4, free 0, held by decoder 3, queued
 GPUTIME output-buffer wait #3 resumed after 41.7 ms
 ```
 
-The number is a running count. "Held by decoder" are buffers rented for frames that are
+The number is a running count. The first eight waits of a task are logged, and later ones
+that take longer than a second (their `BLOCKED` line comes when the second is over); the
+summary counts all of them. A paced run waits at every frame: up to `v0.9.0-alpha.10` it
+logged each wait, which took the thread that records the frames about a millisecond a
+frame. "Held by decoder" are buffers rented for frames that are
 output and still in flight: a frame takes its buffer when its output copy is recorded and
 hands it to the player when its GPU work is done. A frame that is not shown holds none
 (up to package 0.2.8.0 it did, which is how a stream with hidden frames hung; see
@@ -577,6 +581,9 @@ GPUTIME gpu clears, end of the command list       ...                           
 GPUTIME cleared per frame, bytes: cpu decode and tile threads N, cpu completion thread N, gpu N
 GPUTIME blocked, decode thread, all waits         ...                                        NN.N % of wall
 GPUTIME cpu of the process: NN.NNN ms a decoded frame (user .., kernel ..), NN.NNN ms an output frame; N.NN processors busy over N.NN s
+GPUTIME cpu of the process by cycles: NN.NNN ms a decoded frame, NN.NNN of it in the NN threads there are
+GPUTIME cpu of the thread rav1d-worker-2                 5852:   N.NNN ms a decoded frame (by the clock: user .., kernel ..)
+GPUTIME cpu of NN other threads: N.NNN ms a decoded frame
 GPUTIME per OUTPUT frame (1.00 decoded frames each): wall .. ms, gpu busy .. ms, cpu decode thread .. ms, ...
 GPUTIME stage                    frames     mean      p50      p95      max      avg   share
 GPUTIME gpu intra                   290    ...
@@ -597,6 +604,19 @@ a thread that waits for a processor counts in them. The line covers the whole ta
 frames included, but not the creation of the decoder. A task that presents looks for a due frame
 about every millisecond. Up to `v0.9.0-alpha.8` it did so without a pause, which kept one more
 processor busy: 20 ms a frame at 50 frames a second.
+
+The lines behind it say it again **by the cycles the threads ran for** (`QueryProcessCycleTime`,
+`QueryThreadCycleTime`), and for each thread, the busiest first; those under 0.01 ms are one line.
+Compare these: `GetProcessTimes` is made of samples at the interrupts of the clock, and threads that run
+for a fraction of a millisecond at a time fall through them (one film took 25, 28, 29 and 34 ms a frame
+in four runs of two builds). The threads of rav1g are `rav1d-worker-<n>` (the parse), `rav1g-submission`
+(records and submits the frames), `rav1g-completion` (waits for the GPU and hands the frames over),
+`rav1g-pipelines` and `rav1g-pipelines-idle` (create the shaders); those of the player
+`player: decode` (the calls of the decoder), `player: window` (presents, 2.6 to 5 ms a frame on the
+console) and `player: tasks`. A thread without a name is listed under the module its code starts in:
+the reader of the file is `(ucrtbase.dll)`, and the driver and D3D11 have some. A thread that has ended
+when the summary is made, as the completion thread has, is the difference between the two numbers of
+the first line. Wine has no counts of cycles, and there these lines are missing.
 
 The `output images` line counts how the measured records put their frame into the output
 image (`av1_perf_frame::output_path`): written by the last postfilter stage (fused), by film
@@ -2902,7 +2922,8 @@ these streams and so cannot write one:
   with `-lowmem -slots 3`. One md5 task per launch.
 - A clip with film grain and hidden frames, if one is at hand: the grain of a frame shown
   with `show_existing_frame` is the part of this that no clip has exercised here.
-- In the `-gputime` run: no `BLOCKED` line without its `resumed` line, "held by decoder"
+- In the `-gputime` run: no `BLOCKED` line without its `resumed` line (since
+  `v0.9.0-alpha.11` only the first waits and long ones have lines), "held by decoder"
   never above the slots plus one, `frames decoded` and `output` as dav1d counts them, and
   the `show-existing copies` line (their GPU time should be the `copy_plane` and
   `output_copy` time of a shown frame).
