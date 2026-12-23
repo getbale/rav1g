@@ -13,7 +13,8 @@
 //
 // x  bits 0 to 29: the address of the block's first sample in the pool of the frames, in words
 //    30: a chroma plane   31: inter-intra
-// y  bits 0 to 30: the address of its residuals, in units of 8 bytes   31: it has some
+// y  bits 0 to 27: the address of its residuals, in units of 8 bytes   28 to 30: the kind of its prediction (INTRA_*)
+//    31: it has residuals
 // z  bits 0 to 2: the logarithm of its width in units of four samples
 //    3 to 8: units of four samples of the row above that are there   9 to 14: of the left column
 //    15 and up, and all of w: by the kind of prediction
@@ -41,6 +42,17 @@
 #define RECORD_CHROMA (1u << 30)
 #define RECORD_BLEND (1u << 31)
 #define RECORD_CODED (1u << 31)
+#define RECORD_RESIDUAL_BITS 28
+
+// The kinds of prediction: what the shader does for one of them it does not do for another. All blocks of a list are of one
+// kind (crates/rav1g/src/host/blocks.rs, intra_kind()).
+#define INTRA_COPY 0  // V and H without an angle delta, intra block copy
+#define INTRA_DC 1
+#define INTRA_CFL 2  // chroma from luma
+#define INTRA_SMOOTH 3
+#define INTRA_PAETH 4
+#define INTRA_ANGLE 5   // the other directional modes
+#define INTRA_FILTER 6  // filter intra: a thread group for each block, of any size
 
 #define COPY_HORIZONTAL 1
 #define COPY_BLOCK 2
@@ -69,6 +81,7 @@ uint4 intra_record(uint place, uint flags, uint info, uint height_log, int4 plan
   const int x = (int)((place & 0xffff) << 2);
   const int y = (int)((place >> 16) << 2);
 
+  uint kind = mode == 14 ? INTRA_DC : mode == 11 ? INTRA_PAETH : INTRA_COPY;
   uint special = 0;
   uint4 record;
   record.x = ((uint)(plane.y + y * plane.x + (x << sample_log)) >> 2) | (((flags >> 3) & 3) ? RECORD_CHROMA : 0) |
@@ -83,17 +96,21 @@ uint4 intra_record(uint place, uint flags, uint info, uint height_log, int4 plan
     record.w = ((uint)(from >> sample_log) + (uint)(x + (mv >> 20))) | (((uint)(mv >> 19) & 1) << 30) |
                (((uint)(mv >> 3) & 1) << 31);
   } else if (mode == 15) {
+    kind = INTRA_CFL;
     const int units_x = (int)((info & 0xffff) >> 2) - (x >> 1);
     const int units_y = (int)(info >> 18) - (y >> 1);
     special = ((flags >> 22) & 63) | ((uint)clamp(units_x, 1, 15) << 6) | ((uint)clamp(units_y, 1, 15) << 10);
     record.w = (uint)(luma.y + 2 * y * luma.x + ((2 * x) << sample_log)) >> 2;
   } else if (mode == 13) {
+    kind = INTRA_FILTER;
     special = (info & 3) | (((info >> 4) & 7) << 2);
   } else if (mode >= 8 && mode <= 10) {
+    kind = INTRA_SMOOTH;
     special = mode == 8 ? 3 : mode - 8;
   } else if (mode == 1 && ((flags >> 28) & 7) == 3) {
     special = COPY_HORIZONTAL;
   } else if (mode < 8 && !(mode == 0 && ((flags >> 28) & 7) == 3)) {
+    kind = INTRA_ANGLE;
     const uint width = 1u << width_log;
     const uint height = 1u << height_log;
     // Up to 90 degrees dy is 0, from 180 on dx is.
@@ -116,6 +133,7 @@ uint4 intra_record(uint place, uint flags, uint info, uint height_log, int4 plan
     above = uses_above ? min(above, uses_left ? width : width + height) : 0;
     left = uses_left && !left_is_above ? min(left, uses_above ? height : width + height) : 0;
   }
+  record.y |= kind << RECORD_RESIDUAL_BITS;
   record.z = width_log | (above << 3) | (left << 9) | (special << 15);
   return record;
 }

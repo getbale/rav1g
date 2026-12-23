@@ -37,9 +37,9 @@ cbuffer IntraDataCommon : register(b0) {
   uint4 cb_smooth_rows[32];
 };
 
-// The lists of the dispatch, two to a register. x and z: the list's first thread group (bits 0 to 15), the logarithm of
-// the threads of one of its blocks (16 to 19) and its kind (20 to 22). y and w: its first block. A place without a list
-// has 0xffff as the group and the block behind the last one, which is also cb_end.
+// The lists of the dispatch, two to a register, one behind the other in the buffer of the records. x and z: the list's first
+// thread group (bits 0 to 15) and the logarithm of the threads of one of its blocks (16 to 19). y and w: its first block. A
+// place without a list has 0xffff as the group and the block behind the last one, which is also cb_end.
 #define LISTS 16
 cbuffer IntraStep : register(b1) {
   uint4 cb_lists[LISTS / 2];
@@ -50,14 +50,6 @@ ByteAddressBuffer pred_blocks : register(t0);
 ByteAddressBuffer residuals : register(t1);
 ByteAddressBuffer wedge_mask : register(t2);
 RWByteAddressBuffer dst_frame : register(u0);
-
-#define KIND_COPY 0  // V and H without an angle delta, intra block copy
-#define KIND_DC 1
-#define KIND_CFL 2  // chroma from luma
-#define KIND_SMOOTH 3
-#define KIND_PAETH 4
-#define KIND_ANGLE 5  // the other directional modes
-#define KIND_FILTER 6  // filter intra: a thread group for each block, of any size
 
 #define THREADS 64
 
@@ -103,6 +95,8 @@ struct Block {
 // The first sample of a word of the frame, and its last one.
 uint first_sample(uint word) { return word & ((1u << (8 * SAMPLE_BYTES)) - 1); }
 uint last_sample(uint word) { return word >> (32 - 8 * SAMPLE_BYTES); }
+
+uint residual_address(uint4 record) { return (record.y & ((1u << RECORD_RESIDUAL_BITS) - 1)) << 3; }
 
 // The word a sample is in, and the sample out of it.
 uint load_word(uint address) { return dst_frame.Load(address & ~3u); }
@@ -391,16 +385,15 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   const int dy = ((int)angle << 10) >> 21;
   const uint shift_above = (angle >> 22) & 1;
   const uint shift_left = (angle >> 23) & 1;
-  // An edge is upsampled only in blocks of w + h <= 16, and the corner is filtered only in those of 24 and more: a group
-  // has blocks of one size, and never both.
-  const bool small = area_log <= 4;
-
   // The raw edges are pairs of samples, one a thread: first those of the row above, then those of the left column. More
   // threads than pairs go on with the left column. Nothing reads what they make of it, and it has words of its own.
   const uint wi = at & (THREADS - 1);
   const uint first = lane - wi;
   const uint pairs_above = flags & 127;
   const uint pairs = (block.bw + block.bh) >> 1;
+  // An edge is upsampled only in blocks of w + h <= 16 (7.11.2.10), and the corner is filtered only in those of 24 and more
+  // (7.11.2.4): a group has blocks of one size, and never both. (Not a comparison of the group's area_log: see main().)
+  const bool small = pairs <= 8;
   const bool from_left = wi >= pairs_above;
   const uint k = from_left ? wi - pairs_above : wi;
   const uint units = from_left ? block.left : block.above;
@@ -528,6 +521,7 @@ void predict_filter(uint4 record, uint lane) {
   const uint mode = (flags >> 2) & 7;
   const uint quads = columns * rows * 2;  // rows of four samples
   const uint pixel = record.x << 2;
+  const uint residual_at = residual_address(record);
   const uint stride = u24((uint)cb_planes[0].x);
   const uint residual_stride = u24((uint)cb_planes[0].z);
   const bool none = (above | left) == 0;
@@ -552,7 +546,7 @@ void predict_filter(uint4 record, uint lane) {
     residual[r] = 0;
     [branch] if ((record.y & RECORD_CODED) != 0 && quads > r * THREADS) {
       const uint quad = min(lane + r * THREADS, quads - 1);
-      residual[r] = (int2)residuals.Load2((record.y << 3) + ((quad >> width_log) & 31) * residual_stride +
+      residual[r] = (int2)residuals.Load2(residual_at + ((quad >> width_log) & 31) * residual_stride +
                                           (quad & (columns - 1)) * 8);
     }
   }
@@ -629,16 +623,20 @@ void predict_filter(uint4 record, uint lane) {
   const bool in1 = group.x >= (quarter.z & 0xffff);
   const uint2 list = in1 ? quarter.zw : quarter.xy;
   const uint behind_list = in1 ? end2 : quarter.w;
-  const uint area_log = (list.x >> 16) & 15;
-  const uint kind = (list.x >> 20) & 7;
+  const uint area_log = list.x >> 16;
   const uint thread = ((group.x - (list.x & 0xffff)) << 6) + lane;
   const uint number = list.y + (thread >> area_log);
-  [branch] if (kind == KIND_FILTER) {
-    predict_filter(pred_blocks.Load4((list.y + group.x - (list.x & 0xffff)) << 4), lane);
-    return;
-  }
   // The threads behind the last block of a list do the work of that block again, and store nothing.
   const uint4 record = pred_blocks.Load4(min(number, behind_list - 1) << 4);
+  // All threads of a group take the same branches. But the kind has to come from the record, where it is a value of each
+  // thread as far as the compiler can see: of a branch on a value of the whole group, with a comparison of values of the
+  // threads between the comparison and the jump, the console's compiler takes the wrong side (docs/gpu-av1-decoder.md, "A
+  // branch the console's compiler takes the wrong way").
+  const uint kind = (record.y >> RECORD_RESIDUAL_BITS) & 7;
+  [branch] if (kind == INTRA_FILTER) {
+    predict_filter(record, lane);
+    return;
+  }
   const uint at = thread & ((1u << area_log) - 1);
 
   Block block;
@@ -652,23 +650,23 @@ void predict_filter(uint4 record, uint lane) {
   block.bh = (1u << area_log) >> width_log;
   block.y = (at >> width_log) & 63;
   block.x = at & ((1u << width_log) - 1);
-  block.residual = (record.y << 3) + block.y * u24((uint)(chroma ? cb_planes[1].z : cb_planes[0].z)) + block.x * 8;
+  block.residual = residual_address(record) + block.y * u24((uint)(chroma ? cb_planes[1].z : cb_planes[0].z)) + block.x * 8;
   block.coded = (record.y & RECORD_CODED) != 0;
   const uint flags = record.z >> 15;
   const uint address = block.pixel + block.y * u24(block.stride) + block.x * UNIT_BYTES;
 
   uint4 pixels;
   int2 residual;
-  [branch] if (kind == KIND_ANGLE) {
+  [branch] if (kind == INTRA_ANGLE) {
     pixels = predict_angle(block, flags, record.w, lane, at, area_log, residual);
-  } else [branch] if (kind == KIND_PAETH) {
+  } else [branch] if (kind == INTRA_PAETH) {
     pixels = predict_paeth(block, residual);
-  } else [branch] if (kind == KIND_CFL) {
+  } else [branch] if (kind == INTRA_CFL) {
     pixels = predict_cfl(block, flags, record.w << 2, lane, at, area_log, residual);
   } else {
-    [branch] if (kind == KIND_DC) {
+    [branch] if (kind == INTRA_DC) {
       pixels = predict_dc(block, lane, at, residual);
-    } else [branch] if (kind == KIND_SMOOTH) {
+    } else [branch] if (kind == INTRA_SMOOTH) {
       pixels = predict_smooth(block, flags, residual);
     } else {
       pixels = predict_copy(block, flags, record.w, residual);

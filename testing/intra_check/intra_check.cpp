@@ -977,9 +977,9 @@ static RunResult run_main(const Geometry &g, const Frame &f, std::vector<uint8_t
 // The path of the decoder: intra_lean
 // ---------------------------------------------------------------------------
 
-// KIND_* of intra_lean_hbd.hlsl. Filter intra has one list a step, for all sizes.
+// INTRA_* of intra_record.h. Filter intra has one list a step, for all sizes, which is the first.
 enum { LeanCopy, LeanDc, LeanCfl, LeanSmooth, LeanPaeth, LeanAngle, LeanKinds, LeanFilter = LeanKinds };
-enum { LeanFilterList = 9 * LeanKinds, LeanListCount };                           // types.rs
+enum { LeanFilterList, LeanSizeLists, LeanListCount = LeanSizeLists + 9 * LeanKinds };  // types.rs
 
 // blocks.rs: intra_kind()
 static int lean_kind(uint32_t flags) {
@@ -1000,7 +1000,8 @@ static void lean_records(const Geometry &g, const Frame &f, LeanFrame *lean) {
   for (const Block &b : f.blocks) lean->steps = std::max(lean->steps, b.step + 1);
   lean->counts.assign((size_t)lean->steps * LeanListCount, 0);
   const auto list_of = [](const Block &b) {
-    return (size_t)b.step * LeanListCount + (b.bucket == 9 ? LeanFilterList : b.bucket * LeanKinds + lean_kind(b.y));
+    return (size_t)b.step * LeanListCount +
+           (b.bucket == 9 ? LeanFilterList : LeanSizeLists + b.bucket * LeanKinds + lean_kind(b.y));
   };
   for (const Block &b : f.blocks) lean->counts[list_of(b)] += 1 + b.is_uv;
   std::vector<uint32_t> next(lean->counts.size());
@@ -1038,9 +1039,9 @@ struct LeanDispatch {
   int lists = 0;
   uint32_t groups = 0;
 
-  bool add(uint32_t first, uint32_t count, int threads_log2, int kind) {
+  bool add(uint32_t first, uint32_t count, int threads_log2) {
     if (lists == Lists) return false;
-    constants[2 * lists] = groups | threads_log2 << 16 | kind << 20;
+    constants[2 * lists] = groups | threads_log2 << 16;
     constants[2 * lists + 1] = first;
     constants[2 * Lists] = first + count;
     ++lists;
@@ -1053,14 +1054,12 @@ struct LeanDispatch {
       constants[2 * i + 1] = constants[2 * Lists];
     }
   }
-  // The block of a thread and its kind.
-  uint32_t block_of(uint32_t group, uint32_t lane, int *kind) const {
+  // The block of a thread; that of those behind a list's last block is the last one.
+  uint32_t block_of(uint32_t group, uint32_t lane) const {
     int list = lists - 1;
     while (group < (constants[2 * list] & 0xffff)) --list;
     const uint32_t word = constants[2 * list];
-    *kind = word >> 20;
-    const uint32_t number = constants[2 * list + 1] + (((group - (word & 0xffff)) * 64 + lane) >> ((word >> 16) & 15));
-    if (*kind == LeanFilter) return number;  // no thread is behind its last block
+    const uint32_t number = constants[2 * list + 1] + (((group - (word & 0xffff)) * 64 + lane) >> (word >> 16));
     return std::min(number, constants[2 * list + (list + 1 < Lists ? 3 : 2)] - 1);
   }
 };
@@ -1090,8 +1089,8 @@ static RunResult run_lean(const Geometry &g, const Frame &f, std::vector<uint8_t
       // Beside a block without neighbours is what blocks of other tiles write, or nothing of the frame at all.
       uint32_t unused[64][2] = {};
       for (uint32_t lane = 0; lane < 64; ++lane) {
-        int kind = 0;
-        const uint32_t *record = &lean.records[4 * (size_t)dispatch->block_of(group, lane, &kind)];
+        const uint32_t *record = &lean.records[4 * (size_t)dispatch->block_of(group, lane)];
+        const uint32_t kind = (record[1] >> 28) & 7;
         const bool copies_block = kind == LeanCopy && ((record[2] >> 16) & 1);
         const bool alone = kind == LeanAngle ? record[2] >> 31 : ((record[2] >> 3) & 0xfff) == 0 && !copies_block;
         if (!alone) continue;
@@ -1106,10 +1105,9 @@ static RunResult run_lean(const Geometry &g, const Frame &f, std::vector<uint8_t
       run_group(api, group, api->threads, &garbage);
       g_tracker.unused_reads = nullptr;
       if (g_tracker.races_group != races && !races) {
-        int kind = 0;
-        const uint32_t *record = &lean.records[4 * (size_t)dispatch->block_of(group, g_tracker.race_thread, &kind)];
-        printf("  a block of kind %d with the record %08x %08x %08x %08x, first sample at %u, reads the word at %u,\n"
-               "  which a block of the same step writes\n", kind, record[0], record[1], record[2], record[3],
+        const uint32_t *record = &lean.records[4 * (size_t)dispatch->block_of(group, g_tracker.race_thread)];
+        printf("  a block of kind %u with the record %08x %08x %08x %08x, first sample at %u, reads the word at %u,\n"
+               "  which a block of the same step writes\n", (record[1] >> 28) & 7, record[0], record[1], record[2], record[3],
                record[0] << 2, g_tracker.race_address);
       }
     }
@@ -1123,21 +1121,18 @@ static RunResult run_lean(const Geometry &g, const Frame &f, std::vector<uint8_t
   for (int step = 0; step < lean.steps; ++step) {
     const uint32_t *counts = &lean.counts[(size_t)step * LeanListCount];
     LeanDispatch dispatch;
-    // The filter intra blocks are behind the others and begin first.
-    const uint32_t filtered = counts[LeanFilterList];
-    if (filtered) dispatch.add(std::accumulate(counts, counts + LeanFilterList, first), filtered, 6, LeanFilter);
-    if (cov) cov->lean_kinds[LeanFilter] += filtered;
-    for (int list = 0; list < LeanFilterList; ++list) {
+    for (int list = 0; list < LeanListCount; ++list) {
       if (!counts[list]) continue;
-      if (!dispatch.add(first, counts[list], 10 - list / LeanKinds, list % LeanKinds)) {
+      const int at = list - LeanSizeLists;  // by size and kind; a filter intra block has a thread group of any size
+      const int threads_log2 = list == LeanFilterList ? 6 : 10 - at / LeanKinds;
+      if (!dispatch.add(first, counts[list], threads_log2)) {
         run(&dispatch);
-        dispatch.add(first, counts[list], 10 - list / LeanKinds, list % LeanKinds);
+        dispatch.add(first, counts[list], threads_log2);
       }
       first += counts[list];
-      if (cov) cov->lean_kinds[list % LeanKinds] += counts[list];
+      if (cov) cov->lean_kinds[list == LeanFilterList ? LeanFilter : at % LeanKinds] += counts[list];
     }
     if (dispatch.lists) run(&dispatch);
-    first += filtered;
     g_tracker.unit++;  // the UAV barrier
   }
   if (cov) cov->lean_steps += lean.steps;

@@ -28,9 +28,9 @@ use super::tables::{
 };
 use super::types::{
     Av1Core, CasualInter, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked, ComputeShader,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraFilterList, IntraKinds, IntraSizes, IntraTypeCount,
-    ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data,
-    av1_perf_inter_tile, av1_stage_dump_region,
+    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraFilterList, IntraKinds, IntraSizeLists, IntraSizes,
+    IntraTypeCount, ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp,
+    av1_frame_thread_data, av1_perf_inter_tile, av1_stage_dump_region,
 };
 use crate::gpu::{BufferRef, Commands};
 use crate::sys::{
@@ -962,8 +962,8 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             if td.intra_iters >= 0 {
                 commands.bind_read(2, mask_lut.location());
-                // The lists of the wavefront: per iteration a list for each size of a transform block (64x64 down to
-                // 4x4 by area) and each kind of prediction, then the filter intra blocks.
+                // The lists of the wavefront: per iteration the filter intra blocks, then a list for each size of a
+                // transform block (64x64 down to 4x4 by area) and each kind of prediction.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
                 commands.set_pipeline(pipeline(intra_main));
                 // Intra step timing (step_time.rs): a timestamp in front of the first step of a timed frame.
@@ -987,9 +987,9 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         groups += count as c_int;
                     };
                     let mut dispatch = IntraDispatch::new();
-                    let mut add = |(mut first, mut count): (c_int, c_int), threads_log2: u32, kind: c_int| {
+                    let mut add = |(mut first, mut count): (c_int, c_int), threads_log2: u32| {
                         while count != 0 {
-                            let added = dispatch.add(first as u32, count as u32, threads_log2, kind as u32);
+                            let added = dispatch.add(first as u32, count as u32, threads_log2);
                             if added == 0 {
                                 run(&mut dispatch);
                             }
@@ -999,13 +999,14 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     };
                     // The filter intra blocks, a thread group each. They take the longest of all, so they begin first.
                     let filtered = list_range(offsets, base + IntraFilterList as usize);
-                    add(filtered, 6, IntraKinds);
+                    add(filtered, 6);
                     for (size, blocks) in sizes.iter_mut().enumerate() {
                         for kind in 0..IntraKinds {
-                            let list = list_range(offsets, base + size * IntraKinds as usize + kind as usize);
+                            let list = IntraSizeLists + size as c_int * IntraKinds + kind;
+                            let list = list_range(offsets, base + list as usize);
                             *blocks += list.1;
                             // Threads of 4x1 samples: 1024 of them in a 64x64 block down to 4 in a 4x4.
-                            add(list, 10 - size as u32, kind);
+                            add(list, 10 - size as u32);
                         }
                     }
                     if dispatch.groups() != 0 {

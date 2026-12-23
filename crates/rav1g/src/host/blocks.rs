@@ -67,9 +67,9 @@ use super::tables::{
 };
 use super::types::{
     CompoundAvrg, CompoundDiff, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraFilterList, IntraKinds, IntraSizes,
-    IntraTypeCount, ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes, av1_frame_thread_data,
-    av1_perf_inter_tile,
+    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraFilterList, IntraKinds,
+    IntraSizeLists, IntraSizes, IntraTypeCount, ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes,
+    av1_frame_thread_data, av1_perf_inter_tile,
 };
 use crate::sys::{
     AV1_COMMON, AV1_PERF_INTER_CHROMA_2X2, AV1_PERF_INTER_COMP_AVG, AV1_PERF_INTER_COMP_DIFF_UV,
@@ -393,10 +393,12 @@ unsafe fn push_intra(words: *mut c_uint, at: &mut c_int, number: c_int, corners:
 /// units), and the blocks of a size by the kind of their prediction ([`intra_kind`]).
 #[inline(always)]
 const fn intra_list(filter_intra: bool, size: c_int, kind: c_int) -> c_int {
-    IntraBlockOffset + if filter_intra { IntraFilterList } else { (IntraSizes - 1 - size) * IntraKinds + kind }
+    IntraBlockOffset
+        + if filter_intra { IntraFilterList } else { IntraSizeLists + (IntraSizes - 1 - size) * IntraKinds + kind }
 }
 
-/// The kind of an intra prediction by mode (6.10.8) and angle delta, which is a branch of `intra_lean_hbd.hlsl` (`KIND_*`):
+/// The kind of an intra prediction by mode (6.10.8) and angle delta, which is a branch of `intra_lean_hbd.hlsl`
+/// (`INTRA_*` of `intra_record.h`, which finds it again for the block's record):
 /// what the shader does for one kind it does not do for another, and a wave would do everything that one of its lanes
 /// needs. An intra block copy is of the kind [`INTRA_KIND_COPY`] too.
 const fn intra_kind(mode: usize, delta: i32) -> c_int {
