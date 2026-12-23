@@ -37,6 +37,23 @@ cbuffer IntraDataCommon : register(b0) {
   uint4 cb_smooth_rows[32];
 };
 
+#ifdef INTRA_FLOW
+// Experiment: all steps of a frame in one dispatch. Its thread groups take the pieces of work (a thread group's worth each)
+// from a counter, in the order of the steps, and wait for the step before that of the piece themselves.
+// A piece: x: its first block; y: the logarithm of the threads of a block (bits 0 to 3), the kind (4 to 6), which 64 threads of a
+// large block (7 to 10), the number of blocks (11 to 15); z: its step; w: what the counter of the step before is when that
+// step is done. The counters only ever count up: word 0 the pieces that were taken, word 1 + n the finished pieces of step n.
+cbuffer IntraStep : register(b1) {
+  uint cb_pieces;
+  uint cb_first_ticket;
+};
+ByteAddressBuffer pieces : register(t3);
+globallycoherent RWByteAddressBuffer dst_frame : register(u0);
+globallycoherent RWByteAddressBuffer progress : register(u1);
+groupshared uint gs_ticket;
+static uint2 s_wait;
+static int2 s_residual;
+#else
 // The lists of the dispatch, two to a register. x and z: the list's first thread group (bits 0 to 15), the logarithm of
 // the threads of one of its blocks (16 to 19) and its kind (20 to 22). y and w: its first block. A place without a list
 // has 0xffff as the group and the block behind the last one, which is also cb_end.
@@ -45,11 +62,12 @@ cbuffer IntraStep : register(b1) {
   uint4 cb_lists[LISTS / 2];
   uint cb_end;
 };
+RWByteAddressBuffer dst_frame : register(u0);
+#endif
 
 ByteAddressBuffer pred_blocks : register(t0);
 ByteAddressBuffer residuals : register(t1);
 ByteAddressBuffer wedge_mask : register(t2);
-RWByteAddressBuffer dst_frame : register(u0);
 
 #define KIND_COPY 0  // V and H without an angle delta, intra block copy
 #define KIND_DC 1
@@ -110,15 +128,33 @@ uint sample_of(uint word, uint address) { return (word >> ((address & 3) << 3)) 
 
 // The residuals of the thread's four samples. All threads without any read the same word of the buffer for nothing: a
 // branch would put the load behind it and behind the constants its address needs.
-int2 load_residual(Block block) {
+int2 read_residual(Block block) {
   const int2 words = (int2)residuals.Load2(block.coded ? block.residual : 0);
   return block.coded ? words : 0;
+}
+int2 load_residual(Block block) {
+#ifdef INTRA_FLOW
+  return s_residual;
+#else
+  return read_residual(block);
+#endif
 }
 
 // Always 0, which the compiler can't know. A prediction adds it to something it needs before the wave goes on: otherwise a
 // compiler may move a load down to where its value is used first, that of the residuals behind the whole prediction,
 // and the wave waits for the memory once more.
 uint hold(int2 words) { return (uint)((words.x | words.y) & cb_flags.w); }
+
+// Until the step before this one is done: everything that does not depend on it has been asked for before.
+void wait_for_step(uint held) {
+#ifdef INTRA_FLOW
+  [branch] if (s_wait.x != 0) {
+    uint tries = 0;
+    [loop] while (progress.Load((s_wait.x << 2) + held) != s_wait.y && ++tries < (1u << 28)) DeviceMemoryBarrier();
+  }
+  DeviceMemoryBarrier();
+#endif
+}
 
 #ifdef INTRA_8BIT
 typedef uint Unit;  // four samples as they are in the frame
@@ -556,11 +592,20 @@ void predict_filter(uint4 record, uint lane) {
                                           (quad & (columns - 1)) * 8);
     }
   }
+#ifdef INTRA_FLOW
+  const int4 taps0 = cb_filter[mode][lane & 7][0];
+  const int4 taps1 = cb_filter[mode][lane & 7][1];
+  const uint held = hold(taps0.xy | taps1.xy | residual[0] | residual[1] | residual[2] | residual[3]);
+  wait_for_step(held);
+  const uint sample_word = load_word(sample_at);
+  const uint corner_word = load_word(corner_at);
+#else
   const uint sample_word = load_word(sample_at);
   const uint corner_word = load_word(corner_at);
   const int4 taps0 = cb_filter[mode][lane & 7][0];
   const int4 taps1 = cb_filter[mode][lane & 7][1];
   const uint held = hold(taps0.xy | taps1.xy | residual[0] | residual[1] | residual[2] | residual[3]);
+#endif
 
   // The unit in row r and column c of the block is at (FILTER_FIRST_ROW + r) * FILTER_ROW + (c + 1) * FILTER_UNIT, its upper
   // four samples and then the lower ones. The edges are in the units around the block.
@@ -609,34 +654,14 @@ void predict_filter(uint4 record, uint lane) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
-[numthreads(THREADS, 1, 1)] void main(uint3 group
-                                      : SV_GroupID, uint lane
-                                      : SV_GroupIndex) {
-  // The list of the group and the block behind its last one: four halvings of the lists.
-  const bool in8 = group.x >= (cb_lists[4].x & 0xffff);
-  const uint4 lists0 = in8 ? cb_lists[4] : cb_lists[0];
-  const uint4 lists1 = in8 ? cb_lists[5] : cb_lists[1];
-  const uint4 lists2 = in8 ? cb_lists[6] : cb_lists[2];
-  const uint4 lists3 = in8 ? cb_lists[7] : cb_lists[3];
-  const uint end8 = in8 ? cb_end : cb_lists[4].y;
-  const bool in4 = group.x >= (lists2.x & 0xffff);
-  const uint4 half0 = in4 ? lists2 : lists0;
-  const uint4 half1 = in4 ? lists3 : lists1;
-  const uint end4 = in4 ? end8 : lists2.y;
-  const bool in2 = group.x >= (half1.x & 0xffff);
-  const uint4 quarter = in2 ? half1 : half0;
-  const uint end2 = in2 ? end4 : half1.y;
-  const bool in1 = group.x >= (quarter.z & 0xffff);
-  const uint2 list = in1 ? quarter.zw : quarter.xy;
-  const uint behind_list = in1 ? end2 : quarter.w;
-  const uint area_log = (list.x >> 16) & 15;
-  const uint kind = (list.x >> 20) & 7;
-  const uint thread = ((group.x - (list.x & 0xffff)) << 6) + lane;
-  const uint number = list.y + (thread >> area_log);
+// The work of a thread group: blocks of 1 << area_log threads each, from `first` on; those from `behind` on are not its own.
+// thread: of the thread among all threads of those blocks.
+void predict(uint kind, uint first, uint behind_list, uint thread, uint area_log, uint lane) {
   [branch] if (kind == KIND_FILTER) {
-    predict_filter(pred_blocks.Load4((list.y + group.x - (list.x & 0xffff)) << 4), lane);
+    predict_filter(pred_blocks.Load4(first << 4), lane);
     return;
   }
+  const uint number = first + (thread >> area_log);
   // The threads behind the last block of a list do the work of that block again, and store nothing.
   const uint4 record = pred_blocks.Load4(min(number, behind_list - 1) << 4);
   const uint at = thread & ((1u << area_log) - 1);
@@ -657,6 +682,10 @@ void predict_filter(uint4 record, uint lane) {
   const uint flags = record.z >> 15;
   const uint address = block.pixel + block.y * u24(block.stride) + block.x * UNIT_BYTES;
 
+#ifdef INTRA_FLOW
+  s_residual = read_residual(block);
+  wait_for_step(hold(s_residual));
+#endif
   uint4 pixels;
   int2 residual;
   [branch] if (kind == KIND_ANGLE) {
@@ -683,3 +712,55 @@ void predict_filter(uint4 record, uint lane) {
 
   if (number < behind_list) store_unit(address, pixels, residual);
 }
+
+#ifdef INTRA_FLOW
+[numthreads(THREADS, 1, 1)] void main(uint lane
+                                      : SV_GroupIndex) {
+  [loop] for (;;) {
+    [branch] if (lane == 0) {
+      uint taken;
+      progress.InterlockedAdd(0, 1, taken);
+      gs_ticket = taken - cb_first_ticket;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint ticket = WaveReadLaneFirst(gs_ticket);
+    [branch] if (ticket >= cb_pieces) break;
+    const uint4 piece = WaveReadLaneFirst(pieces.Load4(ticket << 4));
+    s_wait = piece.zw;
+    predict((piece.y >> 4) & 7, piece.x, piece.x + ((piece.y >> 11) & 31), (((piece.y >> 7) & 15) << 6) + lane, piece.y & 15,
+            lane);
+    // The samples are there for everybody before the piece counts as finished.
+    DeviceMemoryBarrierWithGroupSync();
+    [branch] if (lane == 0) {
+      uint before;
+      progress.InterlockedAdd(4 + (piece.z << 2), 1, before);
+    }
+  }
+}
+#else
+[numthreads(THREADS, 1, 1)] void main(uint3 group
+                                      : SV_GroupID, uint lane
+                                      : SV_GroupIndex) {
+  // The list of the group and the block behind its last one: four halvings of the lists.
+  const bool in8 = group.x >= (cb_lists[4].x & 0xffff);
+  const uint4 lists0 = in8 ? cb_lists[4] : cb_lists[0];
+  const uint4 lists1 = in8 ? cb_lists[5] : cb_lists[1];
+  const uint4 lists2 = in8 ? cb_lists[6] : cb_lists[2];
+  const uint4 lists3 = in8 ? cb_lists[7] : cb_lists[3];
+  const uint end8 = in8 ? cb_end : cb_lists[4].y;
+  const bool in4 = group.x >= (lists2.x & 0xffff);
+  const uint4 half0 = in4 ? lists2 : lists0;
+  const uint4 half1 = in4 ? lists3 : lists1;
+  const uint end4 = in4 ? end8 : lists2.y;
+  const bool in2 = group.x >= (half1.x & 0xffff);
+  const uint4 quarter = in2 ? half1 : half0;
+  const uint end2 = in2 ? end4 : half1.y;
+  const bool in1 = group.x >= (quarter.z & 0xffff);
+  const uint2 list = in1 ? quarter.zw : quarter.xy;
+  const uint behind_list = in1 ? end2 : quarter.w;
+  const uint area_log = (list.x >> 16) & 15;
+  const uint kind = (list.x >> 20) & 7;
+  const uint piece = group.x - (list.x & 0xffff);
+  predict(kind, list.y + (kind == KIND_FILTER ? piece : 0), behind_list, (piece << 6) + lane, area_log, lane);
+}
+#endif

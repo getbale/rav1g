@@ -121,6 +121,8 @@ pub struct compute_shader_lib {
     pub shader_cdef_filter_v3_sp_tex: ComputeShader,
     pub shader_intra_lean: ComputeShader,
     pub shader_intra_lean_hbd: ComputeShader,
+    pub shader_intra_flow: ComputeShader,
+    pub shader_intra_flow_hbd: ComputeShader,
     pub shader_filmgrain_filter: ComputeShader,
     pub shader_copy_plane: ComputeShader,
     pub shader_copy_plane_10bit10x3: ComputeShader,
@@ -485,6 +487,10 @@ pub struct Av1Core {
     /// The scan orders of the transform sizes (`transform::fill_scans`).
     pub idct_scans: *mut GpuBufferObject,
     pub inter_mask_lut: *mut GpuBufferObject,
+    /// Experiment (intra_flow_hbd.hlsl): the counters of the pieces and of the steps, and what they are at.
+    pub intra_progress: *mut GpuBufferObject,
+    pub intra_ticket: u32,
+    pub intra_done: [u32; 8192],
     pub inter_warp_filter: *mut GpuBufferObject,
     pub mode_info_pool: *mut GpuBufferObject,
     pub idct_coefs: *mut GpuBufferObject,

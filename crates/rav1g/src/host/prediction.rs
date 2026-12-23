@@ -919,8 +919,9 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             commands.set_layout(pipeline_layout(intra_main));
             commands.bind_read(0, blocks.location());
             commands.bind_read(1, residuals.location());
-            commands.bind_write(3, frame_buffers.location());
-            commands.bind_constants(4, constants.location);
+            commands.bind_write(4, frame_buffers.location());
+            commands.bind_write(5, buffer((*dec).intra_progress).location());
+            commands.bind_constants(6, constants.location);
             if have_recon {
                 commands.set_pipeline(pipeline(&raw const (*shaders).reconstruct_block));
                 // A slot has a palette buffer once a frame that allows screen content tools has used it.
@@ -941,7 +942,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         let wi_count = count << (width_log2 + height_log2);
                         // wi_count, pass_offset, width_log2, height_log2, fb_base_offset
                         let inline = [wi_count, offset + first, width_log2, height_log2, fb_base_offset];
-                        commands.set_inline_constants(5, &inline, 0);
+                        commands.set_inline_constants(7, &inline, 0);
                         commands.dispatch(((wi_count + 63) >> 6) as u32, 1, 1);
                         pass.detail.dispatch(
                             AV1_PERF_GPU_RECON,
@@ -965,6 +966,68 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 // The lists of the wavefront: per iteration a list for each size of a transform block (64x64 down to
                 // 4x4 by area) and each kind of prediction, then the filter intra blocks.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
+                let flow = super::step_time::part();
+                if flow != 0 {
+                    let mut pieces: Vec<[u32; 4]> = Vec::new();
+                    for it in 0..=td.intra_iters {
+                        let base = (it * IntraTypeCount) as usize;
+                        let step = it as u32;
+                        let wait = if it == 0 { 0 } else { (*dec).intra_done[it as usize - 1] };
+                        let before = pieces.len();
+                        let mut add = |(first, count): (c_int, c_int), log2: u32, kind: c_int| {
+                            let (first, count) = (first as u32, count as u32);
+                            let word = log2 | (kind as u32) << 4;
+                            if log2 >= 6 {
+                                for block in first..first + count {
+                                    pieces.extend(
+                                        (0..1 << (log2 - 6))
+                                            .map(|part| [block, word | part << 7 | 1 << 11, step, wait]),
+                                    );
+                                }
+                            } else {
+                                let most = 64 >> log2;
+                                pieces.extend(
+                                    (0..count)
+                                        .step_by(most as usize)
+                                        .map(|at| [first + at, word | (count - at).min(most) << 11, step, wait]),
+                                );
+                            }
+                        };
+                        add(list_range(offsets, base + IntraFilterList as usize), 6, IntraKinds);
+                        for size in 0..IntraSizes {
+                            for kind in 0..IntraKinds {
+                                let list = list_range(offsets, base + (size * IntraKinds + kind) as usize);
+                                add(list, 10 - size as u32, kind);
+                            }
+                        }
+                        let added = pieces.len() - before;
+                        assert!(added != 0, "a wavefront iteration has blocks");
+                        let done = &mut (*dec).intra_done[it as usize];
+                        *done = done.wrapping_add(added as u32);
+                    }
+                    let bytes = size_of_val(&pieces[..]);
+                    let table = super::core::alloc_constant_bytes(&mut td.command_buffer, bytes);
+                    std::ptr::copy_nonoverlapping(pieces.as_ptr().cast::<u8>(), table.data, bytes);
+                    let groups = (8 * flow as u32).min(pieces.len() as u32);
+                    let shader = if td.is_hbd != 0 {
+                        &raw const (*lib).shader_intra_flow_hbd
+                    } else {
+                        &raw const (*lib).shader_intra_flow
+                    };
+                    commands.set_pipeline(pipeline(shader));
+                    commands.bind_read(3, table.location);
+                    commands.set_inline_constants(7, &[pieces.len() as u32, (*dec).intra_ticket], 0);
+                    commands.dispatch(groups, 1, 1);
+                    // Every group takes a number behind the last piece before it ends.
+                    (*dec).intra_ticket = (*dec).intra_ticket.wrapping_add(pieces.len() as u32 + groups);
+                    commands.write_barrier2(frame_buffers, buffer((*dec).intra_progress));
+                    td.intra_stats[0] += 1;
+                    td.intra_stats[1] += td.intra_iters + 1;
+                    td.intra_stats[2] += pieces.len() as c_int;
+                    perf_gpu_mark(dec, AV1_PERF_GPU_INTRA);
+                    stage_dump_fb(dec, c"intra", td.frame_buffer, std::ptr::null());
+                    return;
+                }
                 commands.set_pipeline(pipeline(intra_main));
                 // Intra step timing (step_time.rs): a timestamp in front of the first step of a timed frame.
                 let frame_type = (*cm).current_frame.frame_type as c_int;
@@ -981,7 +1044,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     let mut groups = 0;
                     let mut run = |dispatch: &mut IntraDispatch| {
                         let (constants, count) = dispatch.take();
-                        commands.set_inline_constants(5, &constants, 0);
+                        commands.set_inline_constants(7, &constants, 0);
                         commands.dispatch(count, 1, 1);
                         td.intra_stats[0] += 1;
                         groups += count as c_int;

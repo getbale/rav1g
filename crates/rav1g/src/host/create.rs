@@ -491,6 +491,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     let (wedge_mask_bytes, warped_filter_bytes) =
         (super::libaom::WEDGE_MASK_BUF_BYTES, size_of_val(&super::libaom::WARPED_FILTER));
     request!(assign, dec.inter_mask_lut, mem.buffer(wedge_mask_bytes * 2, DeviceOnlyConst, c"inter_mask_lut", -1));
+    request!(assign, dec.intra_progress, mem.buffer(4 * (1 + 8192), DeviceOnly, c"intra_progress", -1));
     request!(assign, dec.idct_scans, mem.buffer(super::transform::SCAN_BYTES, DeviceOnlyConst, c"idct_scans", -1));
     request!(
         assign,
@@ -616,7 +617,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     // 36 KiB together, and for every 64x64 area what a tile takes, which can be as small, and a place in the list of
     // the areas whose residuals are cleared.
     let area_bytes = super::transform::TILE_CONSTANT_BYTES + super::transform::AREA_CONSTANT_BYTES;
-    let constant_bytes = 120 * 1024 + area_bytes * max_tiles as usize;
+    let constant_bytes = (120 + 2048) * 1024 + area_bytes * max_tiles as usize;
     let run_bytes = initial_run_bytes(dec);
     for i in 0..cfg.gpu_pipeline_depth {
         let td = &mut dec.frame_thread_data[i as usize];
