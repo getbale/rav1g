@@ -41,6 +41,7 @@ Exit code: 0 everything as it should be, 1 a check failed, 2 the check could not
 """
 
 import argparse
+import collections
 import os
 import re
 import shutil
@@ -323,9 +324,10 @@ def run_tool(args, cases, problems):
         expected = case['expected']
         if got != expected:
             first = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b), min(len(got), len(expected)))
-            problems.append('%s: %s: %d frames out, %d expected, %d of them are not among those; the first that '
-                            'differs is output frame %d' % (label, name, len(got), len(expected),
-                                                            len([md5 for md5 in got if md5 not in expected]), first))
+            # A picture that is there too often counts as well: the one of an earlier frame, shown again.
+            wrong = sum((collections.Counter(got) - collections.Counter(expected)).values())
+            problems.append('%s: %s: %d frames out, %d expected, at least %d wrong ones; the first that differs is '
+                            'output frame %d' % (label, name, len(got), len(expected), wrong, first))
             continue
         told = re.findall(r'^CONTINUE %s: (decode error .*)$' % re.escape(name), text, re.M)
         no_palette = [line for line in told if NO_PALETTE in line]
