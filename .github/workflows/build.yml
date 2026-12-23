@@ -734,7 +734,7 @@ jobs:
             crates/rav1g/src/host/{compute,frame,shader_pick}.rs testing/shader_cache)
           parser_switches=$(changed "${shared[@]}" crates/rav1g-parse third_party/rav1d \
             tools/rav1g-parse-check tools/rav1g-dec/src/run.rs testing/stage_dump \
-            testing/conformance/{cut_tile_check.py,random_access_check.py,flush_check.py,dump_tasks.txt} crates/rav1g/src/decoder.rs \
+            testing/conformance/{cut_tile_check.py,lost_frames_check.py,random_access_check.py,flush_check.py,dump_tasks.txt} crates/rav1g/src/decoder.rs \
             crates/rav1g/src/host/rav1d_host.rs crates/rav1g/src/host/rav1d_frames.rs \
             crates/rav1g/src/host/blocks.rs crates/rav1g/src/host/completion.rs \
             crates/rav1g/src/host/create.rs crates/rav1g/src/host/frame.rs crates/rav1g/src/host/types.rs \
@@ -1252,6 +1252,23 @@ jobs:
             --streams conformance-streams --out out/cut-tile
           if ($LASTEXITCODE -ne 0) { throw "decode error check with the player's decoder code: exit code $LASTEXITCODE (1: a check failed, 2: the check could not be done)" }
 
+      # Lost frames (testing/conformance/lost_frames_check.py; docs/integration.md, "When a stream is
+      # damaged"): two streams of the set with single OBUs damaged in many places (tile data, a frame header,
+      # the tile groups, the size of an OBU, a sequence header, a metadata OBU). The frames out are exactly
+      # those that do not depend on the damage, each with the md5 of its temporal unit in the whole stream,
+      # and each temporal unit that lost something is one decode error. Through the Rust interface and
+      # through rav1g.h, one frame in parse.
+      - name: Lost frames in damaged streams, rav1g-dec
+        if: ${{ !cancelled() && matrix.suite == 'lifecycle' }}
+        shell: pwsh
+        run: |
+          python testing/conformance/lost_frames_check.py --tool out/rav1g-dec/rav1g-dec.exe `
+            --streams conformance-streams --out out/lost-frames
+          if ($LASTEXITCODE -ne 0) { throw "lost frames check with rav1g-dec: exit code $LASTEXITCODE (1: a check failed, 2: the check could not be done)" }
+          python testing/conformance/lost_frames_check.py --tool out/rav1g-dec/rav1g-dec.exe "--tool-args=-capi" `
+            --streams conformance-streams --out out/lost-frames
+          if ($LASTEXITCODE -ne 0) { throw "lost frames check with rav1g-dec -capi: exit code $LASTEXITCODE (1: a check failed, 2: the check could not be done)" }
+
       # A start in the middle of a stream (AV1 7.6; testing/conformance/random_access_check.py,
       # docs/integration.md): two streams of the set cut at an intra-only refresh point, a
       # show_existing_frame, an inter frame and a key frame, with and without the sequence header put in
@@ -1379,6 +1396,7 @@ jobs:
             out/memory-lines/
             out/player-smoke/
             out/cut-tile/
+            out/lost-frames/
           if-no-files-found: warn
 
   # The semi-planar output (docs/output.md): an output image is one NV12 texture (8-bit frames) or one
@@ -2034,6 +2052,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failed += "two frames in parse through rav1g.h: exit code $LASTEXITCODE" }
           if ($failed.Count) { throw "decode error check with frames in parse: $($failed -join '; ') (1: a check failed, 2: the check could not be done)" }
 
+      # Lost frames with four frames in parse (testing/conformance/lost_frames_check.py --frames-in-parse 4, the
+      # default above 2560x1440): a frame whose parse fails is known to be lost only when others have begun
+      # behind it, and the frames out are the same.
+      - name: Lost frames in damaged streams with frames in parse
+        if: ${{ !cancelled() && matrix.case == 'conformance' }}
+        shell: pwsh
+        run: |
+          python testing/conformance/lost_frames_check.py --tool out/rav1g-dec/rav1g-dec.exe --frames-in-parse 4 `
+            --streams conformance-streams --out out/lost-frames
+          if ($LASTEXITCODE -ne 0) { throw "lost frames check with four frames in parse: exit code $LASTEXITCODE (1: a check failed, 2: the check could not be done)" }
+
       # A start in the middle of a stream with four frames in parse (testing/conformance/random_access_check.py
       # --frames-in-parse 4, the default above 2560x1440): a skipped frame takes no frame context, nothing
       # waits for it, and the frames out are the same.
@@ -2122,6 +2151,7 @@ jobs:
             out/conformance-latefb/
             out/conformance-latefb-frames3/
             out/cut-tile-frames/
+            out/lost-frames/
             out/stage-dumps-frames2/
             out/memory-check-frames2/
           if-no-files-found: warn

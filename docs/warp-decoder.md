@@ -626,6 +626,14 @@ with eight tiles the key frame 11 temporal units behind the damage; for the vect
 key frame, the whole stream appended); no device is lost, and the process ends. No damaged stream is
 in the repository or in an artifact.
 
+`testing/conformance/lost_frames_check.py` damages one OBU at a time in many places of two streams (tile data
+or a frame header cut, no tile group, an OBU larger than the unit, a sequence header or a metadata OBU cut),
+puts the damaged copies behind each other in one stream each and decodes them with `-continue_on_error`. The
+frames out must be exactly those its own reading of the headers says do not depend on the damage, with the md5
+of the whole stream, and with one frame in parse as many decode calls fail as temporal units lost something.
+In CI with one frame in parse (`rust-conformance`, also through `rav1g.h`) and with four (`rust-frames`)
+([integration.md](integration.md), "When a stream is damaged").
+
 ### A start in the middle of a stream
 
 `testing/conformance/random_access_check.py` cuts two streams of the set (the one with a key frame

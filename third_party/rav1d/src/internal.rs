@@ -210,6 +210,8 @@ pub struct Rav1dState {
     /// rav1g: the frame of the last frame header is skipped: its tile groups and redundant frame headers
     /// are dropped until the next frame header, temporal delimiter or sequence header.
     pub(crate) skipping: bool,
+    /// rav1g: the first error of the data in parse (`obu.rs`, `lose`): the data is parsed on behind it.
+    pub(crate) failed: Option<Rav1dError>,
 
     /// rav1g: the bytes of the data that was sent from the start of the OBU in parse to the end, for
     /// the sink (`ParseFrame::data_left`).

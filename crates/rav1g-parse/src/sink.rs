@@ -64,8 +64,8 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use rav1d::include::dav1d::headers::Rav1dSequenceHeader;
 use rav1d::include::dav1d::headers::{Rav1dFrameHeader, Rav1dPixelLayout};
 use rav1d::parse::{
-    ParseBlock, ParseColorCodes, ParseFailure, ParseFrame, ParsePalette, ParseShowExisting, ParseSink, ParseSkip,
-    ParseSlot, ParseSuperblock, ParseTile, ParseTxb,
+    ParseBlock, ParseColorCodes, ParseFailure, ParseFrame, ParseLoss, ParsePalette, ParseShowExisting, ParseSink,
+    ParseSkip, ParseSlot, ParseSuperblock, ParseTile, ParseTxb,
 };
 use rav1g_sys::{
     AV1_COMMON, AV1Decoder, MACROBLOCKD, MB_MODE_INFO, MI_LEFT_EDGE, MiGridEntry, TileInfo, av1_tile_data,
@@ -217,6 +217,10 @@ pub trait SinkHost: Send + Sync {
     /// A frame header whose frame is skipped because it names a reference slot no frame has been
     /// decoded into (`ParseSink::skip`): the host lets go of the slots it would have refreshed.
     fn skip(&self, _skip: &ParseSkip) {}
+
+    /// A part of the data could not be used, and the frames of the reference slots of `slots`, a bit
+    /// each, are lost (`ParseSink::lost`): the host lets go of them.
+    fn lost(&self, _slots: u8, _why: ParseLoss) {}
 
     /// The clock of [`Self::tile_time`], or 0 when nothing is timed.
     fn ticks(&self) -> i64 {
@@ -1521,6 +1525,10 @@ impl<H: SinkHost> ParseSink for Sink<H> {
 
     fn skip(&self, skip: &ParseSkip) {
         self.host.skip(skip);
+    }
+
+    fn lost(&self, slots: u8, why: ParseLoss) {
+        self.host.lost(slots, why);
     }
 
     fn broken(&self) {

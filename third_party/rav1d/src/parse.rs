@@ -23,7 +23,7 @@ use crate::in_range::InRange;
 use crate::internal::Rav1dContext;
 use crate::levels::{Av1Block, BlockSize, TxfmSize, TxfmType};
 use crate::log::Rav1dLogger;
-use crate::obu::rav1d_parse_obus;
+use crate::obu::{rav1d_end_data, rav1d_parse_obus};
 use crate::thread_task::rav1d_context_broken;
 use crate::{rav1d_close, rav1d_flush, rav1d_open};
 pub use crate::error::Rav1dError;
@@ -247,6 +247,51 @@ impl ParseError {
     }
 }
 
+/// What could not be used of the data ([`ParseSink::lost`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ParseLoss {
+    /// The size of an OBU cannot be read or is larger than the data (AV1 5.3.1). What is behind it is lost
+    /// too.
+    Obu,
+    /// A sequence header that cannot be read, or that the sink refused ([`ParseSink::sequence`]). The rest
+    /// of the data is dropped, and the frames up to the next sequence header are skipped
+    /// ([`ParseSkip::no_sequence_header`]).
+    SequenceHeader,
+    /// A frame header that cannot be read, or a frame above [`ParseSettings::frame_size_limit`].
+    FrameHeader,
+    /// A frame whose tile groups are not all there, in order (AV1 6.10.1), or tile groups without a frame
+    /// header.
+    Tiles,
+    /// A frame that names a reference slot whose frame was lost before its header was read, so that its
+    /// own header cannot be read to the end; or that names a frame by an id its slot does not have
+    /// (`frame_refs_short_signaling`, `delta_frame_id_minus_1`; AV1 5.9.2).
+    Reference,
+    /// A frame that was read and could not be decoded: a frame it refers to was lost, or has a size or a
+    /// format it cannot be predicted from (AV1 6.8.4, 6.8.6), its parse failed, or the sink did not take it.
+    Frame,
+    /// The frame of a reference slot cannot be shown (`show_existing_frame`): it was lost, or the sink
+    /// refused it.
+    Shown,
+    /// A metadata OBU that cannot be read. No frame is lost.
+    Metadata,
+}
+
+impl ParseLoss {
+    /// What it means, in a few words.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Obu => "an OBU that is larger than the data, or whose size cannot be read",
+            Self::SequenceHeader => "a sequence header that cannot be read",
+            Self::FrameHeader => "a frame header that cannot be read",
+            Self::Tiles => "tile groups of a frame are missing or out of order",
+            Self::Reference => "a frame names a reference slot whose frame was lost",
+            Self::Frame => "a frame refers to one that was lost, or that it cannot be predicted from",
+            Self::Shown => "the frame of a reference slot that is to be shown was lost",
+            Self::Metadata => "a metadata OBU that cannot be read",
+        }
+    }
+}
+
 /// Where in the frame a [`ParseError`] happened: the tile (its index, row by row) and the position in
 /// 4x4 luma units of the block or superblock the parser was at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -408,8 +453,8 @@ pub struct ParseLrUnit {
 pub trait ParseSink: Send + Sync {
     /// A sequence header was read (the thread that sends the data), before the parser takes it. `new`:
     /// it is the first one or differs from the one before, and the parser forgets its references.
-    /// `Err` refuses it: the parser keeps the state it had and the data fails. `color`: the colour
-    /// description as it is coded.
+    /// `Err` refuses it: it is lost ([`ParseLoss::SequenceHeader`]). `color`: the colour description as it
+    /// is coded.
     fn sequence(
         &self,
         _seq_hdr: &Rav1dSequenceHeader,
@@ -420,7 +465,7 @@ pub trait ParseSink: Send + Sync {
     }
 
     /// A frame header shows the frame of a reference slot (the thread that sends the data, in decode
-    /// order with the `frame_begin` of the frames). `Err` fails the data; the slots stay as they are.
+    /// order with the `frame_begin` of the frames). `Err`: it cannot be shown ([`ParseLoss::Shown`]).
     /// With more than one frame in parse the frame that is shown may still be in parse.
     fn show_existing(&self, _show: &ParseShowExisting<'_>) -> Result<(), ()> {
         Ok(())
@@ -432,6 +477,16 @@ pub trait ParseSink: Send + Sync {
     /// from here on. No frame context is taken and nothing waits for it.
     fn skip(&self, _skip: &ParseSkip) {}
 
+    /// A part of the data could not be used, `why` (the thread that sends the data, in decode order with
+    /// the calls above and `frame_begin`). The reference slots of `slots`, a bit each, are empty in the
+    /// parser from here on: they were to hold the lost frame, or may have been, and a frame that names one
+    /// of them is lost as well. The sink has to empty its own, or the frames behind would be predicted from
+    /// frames the stream has replaced. It comes behind the call whose `Err` lost the frame (`sequence`,
+    /// `show_existing`, `frame_begin`) and, with one frame in parse, behind the `frame_end` of a frame that
+    /// failed. With more, a frame whose parse fails is told by its `frame_end` alone, and the sink has to
+    /// know the slots that hold it for those of a failed frame.
+    fn lost(&self, _slots: u8, _why: ParseLoss) {}
+
     /// The clock of [`Self::tile_time`], or 0 when nothing is timed.
     fn ticks(&self) -> i64 {
         0
@@ -442,7 +497,8 @@ pub trait ParseSink: Send + Sync {
     fn tile_time(&self, _frame: usize, _start: i64) {}
 
     /// The parse of a frame starts (the thread that sends the data, frames in decode order). The
-    /// number returned comes back with every call of the frame. `Err` fails the frame.
+    /// number returned comes back with every call of the frame. `Err`: the frame is lost
+    /// ([`ParseLoss::Frame`]).
     fn frame_begin(&self, frame: &ParseFrame<'_>) -> Result<usize, ()>;
 
     /// The parse of a tile starts. Returns the number the tile's `block`, `txb`, `palette` and
@@ -586,15 +642,18 @@ impl Parser {
         })
     }
 
-    /// Parses the frames in `data` (a temporal unit, or any run of whole OBUs). Returns when they are
-    /// parsed when one frame is parsed at a time; with more, frames may still be in parse
-    /// ([`Self::wait`]), and the error returned is one of the data: a header that cannot be read, a
-    /// frame the sink did not take, a frame whose references failed. A frame that names a reference
-    /// slot no frame has been decoded into is no error: it is skipped ([`ParseSink::skip`]).
+    /// Parses the frames in `data`: a temporal unit, or several. Returns when they are parsed when one
+    /// frame is parsed at a time; with more, frames may still be in parse ([`Self::wait`]).
     ///
-    /// After an error nothing of the data is left with the parser: the rest of it is dropped, with a
-    /// frame whose tiles were being collected, as the decoder of upstream's tools drops it. The next
-    /// call starts with its own data.
+    /// The error returned is the first one of the data. What is lost with it is told to the sink
+    /// ([`ParseSink::lost`]), and the data behind it is parsed on: of a unit with several frames only the
+    /// damaged ones are missing, and those that refer to them. With more than one frame in parse, a frame
+    /// whose parse fails is no error of this call (the sink knows it from `frame_end`). A frame that names
+    /// a reference slot no frame has been decoded into is no error either: it is skipped
+    /// ([`ParseSink::skip`]).
+    ///
+    /// Nothing of the data stays with the parser: a frame whose tile groups are not all there at the end of
+    /// the data is lost.
     pub fn send(&self, data: &[u8]) -> Result<(), Rav1dError> {
         if self.broken() {
             return Err(Rav1dError::InvalidArgument);
@@ -605,23 +664,18 @@ impl Parser {
         while !data.is_empty() {
             // Where this OBU starts, for the sink.
             state.data_left = data.len();
-            let parsed = rav1d_parse_obus(&self.c, state, &data, &props);
+            let len = rav1d_parse_obus(&self.c, state, &data, &props);
             // The pictures are handles without samples here, and the sink is told how each frame ended:
             // upstream's next picture and the error of an earlier frame that comes in its place are dropped.
             state.out = Default::default();
             state.cached_error = None;
-            match parsed {
-                Ok(len) => data.slice_in_place(len..),
-                Err(error) => {
-                    state.frame_hdr = None;
-                    state.tiles.clear();
-                    state.n_tiles = 0;
-                    state.skipping = false;
-                    return Err(error);
-                }
+            if self.broken() {
+                return Err(Rav1dError::InvalidArgument);
             }
+            let Some(len) = len else { break };
+            data.slice_in_place(len..);
         }
-        Ok(())
+        rav1d_end_data(&self.c, state)
     }
 
     /// Waits until no frame is in parse: every frame that has begun has ended at the sink. The state

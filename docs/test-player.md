@@ -1322,10 +1322,11 @@ What was measured with the two parsers on the console is in
 and 45 to 49 with two frames in parse and the pools.
 
 - A damaged stream ([phase2-rav1d.md](phase2-rav1d.md), "A damaged stream"): the call for the
-  damaged frame fails with `Failed to decode tile data: the parse of the frame ended with an error`,
-  and a later frame that refers to it fails with `The temporal unit could not be parsed
-  (InvalidArgument): ...`; with `-continue_on_error` each is one counted error. Decoding is right
-  again from the first frame whose references are whole, at the latest the next key frame.
+  damaged frame fails with `Failed to decode tile data: ...` and its reason, or with `The temporal unit
+  could not be parsed: ...` when a header or an OBU of it cannot be read, and so does the call of a later
+  frame that refers to it; with `-continue_on_error` each is one counted error. Every frame that comes out
+  is right, and all are again from the first frame whose references are whole, at the latest the next key
+  frame.
 - `-t <n>` is the number of threads for the tiles of a frame and for the frames in parse
   ([Frames in parse](#frames-in-parse--parseframes)).
 

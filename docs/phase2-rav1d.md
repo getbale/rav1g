@@ -850,7 +850,9 @@ both. (It has: the default is rav1d now, and the table below is the state of ste
 Only 4:2:0 and monochrome sequences are taken with rav1d (the sink and the shaders are for those); the
 entropy decoder reads other layouts and the stages then decode them wrongly.
 
-**A damaged stream.** The two parsers do not do the same, and step 3 keeps rav1d's rule:
+**A damaged stream.** (Since 2026-12-22 the rule covers every kind of damage: ["Lost
+frames"](#lost-frames-2026-12-22) at the end of this section. This is what step 3 did.) The two parsers
+do not do the same, and step 3 keeps rav1d's rule:
 
 - The frame whose parse fails returns its slot and its buffers and is not submitted, and the decode
   call returns the error (`Corrupt frame`, "Failed to decode tile data: the parse of the frame ended
@@ -893,6 +895,37 @@ is a failed frame in rav1d's bookkeeping as well.
 A panic in rav1d (a bug, not a damaged stream) is caught at the decode call when the parse runs on its
 thread: the call returns an error and the decoder decodes nothing more. With more than one parser
 thread a panic on a worker thread is not caught yet (step 4).
+
+<a id="lost-frames-2026-12-22"></a>**Lost frames** (2026-12-22). The rule is: a frame comes out right or
+not at all. Up to then it held only for a frame whose parse failed. A frame that was lost in any other way
+(its header or an OBU of it could not be read, a tile group was missing, a reference of it was lost, the
+host had no buffer for it) left its reference slots as they were, with the frames that it was to replace, and
+the frames that followed were predicted from those: wrong pictures without an error. With one frame in parse
+it also took the rest of its temporal unit with it, whose slots stayed as they were too. Now:
+
+- Wherever a frame is lost, the slots it was to refresh are empty from there on, in rav1d (`lose` of
+  `obu.rs`) and in the host (`SinkHost::lost`). When its header could not be read those are all eight: it may
+  have been a frame for any of them. The specification has no words for it, since such a stream does not
+  conform; it is what 7.20 and 5.9.2 do with frames that never came (`RefValid` 0 for a slot whose
+  `ref_order_hint` does not fit).
+- A frame that names an empty slot is lost too, and so on; a `show_existing_frame` of one shows nothing and,
+  when the lost frame was a key frame or may have been, empties every slot (7.21).
+- What is behind a damaged OBU in the same call is decoded, with one frame in parse as with several, unless
+  it cannot be found (the size of an OBU) or read (behind a sequence header that is lost, nothing is decoded
+  up to the next one). The call returns the first error.
+- A frame without all its tile groups is lost where the next frame begins, and at the end of the call: a
+  call is a temporal unit. A metadata OBU that cannot be read is an error of the call and loses no frame.
+
+What cannot be seen is not covered: tile data that is damaged and still parses, a frame whose OBU is not
+there at all or has another type, and a damaged frame header that reads as a right one.
+
+Two tests hold it. `crates/rav1g-parse/tests/lost_frames.rs` makes small streams of random frames, damages
+them in every one of these ways and compares what the parser and the slots of the sink do with a model of the
+rule, with one and several threads and frames in parse. On the parser and the host's slots before the change,
+18 % of the frames that were decoded from these 1,600 streams were predicted from other frames than in the
+whole stream (10,798 of 58,212 with one frame in parse, 10,189 of 58,658 with several).
+`testing/conformance/lost_frames_check.py` does it with two streams of the conformance set and the whole
+decoder: the frames out are exactly those that do not depend on the damage, with the md5 of the whole stream.
 
 **Gates** (CI run 43447155433 on `a2fb4be`, all 17 jobs green; WARP):
 
@@ -2033,7 +2066,8 @@ frame in parse needs, the second waits for the first: any number of frames in pa
 number of slots.
 
 *Errors.* With one frame in parse nothing changed ([A damaged stream](#step-3-2026-11-13)). With
-more:
+more (since 2026-12-22 as with one, ["Lost frames"](#lost-frames-2026-12-22); only where the error of a
+failed parse comes back is still another):
 
 - A frame whose parse fails returns its slot and is not submitted, and its frame description gets a
   mark. **A frame that references a failed frame fails**: an entry is recorded only if its own parse
@@ -2043,10 +2077,10 @@ more:
 - The slots a failed frame refreshed hold a failed frame, which counts as an empty slot. A frame that
   names such a slot when it begins fails at once and leaves its own slots empty too; that is what
   becomes of them when the reference fails only later, so what a stream decodes to does not depend on
-  which happened first. (With one frame in parse a frame that is refused leaves its slots as they
-  were.) A `show_existing_frame` of a failed frame is not shown.
+  which happened first. (With one frame in parse a frame that is refused left its slots as they were
+  until 2026-12-22.) A `show_existing_frame` of a failed frame is not shown.
 - The frames of a temporal unit behind a frame whose parse fails are parsed too (the failure is not
-  known when they begin); with one frame in parse the rest of the unit is dropped.
+  known when they begin); with one frame in parse the rest of the unit was dropped until 2026-12-22.
 - **Where the error comes back.** A decode call returns its own error (a header that cannot be read,
   a frame whose references failed, a sequence that needs another decoder), or else the oldest
   error of a frame of an earlier call, one a call; the drain returns what is left, one a call

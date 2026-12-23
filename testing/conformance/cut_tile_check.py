@@ -12,12 +12,13 @@ library (rav1g-dec -playersmoke), all tasks in one process each:
 - the stream decoded behind it in the same process has every frame right;
 - with -continue_on_error the same decoder is given the temporal units behind the damaged one: it
   must not hang or lose the device, the frames before the damage and the frames from the next key
-  frame on must be those of the reference (the frames in between may be wrong or missing);
+  frame on must be those of the reference;
 - no task loses the D3D12 device.
 
 The parser of the decoder is the parse pass of rav1d (docs/phase2-rav1d.md, "A damaged stream"). Its
 words for both errors are "Failed to decode tile data"; a frame that fails leaves its reference slots
-empty, so the frames that name them fail as well, each with a decode error of its own. (The entropy
+empty, so the frames that name them fail as well, each with a decode error of its own. Which frames those
+are, and the other ways a stream can be damaged, is lost_frames_check.py's to check. (The entropy
 decoder of libaom, which was the other parser until step 6 of that document, had words of its own for
 a tile whose size does not fit; the cases still name them, and they are not looked for.)
 

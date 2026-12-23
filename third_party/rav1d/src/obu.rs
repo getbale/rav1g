@@ -9,13 +9,14 @@ use crate::c_arc::CArc;
 use crate::decode::rav1d_submit_frame;
 use crate::env::get_poc_diff;
 use crate::error::{Rav1dError, Rav1dResult};
+use crate::extensions::OptionError as _;
 use crate::getbits::GetBits;
 use crate::include::common::intops::{clip_u8, ulog2};
 use crate::include::dav1d::common::Rav1dDataProps;
 use crate::include::dav1d::data::Rav1dData;
 use crate::include::dav1d::dav1d::Rav1dDecodeFrameType;
 use crate::include::dav1d::headers::{
-    DRav1d, Dav1dSequenceHeader, Rav1dAdaptiveBoolean, Rav1dChromaSamplePosition,
+    DRav1d, Dav1dFrameHeader, Dav1dSequenceHeader, Rav1dAdaptiveBoolean, Rav1dChromaSamplePosition,
     Rav1dColorPrimaries, Rav1dColorRange, Rav1dContentLightLevel, Rav1dFilmGrainData,
     Rav1dFilterMode, Rav1dFrameHeader, Rav1dFrameHeaderCdef, Rav1dFrameHeaderDelta,
     Rav1dFrameHeaderDeltaLF, Rav1dFrameHeaderDeltaQ, Rav1dFrameHeaderFilmGrain,
@@ -33,7 +34,7 @@ use crate::include::dav1d::headers::{
 use crate::internal::{Rav1dContext, Rav1dState, Rav1dTileGroup, Rav1dTileGroupHeader};
 use crate::levels::ObuMetaType;
 use crate::log::Rav1dLog as _;
-use crate::parse::{ParseColorCodes, ParseHdrMetadata, ParseShowExisting, ParseSkip};
+use crate::parse::{ParseColorCodes, ParseHdrMetadata, ParseLoss, ParseShowExisting, ParseSkip};
 use crate::picture::{rav1d_picture_copy_props, PictureFlags};
 use crate::thread_task::FRAME_ERROR;
 
@@ -1985,16 +1986,30 @@ fn parse_frame_hdr(
         if frame_ref_short_signaling != 0 && state.ref_valid != 0xff {
             return Ok(FrameHdr::Skip(skip));
         }
-        refidx = parse_refidx(
+        let Ok(slots) = parse_refidx(
             state,
             seqhdr,
             frame_ref_short_signaling,
             frame_offset,
             frame_id,
             gb,
-        )?;
+        ) else {
+            return Ok(FrameHdr::Lost {
+                refresh_frame_flags,
+            });
+        };
+        refidx = slots;
         if refidx.iter().any(|&slot| state.ref_valid & 1 << slot == 0) {
             return Ok(FrameHdr::Skip(skip));
+        }
+        // rav1g: the header of a frame that was lost before it was read is not known either.
+        if refidx
+            .iter()
+            .any(|&slot| state.refs[slot as usize].p.p.frame_hdr.is_none())
+        {
+            return Ok(FrameHdr::Lost {
+                refresh_frame_flags,
+            });
         }
         let use_ref = error_resilient_mode == 0 && frame_size_override;
         size = parse_frame_size(
@@ -2148,11 +2163,14 @@ fn parse_frame_hdr(
     }))
 }
 
-/// rav1g: what [`parse_frame_hdr`] read: a frame header, or the start of one whose frame is skipped
-/// because it names a reference slot no frame has been decoded into.
+/// rav1g: what [`parse_frame_hdr`] read: a frame header, or the start of one whose frame is not decoded.
 enum FrameHdr {
     Read(Rav1dFrameHeader),
+    /// It names a reference slot no frame has been decoded into: the frame is skipped.
     Skip(ParseSkip),
+    /// It names a slot whose frame was lost before its header was read, or that has another frame than
+    /// the header says (`frame_id`): the frame is lost too.
+    Lost { refresh_frame_flags: u8 },
 }
 
 fn parse_tile_hdr(tiling: &Rav1dFrameHeaderTiling, gb: &mut GetBits) -> Rav1dTileGroupHeader {
@@ -2182,19 +2200,142 @@ fn parse_tile_hdr(tiling: &Rav1dFrameHeaderTiling, gb: &mut GetBits) -> Rav1dTil
 /// decoder shows the frames whose references it has, 7.6.3), and the rest of its OBUs is dropped. It
 /// takes no frame context and no frame waits for it.
 fn skip_unreferenced(c: &Rav1dContext, state: &mut Rav1dState, skip: &ParseSkip) {
-    for i in 0..8 {
-        if skip.refresh_frame_flags & (1 << i) != 0 {
-            let _ = mem::take(&mut state.refs[i].p);
-            let _ = mem::take(&mut state.refs[i].segmap);
-            let _ = mem::take(&mut state.refs[i].refmvs);
-            let _ = mem::take(&mut state.cdf[i]);
-        }
-    }
+    empty_slots(state, skip.refresh_frame_flags);
     state.ref_valid &= !skip.refresh_frame_flags;
     state.tiles.clear();
     state.n_tiles = 0;
     state.skipping = true;
     c.sink.skip(skip);
+}
+
+/// rav1g: the reference slots of `slots`, a bit each, hold no frame from here on.
+fn empty_slots(state: &mut Rav1dState, slots: u8) {
+    for i in (0..8).filter(|i| slots & 1 << i != 0) {
+        let _ = mem::take(&mut state.refs[i].p);
+        let _ = mem::take(&mut state.refs[i].segmap);
+        let _ = mem::take(&mut state.refs[i].refmvs);
+        let _ = mem::take(&mut state.cdf[i]);
+    }
+}
+
+/// rav1g: an OBU that cannot be used, and what is lost with it ([`lose`]).
+struct Loss {
+    error: Rav1dError,
+    why: ParseLoss,
+    /// The reference slots the lost frame was to refresh, a bit each.
+    slots: u8,
+    /// The header of the lost frame, when it was read.
+    frame_hdr: Option<Arc<DRav1d<Rav1dFrameHeader, Dav1dFrameHeader>>>,
+}
+
+impl Loss {
+    /// Nothing is known of the lost frame: it may have been one for any slot.
+    fn unknown(error: Rav1dError, why: ParseLoss) -> Self {
+        Self {
+            error,
+            why,
+            slots: 0xff,
+            frame_hdr: None,
+        }
+    }
+
+    /// The frame of a header that was read.
+    fn frame(
+        error: Rav1dError,
+        why: ParseLoss,
+        frame_hdr: Arc<DRav1d<Rav1dFrameHeader, Dav1dFrameHeader>>,
+    ) -> Self {
+        Self {
+            error,
+            why,
+            slots: frame_hdr.refresh_frame_flags,
+            frame_hdr: Some(frame_hdr),
+        }
+    }
+
+    /// The frame of the slot `shown` cannot be shown. A key frame would have been the frame of every
+    /// slot from here on (AV1 7.21), and a frame whose header was not read may have been one.
+    fn shown(state: &Rav1dState, shown: u8) -> Self {
+        let frame_hdr = state.refs[shown as usize].p.p.frame_hdr.clone();
+        let key = frame_hdr
+            .as_ref()
+            .is_none_or(|frame_hdr| frame_hdr.frame_type == Rav1dFrameType::Key);
+        Self {
+            error: Rav1dError::InvalidArgument,
+            why: ParseLoss::Shown,
+            slots: if key { 0xff } else { 0 },
+            frame_hdr,
+        }
+    }
+
+    /// A metadata OBU: no frame is lost.
+    fn metadata(error: Rav1dError) -> Self {
+        Self {
+            error,
+            why: ParseLoss::Metadata,
+            slots: 0,
+            frame_hdr: None,
+        }
+    }
+}
+
+/// rav1g: a frame is lost, or may be: an OBU cannot be used, the frame cannot be decoded, or a part of it
+/// is missing. The reference slots it was to refresh are empty from here on, as after a frame whose parse
+/// fails. Left as they were, they would hold frames that are no longer the ones the stream means, and the
+/// frames that refer to them would be decoded from those without an error. They stay valid (RefValid is
+/// about frames that were never there, [`skip_unreferenced`]): a frame that names one of them is lost as
+/// well. The header of the lost frame stays with them when it is known, for the frames whose references
+/// follow from the order hints of all slots (7.8). The sink is told, for its own slots.
+fn lose(c: &Rav1dContext, state: &mut Rav1dState, loss: Loss) {
+    let Loss {
+        error,
+        why,
+        slots,
+        frame_hdr,
+    } = loss;
+    empty_slots(state, slots);
+    if let Some(frame_hdr) = frame_hdr {
+        state.ref_valid |= slots;
+        for i in (0..8).filter(|i| slots & 1 << i != 0) {
+            state.refs[i].p.p.frame_hdr = Some(frame_hdr.clone());
+            state.refs[i].p.p.seq_hdr = state.seq_hdr.clone();
+        }
+    }
+    if why == ParseLoss::SequenceHeader {
+        // The frames up to the next sequence header are skipped: they may be of another sequence than
+        // the one before.
+        state.seq_hdr = None;
+        state.ref_valid = 0;
+        state.content_light = None;
+        state.mastering_display = None;
+    }
+    if why != ParseLoss::Metadata {
+        state.frame_hdr = None;
+        state.tiles.clear();
+        state.n_tiles = 0;
+        // The rest of the frame, if it has more, is dropped like that of a skipped frame. A frame that
+        // failed when it was submitted, or was to be shown, has no more.
+        state.skipping = !matches!(why, ParseLoss::Frame | ParseLoss::Shown);
+    }
+    state.failed.get_or_insert(error);
+    c.sink.lost(slots, why);
+}
+
+/// rav1g: no more tile groups come for the frame whose header was read last. If it does not have them all
+/// (it would have been submitted with the last one), it is lost.
+fn lose_unfinished_frame(c: &Rav1dContext, state: &mut Rav1dState) {
+    if let Some(frame_hdr) = state.frame_hdr.take() {
+        let loss = Loss::frame(Rav1dError::InvalidArgument, ParseLoss::Tiles, frame_hdr);
+        lose(c, state, loss);
+    }
+}
+
+/// rav1g: the end of the data of a call, which is the end of a temporal unit ([`crate::parse::Parser::send`]).
+/// Returns the first error of the data.
+pub(crate) fn rav1d_end_data(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
+    lose_unfinished_frame(c, state);
+    state.skipping = false;
+    state.failed.take().err_or(())
 }
 
 fn parse_obus(
@@ -2203,7 +2344,7 @@ fn parse_obus(
     r#in: &CArc<[u8]>,
     props: &Rav1dDataProps,
     gb: &mut GetBits,
-) -> Rav1dResult<()> {
+) -> Result<(), Loss> {
     fn skip(state: &mut Rav1dState) {
         // update refs with only the headers in case we skip the frame
         for i in 0..8 {
@@ -2218,10 +2359,14 @@ fn parse_obus(
         state.n_tiles = 0;
     }
 
+    // rav1g: every error of this function says what is lost with it. An OBU whose size cannot be read,
+    // or that says it is larger than the data:
+    let unknown_obu = || Loss::unknown(Rav1dError::InvalidArgument, ParseLoss::Obu);
+
     // obu header
     let obu_forbidden_bit = gb.get_bit();
     if c.strict_std_compliance && obu_forbidden_bit {
-        return Err(Rav1dError::InvalidArgument);
+        return Err(unknown_obu());
     }
     let raw_type = gb.get_bits(4);
     let r#type = Rav1dObuType::from_repr(raw_type as usize);
@@ -2240,11 +2385,10 @@ fn parse_obus(
     // obu length field
     if has_length_field {
         let len = gb.get_uleb128() as usize;
-        gb.set_remaining_len(len)
-            .ok_or(Rav1dError::InvalidArgument)?;
+        gb.set_remaining_len(len).ok_or_else(unknown_obu)?;
     }
     if gb.has_error() != 0 {
-        return Err(Rav1dError::InvalidArgument);
+        return Err(unknown_obu());
     }
 
     // We must have read a whole number of bytes at this point
@@ -2311,16 +2455,26 @@ fn parse_obus(
         Ok(())
     }
 
+    /// rav1g: a tile group that cannot be used loses its frame: the one in collection or, when there is
+    /// none, one whose header is missing.
+    fn lost_tile_group(state: &Rav1dState, error: Rav1dError) -> Loss {
+        match &state.frame_hdr {
+            Some(frame_hdr) => Loss::frame(error, ParseLoss::Tiles, frame_hdr.clone()),
+            None => Loss::unknown(error, ParseLoss::Tiles),
+        }
+    }
+
     match r#type {
         Some(Rav1dObuType::SeqHdr) => {
-            state.skipping = false;
+            let lost = |error| Loss::unknown(error, ParseLoss::SequenceHeader);
             let mut color_codes = ParseColorCodes::default();
             let seq_hdr = parse_seq_hdr(gb, c.strict_std_compliance, &mut color_codes)
                 .inspect_err(|_| {
                     writeln!(c.logger, "Error parsing sequence header");
-                })?;
+                })
+                .map_err(lost)?;
             if gb.has_error() != 0 {
-                return Err(Rav1dError::InvalidArgument);
+                return Err(lost(Rav1dError::InvalidArgument));
             }
 
             // rav1g: the sink sees the sequence before the parser takes it, and can refuse it.
@@ -2328,9 +2482,15 @@ fn parse_obus(
                 .seq_hdr
                 .as_ref()
                 .is_none_or(|old| !seq_hdr.eq_without_operating_parameter_info(old));
+            if new {
+                // A sequence header that is the same again may stand anywhere, also between the tile
+                // groups of a frame (AV1 7.5). A new one begins a coded video sequence.
+                lose_unfinished_frame(c, state);
+                state.skipping = false;
+            }
             c.sink
                 .sequence(&seq_hdr, color_codes, new)
-                .map_err(|()| Rav1dError::InvalidArgument)?;
+                .map_err(|()| lost(Rav1dError::InvalidArgument))?;
 
             let operating_point = c.operating_point.load(Ordering::Relaxed);
             let op_idx = if operating_point < seq_hdr.num_operating_points {
@@ -2386,7 +2546,7 @@ fn parse_obus(
         // rav1g: the redundant copies of a skipped frame's header are dropped with its tile groups.
         Some(Rav1dObuType::RedundantFrameHdr) if state.frame_hdr.is_some() || state.skipping => {}
         Some(Rav1dObuType::RedundantFrameHdr | Rav1dObuType::Frame | Rav1dObuType::FrameHdr) => {
-            state.frame_hdr = None;
+            lose_unfinished_frame(c, state);
             state.skipping = false;
             // TODO(kkysen) C originally re-used this allocation,
             // but it was also pooling, which we've dropped for now.
@@ -2409,13 +2569,28 @@ fn parse_obus(
                 );
                 return Ok(());
             };
-            let frame_hdr = match parse_frame_hdr(c, state, seq_hdr, temporal_id, spatial_id, gb)
-                .inspect_err(|_| writeln!(c.logger, "Error parsing frame header"))?
-            {
+            let lost = |error| Loss::unknown(error, ParseLoss::FrameHeader);
+            let frame_hdr = parse_frame_hdr(c, state, seq_hdr, temporal_id, spatial_id, gb)
+                .inspect_err(|_| writeln!(c.logger, "Error parsing frame header"))
+                .map_err(lost)?;
+            // rav1g: nothing that was read of a header says anything when it ends early: the bits
+            // behind the end of the data are zeros.
+            if gb.has_error() != 0 {
+                return Err(lost(Rav1dError::InvalidArgument));
+            }
+            let frame_hdr = match frame_hdr {
                 FrameHdr::Read(frame_hdr) => frame_hdr,
                 FrameHdr::Skip(skip) => {
                     skip_unreferenced(c, state, &skip);
                     return Ok(());
+                }
+                FrameHdr::Lost {
+                    refresh_frame_flags,
+                } => {
+                    return Err(Loss {
+                        slots: refresh_frame_flags,
+                        ..Loss::unknown(Rav1dError::InvalidArgument, ParseLoss::Reference)
+                    });
                 }
             };
 
@@ -2424,7 +2599,7 @@ fn parse_obus(
             if r#type != Some(Rav1dObuType::Frame) {
                 // This is actually a frame header OBU,
                 // so read the trailing bit and check for overrun.
-                check_trailing_bits(gb, c.strict_std_compliance)?;
+                check_trailing_bits(gb, c.strict_std_compliance).map_err(lost)?;
             }
 
             if c.frame_size_limit != 0
@@ -2436,13 +2611,17 @@ fn parse_obus(
                     "Frame size {}x{} exceeds limit {}",
                     frame_hdr.size.width[1], frame_hdr.size.height, c.frame_size_limit,
                 );
-                return Err(Rav1dError::OutOfRange);
+                return Err(Loss::frame(
+                    Rav1dError::OutOfRange,
+                    ParseLoss::FrameHeader,
+                    Arc::new(DRav1d::from_rav1d(frame_hdr)),
+                ));
             }
 
             if r#type == Some(Rav1dObuType::Frame) {
                 // OBU_FRAMEs shouldn't be signaled with `show_existing_frame`.
                 if frame_hdr.show_existing_frame != 0 {
-                    return Err(Rav1dError::InvalidArgument);
+                    return Err(lost(Rav1dError::InvalidArgument));
                 }
             }
 
@@ -2453,13 +2632,15 @@ fn parse_obus(
                 // There's no trailing bit at the end to skip,
                 // but we do need to align to the next byte.
                 gb.bytealign();
-                parse_tile_grp(state, r#in, props, gb)?;
+                parse_tile_grp(state, r#in, props, gb)
+                    .map_err(|error| lost_tile_group(state, error))?;
             }
         }
         // rav1g: the tile groups of a skipped frame.
         Some(Rav1dObuType::TileGrp) if state.skipping => {}
         Some(Rav1dObuType::TileGrp) => {
-            parse_tile_grp(state, r#in, props, gb)?;
+            parse_tile_grp(state, r#in, props, gb)
+                .map_err(|error| lost_tile_group(state, error))?;
         }
         Some(Rav1dObuType::Metadata) => {
             let debug = Debug::new(false, "OBU", &gb);
@@ -2467,7 +2648,7 @@ fn parse_obus(
             // obu metadata type field
             let meta_type = gb.get_uleb128();
             if gb.has_error() != 0 {
-                return Err(Rav1dError::InvalidArgument);
+                return Err(Loss::metadata(Rav1dError::InvalidArgument));
             }
 
             match ObuMetaType::from_repr(meta_type as usize) {
@@ -2486,7 +2667,7 @@ fn parse_obus(
                         ),
                     );
 
-                    check_trailing_bits(gb, c.strict_std_compliance)?;
+                    check_trailing_bits(gb, c.strict_std_compliance).map_err(Loss::metadata)?;
 
                     state.content_light = Some(Arc::new(Rav1dContentLightLevel {
                         max_content_light_level,
@@ -2509,7 +2690,7 @@ fn parse_obus(
                     debug.log(&gb, format_args!("max-luminance: {max_luminance}"));
                     let min_luminance = gb.get_bits(32);
                     debug.log(&gb, format_args!("min-luminance: {min_luminance}"));
-                    check_trailing_bits(gb, c.strict_std_compliance)?;
+                    check_trailing_bits(gb, c.strict_std_compliance).map_err(Loss::metadata)?;
 
                     state.mastering_display = Some(Arc::new(Rav1dMasteringDisplay {
                         primaries,
@@ -2556,6 +2737,7 @@ fn parse_obus(
             }
         }
         Some(Rav1dObuType::Td) => {
+            lose_unfinished_frame(c, state);
             state.frame_flags |= PictureFlags::NEW_TEMPORAL_UNIT;
             state.skipping = false;
         }
@@ -2570,12 +2752,13 @@ fn parse_obus(
     if let (Some(_), Some(frame_hdr)) = (state.seq_hdr.as_ref(), state.frame_hdr.as_ref()) {
         let frame_hdr = &***frame_hdr;
         if frame_hdr.show_existing_frame != 0 {
+            let lost = || Loss::shown(state, frame_hdr.existing_frame_idx);
             match state.refs[frame_hdr.existing_frame_idx as usize]
                 .p
                 .p
                 .frame_hdr
                 .as_ref()
-                .ok_or(Rav1dError::InvalidArgument)?
+                .ok_or_else(lost)?
                 .frame_type
             {
                 Rav1dFrameType::Inter | Rav1dFrameType::Switch
@@ -2594,12 +2777,12 @@ fn parse_obus(
                 .data
                 .is_none()
             {
-                return Err(Rav1dError::InvalidArgument);
+                return Err(lost());
             }
             if c.strict_std_compliance
                 && !state.refs[frame_hdr.existing_frame_idx as usize].p.showable
             {
-                return Err(Rav1dError::InvalidArgument);
+                return Err(lost());
             }
             // rav1g: the sink outputs the frame; the slots are updated behind it.
             c.sink
@@ -2619,7 +2802,7 @@ fn parse_obus(
                         mastering_display: state.mastering_display.as_deref(),
                     },
                 })
-                .map_err(|()| Rav1dError::InvalidArgument)?;
+                .map_err(|()| lost())?;
             if c.fc.len() == 1 {
                 state.out = state.refs[frame_hdr.existing_frame_idx as usize].p.clone();
                 rav1d_picture_copy_props(
@@ -2687,13 +2870,18 @@ fn parse_obus(
                 }
                 _ => {}
             }
+            let lost_hdr = state.frame_hdr.clone().unwrap();
             if state.tiles.is_empty() {
-                return Err(Rav1dError::InvalidArgument);
+                return Err(Loss::frame(
+                    Rav1dError::InvalidArgument,
+                    ParseLoss::Tiles,
+                    lost_hdr,
+                ));
             }
-            // rav1g: the slots the frame refreshes are valid from here on (7.20), also when its
-            // decode fails: a frame that names one of them then fails as it does now.
+            // rav1g: the slots the frame refreshes are valid from here on (7.20).
             state.ref_valid |= frame_hdr.refresh_frame_flags;
-            rav1d_submit_frame(c, state)?;
+            rav1d_submit_frame(c, state)
+                .map_err(|error| Loss::frame(error, ParseLoss::Frame, lost_hdr))?;
             assert!(state.tiles.is_empty());
             state.frame_hdr = None;
             state.n_tiles = 0;
@@ -2703,26 +2891,37 @@ fn parse_obus(
     Ok(())
 }
 
+/// rav1g: parses the OBU at the start of `in` and returns its length, also when it cannot be used: what is
+/// lost with it is lost ([`lose`]), the error is in [`Rav1dState::failed`], and the OBUs behind it are parsed.
+/// `None`: nothing behind it can be, because where it ends is not known, or because it is a sequence header
+/// and the frames behind it cannot be read without it; or a thread of the parser ended with a panic.
 pub(crate) fn rav1d_parse_obus(
     c: &Rav1dContext,
     state: &mut Rav1dState,
     r#in: &CArc<[u8]>,
     props: &Rav1dDataProps,
-) -> Rav1dResult<usize> {
+) -> Option<usize> {
     let gb = &mut GetBits::new(r#in);
 
-    parse_obus(c, state, r#in, props, gb)
-        .inspect_err(|_| {
-            state.cached_error_props = props.clone();
-            writeln!(
-                c.logger,
-                "{}",
-                if gb.has_error() != 0 {
-                    "Overrun in OBU bit buffer"
-                } else {
-                    "Error parsing OBU data"
-                }
-            );
-        })
-        .map(|_| gb.len())
+    if let Err(loss) = parse_obus(c, state, r#in, props, gb) {
+        state.cached_error_props = props.clone();
+        writeln!(
+            c.logger,
+            "{}",
+            if gb.has_error() != 0 {
+                "Overrun in OBU bit buffer"
+            } else {
+                "Error parsing OBU data"
+            }
+        );
+        if c.broken.load(Ordering::SeqCst) {
+            return None;
+        }
+        let last = matches!(loss.why, ParseLoss::Obu | ParseLoss::SequenceHeader);
+        lose(c, state, loss);
+        if last {
+            return None;
+        }
+    }
+    Some(gb.len())
 }

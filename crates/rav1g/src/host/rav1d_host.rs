@@ -32,11 +32,14 @@
 //!   (`av1_frame_is_output` of `av1/decoder/obu.c`), asked with the place of the frame in the data of the
 //!   decode call. rav1d's picture queue is emptied and dropped.
 //!
-//! A damaged stream: the frame whose parse fails returns its slot and is not submitted, the decode call
-//! returns the error, and the rest of its temporal unit is dropped. rav1d leaves the reference slots that
-//! frame was to refresh empty, and the host does the same; a later frame that names an empty slot fails
-//! before anything of it is set up, and the decode call for it returns an error as well. Decoding is right
-//! again from the first frame whose references are all whole, at the latest the next key frame.
+//! A damaged stream: a frame comes out right or not at all. A frame that cannot be decoded, wherever that
+//! is found (an OBU that cannot be read, a missing tile group, a parse that fails, a buffer the host does
+//! not have), is not submitted, and the decode call returns the error. The reference slots it was to
+//! refresh are empty from there on, in rav1d and here ([`SinkHost::lost`]): they would hold frames the
+//! stream has replaced. When its header could not be read, those are all slots. A later frame that names
+//! an empty slot is lost too, before anything of it is set up, and the decode call for it returns an error
+//! as well. The other frames of the temporal unit are decoded. Decoding is right again from the first frame
+//! whose references are all whole, at the latest the next key frame.
 //!
 //! A start in the middle of a stream (AV1 7.6, random access): a frame header that names a reference slot
 //! no frame has been decoded into since the decoder was created, or since a new sequence emptied the
@@ -59,8 +62,8 @@ use rav1g_parse::rav1d::include::dav1d::headers::{
     Rav1dRestorationType, Rav1dSequenceHeader,
 };
 use rav1g_parse::rav1d::parse::{
-    ParseColorCodes, ParseFrame, ParseHdrMetadata, ParsePalette, ParseSettings, ParseShowExisting, ParseSkip,
-    ParseSuperblock, ParseTile, Parser,
+    ParseColorCodes, ParseFrame, ParseHdrMetadata, ParseLoss, ParsePalette, ParseSettings, ParseShowExisting,
+    ParseSkip, ParseSuperblock, ParseTile, Parser,
 };
 use rav1g_parse::sink::{FrameFailure, FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkTimer, TileMemory};
 
@@ -209,9 +212,10 @@ impl State {
         self.skipped_shown = 0;
     }
 
-    /// Keeps what failed, if nothing has failed before in this decode call.
+    /// Keeps what failed, if nothing has failed before in this decode call. A sequence that needs another
+    /// decoder comes before any other failure: it is the one the caller acts on.
     fn fail(&mut self, code: sys::aom_codec_err_t, detail: impl Into<String>) {
-        if self.failure.is_none() {
+        if self.failure.is_none() || code == sys::AOM_CODEC_NEEDS_RECONFIGURE {
             self.failure = Some(Failure { code, detail: detail.into() });
         }
     }
@@ -231,12 +235,13 @@ impl State {
         unsafe { self.descriptions.unref(dec, frame) };
     }
 
-    /// Empties the reference slots. The frames in parse keep the references they have taken.
+    /// Empties the reference slots of `slots`, a bit each. The frames in parse keep the references they
+    /// have taken.
     ///
     /// # Safety
     /// `dec` is the decoder; the thread of the decode call.
-    unsafe fn clear_map(&mut self, dec: *mut Av1Core) {
-        for slot in 0..8 {
+    unsafe fn empty_slots(&mut self, dec: *mut Av1Core, slots: u8) {
+        for slot in (0..8).filter(|slot| slots & (1 << slot) != 0) {
             // SAFETY: the caller's contract; a slot holds a reference to its description.
             let frame = std::mem::replace(&mut self.map[slot], std::ptr::null_mut());
             unsafe { self.unref(dec, frame) };
@@ -916,14 +921,10 @@ impl SlotHost {
             let inter = matches!(hdr.frame_type, Rav1dFrameType::Inter | Rav1dFrameType::Switch);
             if inter && !hdr.refidx.iter().all(|&slot| state.slot_is_whole(slot as usize)) {
                 // A frame that names a frame that failed fails, and is a failed frame for the frames
-                // behind it: the slots it was to refresh are empty from here on. That is what becomes of
-                // them when the reference fails only after this frame has begun (the frame is then not
-                // recorded, and its description has the mark), so what a stream decodes to does not
-                // depend on which of the two happened first.
-                for slot in (0..8).filter(|slot| hdr.refresh_frame_flags & (1 << slot) != 0) {
-                    let frame = std::mem::replace(&mut state.map[slot], std::ptr::null_mut());
-                    state.unref(dec, frame);
-                }
+                // behind it: the slots it was to refresh are empty from here on (`lost`). That is what
+                // becomes of them when the reference fails only after this frame has begun (the frame is
+                // then not recorded, and its description has the mark), so what a stream decodes to does
+                // not depend on which of the two happened first.
                 state.fail(sys::AOM_CODEC_CORRUPT_FRAME, "A reference of the frame has no frame buffer");
                 return Err(());
             }
@@ -1044,10 +1045,8 @@ impl SlotHost {
             let slot = usize::from(show.frame_hdr.existing_frame_idx) & 7;
             if !state.slot_is_whole(slot) {
                 // A key frame that is shown is the reference in every slot from here on; one that
-                // failed leaves every slot empty, as it does when it fails only behind this header.
-                if show.key {
-                    state.clear_map(dec);
-                }
+                // failed leaves every slot empty (`lost`), as it does when it fails only behind this
+                // header.
                 state.fail(sys::AOM_CODEC_UNSUP_BITSTREAM, "Buffer does not contain a decoded frame");
                 return Err(());
             }
@@ -1130,7 +1129,7 @@ impl SinkHost for SlotHost {
                 return Err(());
             }
             if new {
-                state.clear_map(self.dec);
+                state.empty_slots(self.dec, 0xff);
             }
             state.color = color;
             // The operating point the application chose, as rav1d takes it: the first one when the
@@ -1204,13 +1203,20 @@ impl SinkHost for SlotHost {
             let state = self.state();
             // The slots the frame would have refreshed are empty, as they are in rav1d: no frame
             // buffer, description or output image stays behind for the frame.
-            for slot in (0..8).filter(|slot| skip.refresh_frame_flags & (1 << slot) != 0) {
-                let frame = std::mem::replace(&mut state.map[slot], std::ptr::null_mut());
-                state.unref(self.dec, frame);
-            }
+            state.empty_slots(self.dec, skip.refresh_frame_flags);
             state.skipped += 1;
             state.skipped_shown += u64::from(skip.show_frame);
             state.skipped_total += 1;
+        }
+    }
+
+    fn lost(&self, slots: u8, why: ParseLoss) {
+        // SAFETY: as in `skip`.
+        unsafe {
+            let state = self.state();
+            state.empty_slots(self.dec, slots);
+            // Unless the host itself failed the frame and has said why.
+            state.fail(sys::AOM_CODEC_CORRUPT_FRAME, format!("The temporal unit could not be parsed: {}", why.text()));
         }
     }
 
@@ -1493,13 +1499,9 @@ impl SinkHost for SlotHost {
                     state.map[slot] = cur;
                 }
             } else {
-                // The frame returns its slot. The slots it was to refresh are empty from here on, as
-                // rav1d leaves its own.
+                // The frame returns its slot. The reference slots it was to refresh are emptied by `lost`,
+                // which follows.
                 release_unsubmitted_frame(dec);
-                for slot in (0..8).filter(|slot| state.refresh & (1 << slot) != 0) {
-                    let frame = std::mem::replace(&mut state.map[slot], std::ptr::null_mut());
-                    state.unref(dec, frame);
-                }
                 if ok {
                     state.fail(
                         sys::AOM_CODEC_MEM_ERROR,
@@ -1704,7 +1706,7 @@ impl Rav1dHost {
         // back or keep them until their GPU work is done (the frame buffers return to the pool then).
         unsafe {
             let state = host.state();
-            state.clear_map(dec);
+            state.empty_slots(dec, 0xff);
             state.failure = None;
             state.flushes += 1;
             state.units_since_flush = 0;

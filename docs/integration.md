@@ -117,9 +117,9 @@ AV1 7.6); <total> since the decoder was created` (a frame before the first seque
 shown: nothing of it can be read), when the next frame is decoded or shown, at `rav1g_decoder_drain`, at
 `rav1g_decoder_flush` and when the decoder is destroyed. An application that wants the number parses that line; nothing in `rav1g.h` changed for it.
 
-What is still an error: a frame that names a slot whose frame failed (damaged data, the error of that
-frame is `RAV1G_STATUS_CORRUPT_FRAME`), a header that cannot be read. A stream that starts at its first
-frame (a shown key frame, 7.5) skips nothing: every slot is valid from that frame on.
+What is still an error: damaged data, and a frame that names a slot whose frame was lost to it
+([When a stream is damaged](#when-a-stream-is-damaged)). A stream that starts at its first frame (a shown key
+frame, 7.5) skips nothing: every slot is valid from that frame on.
 
 The check: `testing/conformance/random_access_check.py` cuts streams of the conformance set at an
 intra-only refresh point, a `show_existing_frame`, an inter frame and a key frame, with and without the
@@ -128,6 +128,29 @@ the whole stream that its own reading of the headers says must come out (CI: `ru
 four frames in parse, through `rav1g.h` too). `testing/conformance/flush_check.py` does the same for a
 flush: streams that jump from a few units of their start to such a cut point (forward and back), a
 flush in between, with frames in flight, after a drain with the images refused, twice in a row.
+
+## When a stream is damaged
+
+Every frame that comes out is right. A frame that cannot be decoded is missing, and so are the frames that
+are predicted from it, up to the next key frame at the latest; the decoder never predicts a frame from
+another one than the stream names, as far as the damage can be seen. (Tile data can be damaged and still
+parse; nothing in AV1 tells that.)
+
+- `rav1g_decoder_decode` returns `RAV1G_STATUS_CORRUPT_FRAME` for a temporal unit with damage and for each
+  that has a frame missing because of an earlier one; the text of `rav1g_decoder_error_detail` says what it
+  was. Go on with the next unit: nothing has to be created again, and no unit has to be sent twice.
+- The other frames of the same unit are decoded and output, also behind the damage. Only two things take the
+  rest of a unit with them: an OBU whose size is wrong, and a sequence header that cannot be read. Behind the
+  second nothing is decoded up to the next sequence header (those frames are in the `SKIPPED` count).
+- A metadata OBU that cannot be read is an error of its call and loses no frame.
+- Pass whole temporal units: at the end of a call, a frame that has not got all its tile groups is lost.
+- Up to v0.9.0-alpha.5 this held for damaged tile data only. A header that could not be read, a missing tile
+  group or a frame the decoder had no memory for could leave an older frame in a reference slot, and the
+  frames behind it came out wrong and without an error.
+
+The check: `testing/conformance/lost_frames_check.py` damages two streams of the conformance set in each of
+these ways and holds the frames out against those that do not depend on the damage (CI: `rust-conformance` with
+one frame in parse, `rust-frames` with four).
 
 ## When the parse of a frame fails: `PARSE FAILED`
 
