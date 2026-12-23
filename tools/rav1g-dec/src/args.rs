@@ -696,7 +696,9 @@ pub fn check_task(task: &mut Task) -> Result<(), String> {
     if !task.slots_given {
         task.slots = 0;
     }
-    if task.lowmem_parts != LOWMEM_DEFAULT && (task.lowmem_parts < 0 || task.lowmem_parts & !LOWMEM_PARTS != 0) {
+    if task.lowmem_parts != LOWMEM_DEFAULT
+        && (task.lowmem_parts < 0 || task.lowmem_parts & !(LOWMEM_PARTS | 0x700) != 0)
+    {
         return Err(format!(
             "-lowmemparts {} is not allowed: the sum of 1, 2, 4 and 32, at most {}",
             task.lowmem_parts, LOWMEM_PARTS

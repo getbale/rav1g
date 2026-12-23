@@ -259,24 +259,52 @@ pub(crate) unsafe fn av1_sequence_fits_decoder(
     }
 }
 
+/// Experiment: how the rows of a frame buffer lie, for the decoders created after it (bits 8 to 10 of -lowmemparts).
+static ROW_LAYOUT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(crate) fn set_row_layout(layout: c_int) {
+    ROW_LAYOUT.store(layout, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bytes from a row of a plane to the next, and those in front of the first sample of a row: `width` samples
+/// (whole superblocks) of `bpp` bytes with 16 samples of border on either side.
+pub(crate) fn plane_rows(width: c_int, bpp: c_int) -> (c_int, c_int) {
+    let border = 16 * bpp;
+    let least = width * bpp + 2 * border;
+    match ROW_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
+        // Whole lines of 128 bytes, the first sample at the start of one.
+        1 => ((least + 127) & !127, 128),
+        // An odd number of 256 bytes, the same.
+        2 => (((least + 255) & !255) | 256, 256),
+        // A multiple of 1024 bytes, the same: where rows may fall on the same channel of the memory.
+        3 => ((least + 1023) & !1023, 256),
+        // Whole lines, the first sample behind the border as in layout 0.
+        4 => ((least + 127) & !127, border),
+        // An odd number of lines, the first sample at the start of one.
+        5 => (((least + 127) & !127) | 128, 128),
+        _ => (least, border),
+    }
+}
+
+/// The bytes of a frame of whole superblocks in a frame buffer.
+pub(crate) fn frame_bytes(width: c_int, height: c_int, bpp: c_int) -> c_int {
+    let (y_stride, lead) = plane_rows(width, bpp);
+    let (uv_stride, _) = plane_rows(width >> 1, bpp);
+    // The borders of a row lie in front of its first sample and in front of the next row's; those of the last row
+    // behind the plane.
+    height * y_stride + 2 * (height >> 1) * uv_stride + if lead > 16 * bpp { lead } else { 0 }
+}
+
 /// Whether a frame of this size fits the buffers the decoder was created with: its bytes, with and
 /// without superres, in a frame buffer of `size` bytes, and its width and height in the tables, lists
 /// and grids, which are sized for the width and the height of the creation. A frame that is wider or
 /// higher than that is refused even when its bytes would fit a frame buffer.
 fn frame_fits(dec: &Av1Core, size: usize, width: c_int, height: c_int, upscaled_width: c_int, hbd: c_int) -> bool {
-    let h_border = 16;
     let aligned_width = (width + 127) & !127;
     let aligned_height = (height + 127) & !127;
-    let y_stride = aligned_width + 2 * h_border;
-    let y_height = aligned_height;
-    let y_size = y_height * y_stride;
-    let uv_stride = (aligned_width >> 1) + 2 * h_border;
-    let uv_size = (y_height >> 1) * uv_stride;
-    let fb_size = (y_size + 2 * uv_size) * (1 + hbd);
+    let fb_size = frame_bytes(aligned_width, aligned_height, 1 + hbd);
 
     let superres_w = (upscaled_width + 127) & !127;
-    let superres_size =
-        (y_height * (superres_w + 2 * h_border) + 2 * (y_height >> 1) * ((superres_w >> 1) + 2 * h_border)) * (1 + hbd);
+    let superres_size = frame_bytes(superres_w, aligned_height, 1 + hbd);
     !(size < fb_size as usize
         || size < superres_size as usize
         || aligned_width > dec.max_width
@@ -291,11 +319,9 @@ fn describe_frame(ybf: &mut YV12_BUFFER_CONFIG, width: c_int, height: c_int, hbd
     let h_border = 16;
     let aligned_width = (width + 127) & !127;
     let aligned_height = (height + 127) & !127;
-    let y_stride = aligned_width + 2 * h_border;
-    let y_size = aligned_height * y_stride;
-    let uv_stride = (aligned_width >> 1) + 2 * h_border;
-    let uv_size = (aligned_height >> 1) * uv_stride;
-    let fb_size = (y_size + 2 * uv_size) * (1 + hbd);
+    let y_stride = plane_rows(aligned_width, 1 + hbd).0 / (1 + hbd);
+    let uv_stride = plane_rows(aligned_width >> 1, 1 + hbd).0 / (1 + hbd);
+    let fb_size = frame_bytes(aligned_width, aligned_height, 1 + hbd);
 
     ybf.buffer_alloc = std::ptr::null_mut();
     ybf.buffer_alloc_sz = 0;
@@ -327,12 +353,11 @@ fn describe_frame(ybf: &mut YV12_BUFFER_CONFIG, width: c_int, height: c_int, hbd
 /// (`base_offset`).
 fn layout_frame_buffer(buf: &mut HwFrameBuffer, width: c_int, height: c_int, hbd: c_int) {
     let bpp = hbd + 1;
-    let h_border = 16;
     let aligned_width = (width + 127) & !127;
     let aligned_height = (height + 127) & !127;
-    let y_stride = aligned_width + 2 * h_border;
+    let (y_stride, lead) = plane_rows(aligned_width, bpp);
     let y_size = aligned_height * y_stride;
-    let uv_stride = (aligned_width >> 1) + 2 * h_border;
+    let (uv_stride, _) = plane_rows(aligned_width >> 1, bpp);
     let uv_size = (aligned_height >> 1) * uv_stride;
     let y_width = (width + 7) & !7;
     let y_height_visible = (height + 7) & !7;
@@ -343,12 +368,12 @@ fn layout_frame_buffer(buf: &mut HwFrameBuffer, width: c_int, height: c_int, hbd
     buf.y_crop_height = height;
     buf.uv_crop_width = (width + 1) >> 1;
     buf.uv_crop_height = (height + 1) >> 1;
-    buf.planes[0].stride = y_stride * bpp;
-    buf.planes[1].stride = uv_stride * bpp;
-    buf.planes[2].stride = uv_stride * bpp;
-    buf.planes[0].offset = (buf.base_offset as c_int).wrapping_add(h_border * bpp);
-    buf.planes[1].offset = (buf.base_offset as c_int).wrapping_add((y_size + h_border) * bpp);
-    buf.planes[2].offset = buf.planes[1].offset + uv_size * bpp;
+    buf.planes[0].stride = y_stride;
+    buf.planes[1].stride = uv_stride;
+    buf.planes[2].stride = uv_stride;
+    buf.planes[0].offset = (buf.base_offset as c_int).wrapping_add(lead);
+    buf.planes[1].offset = (buf.base_offset as c_int).wrapping_add(y_size + lead);
+    buf.planes[2].offset = buf.planes[1].offset + uv_size;
     for (plane, (stride, offset)) in buf.planes.iter_mut().zip(super::residual::plane_layout(width, height)) {
         plane.res_stride = stride;
         plane.res_offset = offset;

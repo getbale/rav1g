@@ -59,7 +59,8 @@ impl LowMemory {
         if self.0 & LowMemory::DEFAULT.0 != 0 {
             return 0;
         }
-        let bits = self.0 & sys::AV1_LOW_MEMORY_PARTS;
+        // Experiment: bits 8 to 10 are the row layout of the frame buffers (host::frame::plane_rows).
+        let bits = self.0 & (sys::AV1_LOW_MEMORY_PARTS | 0x700);
         if bits == 0 { sys::AV1_LOW_MEMORY_NONE as c_int } else { bits as c_int }
     }
 }

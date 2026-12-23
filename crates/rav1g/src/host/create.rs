@@ -301,6 +301,7 @@ impl ResourceConfig {
 
     fn with_slots(cfg: &aom_codec_dec_cfg_t, gpu_pipeline_depth: i32) -> ResourceConfig {
         // 0 is the default (the shared back buffer); AV1_LOW_MEMORY_NONE is how an application asks for none.
+        super::frame::set_row_layout(cfg.low_memory >> 8 & 7);
         let low_memory = if cfg.low_memory != 0 {
             cfg.low_memory & AV1_LOW_MEMORY_PARTS as i32
         } else {
@@ -500,14 +501,8 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     );
 
     // Frame buffer size.
-    let border = 16;
-    let y_stride = target_width + 2 * border;
-    let y_size = y_stride * target_height;
-    let uv_stride = (target_width >> 1) + border * 2;
-    let uv_size = uv_stride * (target_height >> 1);
     let hbd = cfg.bitdepth > 8;
-    let bpp = if hbd { 2 } else { 1 };
-    let fb_size = ((y_size + 2 * uv_size) * bpp + 255) & !255;
+    let fb_size = (super::frame::frame_bytes(target_width, target_height, if hbd { 2 } else { 1 }) + 255) & !255;
 
     // The pool buffer starts with the back buffers that are not handed out: back_buffer1, and behind it the
     // back buffer the frames share when they do not take one from the pool.

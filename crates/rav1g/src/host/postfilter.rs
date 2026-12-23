@@ -801,7 +801,7 @@ unsafe fn set_superres_layout(buffer: *mut HwFrameBuffer, layout: &SuperresLayou
         buffer.planes[0].stride = layout.y_stride;
         buffer.planes[1].stride = layout.uv_stride;
         buffer.planes[2].stride = layout.uv_stride;
-        buffer.planes[0].offset = (buffer.base_offset + (layout.h_border * layout.bpp) as usize) as c_int;
+        buffer.planes[0].offset = (buffer.base_offset + layout.lead as usize) as c_int;
         buffer.planes[1].offset = buffer.planes[0].offset + layout.y_size;
         buffer.planes[2].offset = buffer.planes[1].offset + layout.uv_size;
         buffer.hbd = layout.hbd;
@@ -815,8 +815,8 @@ struct SuperresLayout {
     y_crop_height: c_int,
     uv_crop_height: c_int,
     hbd: c_int,
-    h_border: c_int,
-    bpp: c_int,
+    /// The bytes in front of the first sample of a row.
+    lead: c_int,
     y_stride: c_int,
     uv_stride: c_int,
     y_size: c_int,
@@ -853,20 +853,18 @@ pub(crate) unsafe fn cdef_looprestoration(
         cdef_filter_run(dec, &*cm, td.frame_buffer, cdef_dst, cdef_fused);
 
         if td.do_superres != 0 {
-            let h_border = 16;
             let bpp = 1 + (*dst_fb).hbd;
             let upscaled_width = (*cm).superres_upscaled_width;
             let y_height = ((*dst_fb).height + 127) & !127;
             let superres_w = (upscaled_width + 127) & !127;
-            let y_stride = (superres_w + 2 * h_border) * bpp;
-            let uv_stride = ((superres_w >> 1) + 2 * h_border) * bpp;
+            let (y_stride, lead) = super::frame::plane_rows(superres_w, bpp);
+            let (uv_stride, _) = super::frame::plane_rows(superres_w >> 1, bpp);
             let layout = SuperresLayout {
                 upscaled_width,
                 y_crop_height: (*dst_fb).y_crop_height,
                 uv_crop_height: (*dst_fb).uv_crop_height,
                 hbd: (*dst_fb).hbd,
-                h_border,
-                bpp,
+                lead,
                 y_stride,
                 uv_stride,
                 y_size: y_height * y_stride,
@@ -895,7 +893,7 @@ pub(crate) unsafe fn cdef_looprestoration(
             dst_fb.planes[0].stride = y_stride;
             dst_fb.planes[1].stride = uv_stride;
             dst_fb.planes[2].stride = uv_stride;
-            dst_fb.planes[0].offset = (dst_fb.base_offset + (h_border * bpp) as usize) as c_int;
+            dst_fb.planes[0].offset = (dst_fb.base_offset + lead as usize) as c_int;
             dst_fb.planes[1].offset = dst_fb.planes[0].offset + layout.y_size;
             dst_fb.planes[2].offset = dst_fb.planes[1].offset + layout.uv_size;
             let buf = &mut (*(*cm).cur_frame).buf;

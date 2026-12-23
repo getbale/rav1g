@@ -320,7 +320,7 @@ int CParameters::Parse(one_task& args, std::string& Err) {
   if (params_.threads_ < 0) params_.threads_ = 0;
 
   if (params_.lowmem_parts_ != PLAYER_LOWMEM_DEFAULT &&
-      (params_.lowmem_parts_ < 0 || (params_.lowmem_parts_ & ~PLAYER_LOWMEM_PARTS) != 0)) {
+      (params_.lowmem_parts_ < 0 || (params_.lowmem_parts_ & ~(PLAYER_LOWMEM_PARTS | 0x700)) != 0)) {
     char ss[112];
     sprintf(ss, "-lowmemparts %d is not allowed: the sum of 1, 2, 4 and 32, at most %d.", params_.lowmem_parts_,
             PLAYER_LOWMEM_PARTS);
