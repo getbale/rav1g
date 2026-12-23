@@ -606,7 +606,7 @@ int AV1Decoder::DecodeOne() {
               << ", low memory parts "
               << (params_.lowmem_parts_ == PLAYER_LOWMEM_DEFAULT ? std::string("default")
                                                                  : std::to_string(params_.lowmem_parts_))
-              << "; device buffers " << MibString(memory.device_size) << " and up to "
+              << "; device buffers " << MibString(memory.device_size) << " and about "
               << MibString(memory.device_size_deferred) << " for palette buffers on first use and stage buffers that grow, host memory "
               << MibString(memory.host_size);
       XB_LOGI << "MEMORY output pool estimate: textures of " << params_.player_queue_size_ << " images of "

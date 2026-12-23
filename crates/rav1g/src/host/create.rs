@@ -499,7 +499,8 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     let staging_size = super::output::staging_size(target_width, target_height, hbd, cfg.semi_planar);
     // The residuals of a frame lie in back_buffer1 too (`dec.idct_residuals` is the pool): they are written
     // and read in front of the loop filter, and everything that goes into the back buffer (CDEF, superres,
-    // film grain, the output staging) comes behind the prediction.
+    // film grain, the output staging) comes behind the prediction. The prediction binds the pool for reading and
+    // for writing with it, as loop restoration and film grain do (docs/backlog.md, "Smaller items").
     let [_, (_, u), (_, v)] = super::residual::plane_layout(target_width, target_height);
     let residual_size = super::residual::frame_bytes(u, v) as c_int;
     let back_buffer1_size = fb_size.max(staging_size).max(residual_size);
@@ -745,7 +746,9 @@ unsafe fn settled_budget(dec: *const Av1Core, needed: u64) -> (i64, i64, u32) {
 
 /// The bytes a decoder may add to its device buffers later, when a stream needs them: a palette buffer
 /// for each slot, the stage buffer growth, and the peak while the replacement pools coexist with
-/// the initial buffers.
+/// the initial buffers. An estimate, not a limit: the block map of a frame with more steps than one for every
+/// 8x8 gets what it needs (stage_buffers.rs), and the buffer that only a stage dump of `cdef_info` needs is not
+/// in it. Whatever is added is held against the budget when it is added.
 fn deferred_device_bytes(dec: &Av1Core, rcfg: &ResourceConfig) -> usize {
     let slots = rcfg.gpu_pipeline_depth as usize;
     slots * ((dec.palette_size + 255) & !255) + stage_growth_bytes(dec, slots) + super::pool_buffers::growth_bytes(dec)
@@ -917,7 +920,7 @@ unsafe fn log_memory_summary(is_error: bool, label: &str, dec: &Av1Core, rcfg: &
             &format!(
                 "MEMORY {label} stage buffers: idct_blocks {}, prediction_blocks {}, prediction_blocks_warp {}, \
                  gen_mi_block_indexes {} a slot, gen_block_map {} a slot: a part of the worst case, grown before the \
-                 frame that writes more is recorded (up to {:.1} MiB more in all, held against the budget with a margin of {:.1} \
+                 frame that writes more is recorded (about {:.1} MiB more in all, held against the budget with a margin of {:.1} \
                  MiB; a growth that is refused is a decode error of the frame)",
                 part(dec.idct_blocks, IDCT_BLOCKS),
                 part(dec.prediction_blocks, PRED_BLOCKS),
@@ -1429,7 +1432,7 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
                     &format!(
                         "MEMORY budget: device buffers {:.1} MiB + margin {:.1} MiB = {:.1} MiB, the application \
                          has {:.1} MiB left for the decoder: accepted; palette buffers and growth of pools and stage \
-                         buffers can add up to {:.1} MiB",
+                         buffers can add about {:.1} MiB",
                         to_mib(planned as u64),
                         to_mib(MEMORY_GUARD_MARGIN),
                         to_mib(needed),
@@ -1442,7 +1445,7 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
                     false,
                     &format!(
                         "MEMORY budget: not checked ({}); device buffers {:.1} MiB, palette buffers and growth \
-                         of pools and stage buffers can add up to {:.1} MiB",
+                         of pools and stage buffers can add about {:.1} MiB",
                         if callback.is_some() {
                             "the application's callback does not know what is left"
                         } else {

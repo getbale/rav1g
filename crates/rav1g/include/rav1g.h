@@ -1111,8 +1111,9 @@ typedef struct Rav1gMemoryRequirements {
   size_t device_size;
   /*
    Bytes of the device buffers that are only created when a stream needs them: one palette buffer per
-   pipeline slot, and what the buffers of the stages that are created with a quarter of their worst case
-   grow by on a frame that writes more blocks.
+   pipeline slot, and what the buffers of the stages that are created with a part of their worst case
+   grow by on a frame that writes more blocks. An estimate, not a limit: what a frame needs is held against
+   `Rav1gSettings::memory_available` when it needs it.
    */
   size_t device_size_deferred;
 } Rav1gMemoryRequirements;

@@ -89,6 +89,11 @@ hands over.
   frame: left unless the GPU comes near its ceiling.
 - **Buffers stay in the state UNORDERED_ACCESS** and are read through root shader resource views behind a UAV
   barrier, where D3D12 asks for a transition to a read state. No debug layer and no GPU used so far objects,
-  and the console decodes right.
+  and the console decodes right. Three stages bind the frame buffer pool for reading and for writing in the same
+  dispatch, at places that do not overlap: loop restoration, film grain, and since 0.9.0-alpha.7 the prediction,
+  which reads the residuals in the back buffer ([memory.md](memory.md#the-residuals-in-the-back-buffer)). Should a
+  driver or a debug layer object, these read through the view they write with (`dst_frame`, the same buffer):
+  the offsets stay what they are, and the checks that run the shaders on their own (`intra_check`,
+  `inter_check`, `warp_check`, `sync_check`) need their residuals in that buffer too.
 - **The CI colour job's ffmpeg download** hung past its timeout twice (2026-11-23, 2026-11-24); a rerun
   passed both times. A retry or a cached copy would stop the false failures.

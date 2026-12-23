@@ -371,9 +371,10 @@ for the three buffers of the stages, 13.5 for the index lists; a slot is 20.2 Mi
   It does not wait: the memory an application has left does not come back by waiting, and the frame
   cannot be recorded without the buffer. The headroom of the creation does not refuse a growth, as it
   refuses no creation. An allocation that fails (`MEMORY FAILED buffer ..., grown for a frame`) is the
-  same decode error; the buffer is then gone and the next frame creates it again. The most they
+  same decode error; the buffer is then gone and the next frame creates it again. What they
   can add, 47.1 MiB at 4K with three slots, is in `device_size_deferred` of the memory query, next to the palette
-  buffers, and in the `MEMORY budget` line.
+  buffers, and in the `MEMORY budget` line. Since the [block map](#a-slot-without-the-wavefront-grid) is one of
+  them, the number is an estimate: a frame with more steps than one for every 8x8 gets more.
 - *The lines.* `MEMORY decoder created stage buffers: idct_blocks 3.0 of 12.0 MiB, ...,
   gen_mi_block_indexes 1.5 of 6.0 MiB a slot` at the creation; `MEMORY buffer idct_blocks grown for
   frame 0, which writes 204595 records: 3.0 to 3.6 MiB of the 12.0 MiB of the worst case; device buffers
@@ -828,8 +829,9 @@ what a frame writes, and its constants had 1 MiB in a decoder of any size. With 
   buffer grows like the others of the [section above](#stage-buffers-sized-for-the-frames-candidate-3), without
   the wait: only the frame of the slot reads it. The heaviest 4K frame of the clips measured has 2,685 steps (0.10
   MiB of counts).
-- *No limit on the steps.* In a frame with several tiles the old layout ended a tile's steps at a quarter of its
-  4x4 units less two: 62 for a tile of 64x64, where the longest chain of 4x4 blocks that AV1 allows is 89.
+- *No limit on the steps.* In a frame with several tiles the number of a tile's last step was at most a quarter of
+  its 4x4 units less two in the old layout: 62 for a tile of 64x64, where the longest chain of 4x4 blocks that AV1
+  allows has 90 blocks, steps 0 to 89.
   Blocks behind the limit shared the last step with blocks they are predicted from. No known stream has such a
   tile. The test is `the_longest_chain_of_a_small_tile_has_a_step_for_every_block` (`waves.rs` of
   `rav1g-parse-check`); it fails with the old layout.

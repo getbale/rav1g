@@ -355,8 +355,10 @@ typedef struct aom_codec_dec_cfg {
    * bytes of the D3D12 buffers the creation allocates, and of the buffers
    * that are only created when a stream needs them (one palette buffer per
    * slot, on the first frame of the slot that allows screen content tools,
-   * and what the buffers of the stages that are created with a quarter of
-   * their worst case grow by on a frame that writes more blocks). */
+   * and what the buffers of the stages that are created with a part of
+   * their worst case grow by on a frame that writes more blocks). The second
+   * is an estimate, not a limit: what a frame needs is held against
+   * memory_available_cb when it needs it. */
   size_t device_size;
   size_t device_size_deferred;
 } aom_codec_dec_cfg_t;            /**< alias for struct aom_codec_dec_cfg */
