@@ -1930,3 +1930,41 @@ The same decoder with the old filter and with the new one, the mean of two round
 
 The two other streams of the comparison have no loop filter. The horizontal edges (0.14 to 0.33 ms) were always loaded
 by rows of eight lanes and stay as they are.
+
+## What a chain of dependent steps costs on the console (2026-12-23)
+
+Intra prediction is a chain: the blocks of a step need the samples of the step before, so each step is a dispatch with a
+barrier behind it, 30 to 150 in an ordinary 4K frame and more than a thousand in a heavy key frame. Until now this
+document and AGENTS.md said that a step costs "about 18 us fixed". That came from a line fitted through the times of whole
+steps. Small shaders that measure one thing each say something else:
+
+| | time |
+| --- | --- |
+| an empty dispatch and its barrier | 5 us |
+| the same with 1 to about 100 thread groups | the same: the groups run side by side |
+| a multiply-add that waits for the one before it | 17 ns |
+| one that waits for nothing | 8.9 ns |
+| group memory: write, group sync, read | 0.24 us |
+| a branch | 0.15 us |
+| a constant the wave has to wait for | 0.6 us |
+| a load from the first cache, the second, memory | 0.2, 0.73, 1.3 to 1.6 us |
+
+They fit one picture: the sixth of the console's GPU that an app gets is not a few compute units but all 52 at about
+285 MHz. So there is room for hundreds of thread groups, but every one of them is slow, and a step takes as long as its
+slowest group: the instructions one wave executes and the loads it waits for one after the other. The number of groups
+matters only from about 256 on (28 % of the steps of the 40 Mbit/s stream, 38 % of its intra time).
+
+What follows for a stage with many dependent steps:
+
+- few instructions on the longest way through the shader. What other threads of the wave need is on that way too;
+- loads together: all addresses first, then all loads, then the first use;
+- small thread groups. With 64 threads instead of 256 (one wave instead of four) no wave waits for three others;
+- cache lines: a wave whose 64 threads each read a row of their own touches 64 lines for one load, about 17 ns a line.
+
+### Not kept
+
+- **The decoder on a compute queue.** The GPU took the same time (within 1.5 % either way) and the frame rate fell by up to 5 %. The
+  pictures were wrong as well; that was not looked into, as the numbers were reason enough.
+- **Other barriers.** A barrier for one buffer, for all of them, or two in a row: no difference, the second one costs 1.4 to 3 us.
+- **Intra by areas of 64x64 samples**, a thread group doing the steps inside its area by itself: a fifteenth of the dispatches, but the
+  steps inside the areas add up to twice the number of today's, and each of them is as slow as a wave is.

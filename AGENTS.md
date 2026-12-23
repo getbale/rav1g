@@ -42,7 +42,7 @@ is "Measured limits" in [Bale's docs/gpu-tone-map.md](https://github.com/getbale
 | Idle state | about 10 s after the last input, the state real playback runs in: CPU about 21-25% slower, CPU RAM copies 3.6-4x slower, GPU copies 2.4x slower (97 to 40 GB/s, uploads 68 to 37 GB/s); GPU compute is not slowed |
 | GPU features | shader model 6.4 at most, wave64 only, no native 16-bit arithmetic (WARP in CI uses small waves: wave paths are tested only on the console) |
 | D3D12 pipeline caches | `ID3D12PipelineLibrary` and `GetCachedBlob` remove the device: don't use them |
-| Dependent dispatches | each step of a chain of dependent compute dispatches costs about 18 us fixed (dispatch and barrier) plus the latency of its slowest thread group; an intra wavefront step on heavy 4K frames takes 40-45 us, and each extra group in a step adds only about 0.1 us (measured with `-intrasteptime`, docs/test-player.md "Intra step timing") |
+| Dependent dispatches | a step of a chain of dependent compute dispatches costs 5 us fixed (an empty dispatch and its barrier) and the time of its slowest thread group. The app's share of the GPU behaves like all 52 compute units at about 285 MHz, so a wave is slow (17 ns for an instruction that waits for the one before, 0.7 to 1.6 us for a load it waits for), and a step of 100 thread groups takes as long as one of a single group (docs/gpu-av1-decoder.md "What a chain of dependent steps costs on the console") |
 
 **rav1g's envelope during 4K AV1 playback in Bale** ("Now: rav1g's envelope" in
 [Bale's docs/resource-budget.md](https://github.com/getbale/bale-for-silo/blob/main/docs/resource-budget.md)).

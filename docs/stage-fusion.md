@@ -60,7 +60,7 @@ its fork would change.
   one-sample chroma ring and one output column around each group, which other groups compute. Taking
   them means recomputing CDEF (direction search included) for the neighbouring 8x8 blocks' edges, in
   every fusion target (CDEF, superres, loop restoration, the plain copy). A separate pass costs one
-  dependent step (~18 us) and a 25 MB read and has none of that (option C below).
+  dependent step (about 5 us) and a 25 MB read and has none of that (option C below).
 
 ## What Bale's stage computes today
 
@@ -151,7 +151,7 @@ writes the frame buffer instead of the 4K image (the same 24.9 MB). Film grain (
 to the frame before the downscale: the grain pass writes a 4K frame into the decoder's back buffer
 (24.9 MB written and read again), or, later, grain is computed per sample inside the display pass
 (the grain block's template offset and the overlap blend are known per sample). One dependent step
-(~18 us). The copy pass of frames without a postfilter disappears.
+(about 5 us). The copy pass of frames without a postfilter disappears.
 
 **C. rav1g: inside the last postfilter stage.** As B, but each CDEF group (64x32 luma, 32x16 chroma)
 writes its own output pixels. At 2:1 its 32x16 output pixels cover its luma exactly, but the bilinear
@@ -266,7 +266,7 @@ the colour tags assumed for "unspecified" are settings, and `Rav1gFrame::color` 
   path (a texture shaders may not write:
   logged, no frame written), the container's colour tags, the Hable curve and desaturation, Bale's
   `gammachroma` math. `Rav1gFrame::color` still describes the stream.
-- **Cost on rav1g's queue**: one dependent step (~18 us), a read of the frame buffer (24.9 MB at 4K
+- **Cost on rav1g's queue**: one dependent step (about 5 us), a read of the frame buffer (24.9 MB at 4K
   10-bit) and a 6.2 MB write at 1080p, and the arithmetic of 8.3 M source-pixel evaluations, against
   the fused output stores (frames with CDEF) or the 49.8 MB copy (frames without a postfilter) of
   today. Registers (`shader_regs`, gfx1030 wave64): 60 VGPRs, 15 KB of group memory, 8 waves a SIMD

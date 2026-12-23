@@ -81,7 +81,7 @@ pub extern "C" fn av1_shader_variant() -> *const std::ffi::c_char {
 ///
 /// Before (`-frontmergelegacy`, retired after its console A/B) these were five steps: the grid; gen_pred_blocks;
 /// the clear with the sort; and later the edge lists in front of the loop filter and the CDEF lists in front of
-/// CDEF. Each dependent step costs about 18 us fixed plus the latency of its slowest group on the console
+/// CDEF. Each dependent step costs about 5 us fixed plus the time of its slowest group on the console
 /// (AGENTS.md, "Dependent dispatches"). gen_pred_blocks and the list passes are latency-bound walks of the mode
 /// info that leave the GPU mostly idle; the clear (25 MB at 4K 10-bit) is bound by memory bandwidth: in one step
 /// they overlap. The clear goes with the longer of the two steps (the lists and gen_pred_blocks, ~0.25 ms on a 4K
