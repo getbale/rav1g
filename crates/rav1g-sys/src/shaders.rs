@@ -9,8 +9,8 @@
 //! The bytecode of the shaders, as a table by name: the shader library of the host
 //! (`crates/rav1g/src/host/compute.rs`) makes its pipelines from it.
 //!
-//! `build.rs` writes the table from `shaders.txt` (the names, in the order the library creates the
-//! pipelines) and the DXC build in `RAV1G_SHADER_DIR`: one `include_bytes!` of
+//! `build.rs` writes the table from `shaders.txt` (the names, in the order of the host's
+//! `create_tasks`) and the DXC build in `RAV1G_SHADER_DIR`: one `include_bytes!` of
 //! `dx/shaders/dxil/<name>.dxil` per shader, so the library has the files DXC wrote, byte for byte.
 //! [`SHADERS`] is the default set. With the feature `shader-pick` there is `SHADERS_OD` as well, the
 //! DXC `-Od` set from `dx/shaders/dxil_od`, in the same order (docs/test-player.md, "Shader pick").

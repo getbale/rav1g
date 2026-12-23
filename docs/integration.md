@@ -273,7 +273,10 @@ output fence. Nothing has to be reset between streams.
 The decoder has 96 compute pipeline states. The driver compiles each one when it is created: on the
 console all of them take 8.5 s on 4 threads (31 s of CPU, 2026-11-28) and about 80 MiB of app memory,
 the slowest being the three display passes (2.1, 1.7 and 1.4 s) and the 64-point transforms (about 1.1 s
-each). A pipeline cache on disk would avoid that but removes the device on the console
+each). They are compiled in this order: what every stream needs, the display passes, the 10-bit states,
+the 8-bit ones, the rest, and the slowest first within each kind (`compile_rank` in `compute.rs`), so a
+decoder created while the device prepares finds more of its states ready. A pipeline cache on disk would
+avoid the work but removes the device on the console
 ([below](#a-pipeline-cache-on-disk-tried-and-taken-out-2026-11-18)). A stream needs far fewer than 96:
 one bit depth's states, at most one of the three display passes, film grain and super-resolution only
 when its sequence header has them, the scaled-reference inter states only when a reference has another
