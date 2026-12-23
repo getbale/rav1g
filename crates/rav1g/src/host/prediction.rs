@@ -16,8 +16,8 @@ use std::ffi::c_int;
 
 use super::blocks::{BLOCK_MAP_WARP, block_map_used};
 use super::core::{
-    alloc_constants, buffer, commands, perf_gpu_mark, perf_inter_begin, perf_inter_mark, pipeline, pipeline_layout,
-    stage_dump_active, stage_dump_data, stage_dump_fb, stage_dump_mode_info,
+    alloc_constants, buffer, commands, list_dispatches, perf_gpu_mark, perf_inter_begin, perf_inter_mark, pipeline,
+    pipeline_layout, stage_dump_active, stage_dump_data, stage_dump_fb, stage_dump_mode_info,
 };
 use super::frame::joined_runs;
 use super::tables::{
@@ -31,7 +31,7 @@ use super::types::{
     ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data, av1_perf_inter_tile,
     av1_stage_dump_region,
 };
-use crate::gpu::{BufferRef, Commands, MAX_GROUPS};
+use crate::gpu::{BufferRef, Commands};
 use crate::sys::{
     ALTREF_FRAME, AV1_COMMON, AV1_PERF_GPU_EXT_BORDERS, AV1_PERF_GPU_GEN_BLOCKS, AV1_PERF_GPU_INTER,
     AV1_PERF_GPU_INTRA, AV1_PERF_GPU_RECON, AV1_PERF_INTER_CHROMA_2X2, AV1_PERF_INTER_COMP_AVG,
@@ -631,10 +631,13 @@ impl InterPass<'_> {
                     self.commands.set_pipeline(pipeline(shader));
                 }
                 let w = work(i);
-                let wi_count = w.threads_per_record * count as u32;
-                self.commands.set_inline_constants(7, &[wi_count, offset as u32, w.width_log2, w.height_log2], 0);
-                self.commands.dispatch(wi_count.div_ceil(64), 1, 1);
-                self.detail.dispatch(AV1_PERF_GPU_INTER, section, i as c_int, w.width, w.height, count, wi_count);
+                for (first, count) in list_dispatches(count, w.threads_per_record as c_int) {
+                    let wi_count = w.threads_per_record * count as u32;
+                    let inline = [wi_count, (offset + first) as u32, w.width_log2, w.height_log2];
+                    self.commands.set_inline_constants(7, &inline, 0);
+                    self.commands.dispatch(wi_count.div_ceil(64), 1, 1);
+                    self.detail.dispatch(AV1_PERF_GPU_INTER, section, i as c_int, w.width, w.height, count, wi_count);
+                }
             }
             self.detail.section(section);
         }
@@ -653,13 +656,6 @@ unsafe fn list_range(offsets: *const c_int, i: usize) -> (c_int, c_int) {
         let offset = *offsets.add(i);
         (offset, *offsets.add(i + 1) - offset)
     }
-}
-
-/// The dispatches for a list of `count` blocks from `first` on whose shader has a thread group a block: where each
-/// starts and its blocks. A dispatch has room for [`MAX_GROUPS`] of them.
-fn block_dispatches(first: c_int, count: c_int) -> impl Iterator<Item = (c_int, c_int)> {
-    let most = MAX_GROUPS as c_int;
-    (0..count).step_by(MAX_GROUPS as usize).map(move |at| (first + at, (count - at).min(most)))
 }
 
 /// `av1_prediction_run_all` of the C++: records inter prediction, reconstruction and intra prediction
@@ -933,12 +929,12 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 let fb_base_offset = (*td.frame_buffer).base_offset as c_int;
                 for i in 0..ReconstructBlockSizes as usize {
                     let (offset, count) = list_range(recon_map, i);
-                    if count != 0 {
-                        let width_log2 = (i % 6) as c_int;
-                        let height_log2 = (i / 6) as c_int;
+                    let width_log2 = (i % 6) as c_int;
+                    let height_log2 = (i / 6) as c_int;
+                    for (first, count) in list_dispatches(count, 1 << (width_log2 + height_log2)) {
                         let wi_count = count << (width_log2 + height_log2);
                         // wi_count, pass_offset, width_log2, height_log2, fb_base_offset, five unused words
-                        let inline = [wi_count, offset, width_log2, height_log2, fb_base_offset, 0, 0, 0, 0, 0];
+                        let inline = [wi_count, offset + first, width_log2, height_log2, fb_base_offset, 0, 0, 0, 0, 0];
                         commands.set_inline_constants(5, &inline, 0);
                         commands.dispatch(((wi_count + 63) >> 6) as u32, 1, 1);
                         pass.detail.dispatch(
@@ -1008,8 +1004,9 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             shader = intra_filter;
                             commands.set_pipeline(pipeline(shader));
                         }
-                        for (offset, count) in block_dispatches(offset, count) {
-                            commands.set_inline_constants(5, &[count << 3, offset], 0);
+                        // A thread group a block.
+                        for (first, count) in list_dispatches(count, 64) {
+                            commands.set_inline_constants(5, &[count << 3, offset + first], 0);
                             commands.dispatch(count as u32, 1, 1);
                             td.intra_stats[0] += 1;
                         }
@@ -1112,26 +1109,6 @@ mod tests {
             bck_offset = quant_dist_lookup_table(i, 1 - order);
         }
         fwd_offset | (bck_offset << 4)
-    }
-
-    #[test]
-    fn a_long_list_of_blocks_takes_more_than_one_dispatch() {
-        let max = MAX_GROUPS as c_int;
-        assert_eq!(max, 65535);
-        // The most filter intra blocks a step of a 3840x2160 frame can have: a 4x4 block in every 8x8, between inter
-        // blocks.
-        let most = 3840 / 8 * (2160 / 8);
-        for count in [0, 1, max - 1, max, max + 1, 2 * max, most, 2 * max + 1] {
-            let parts: Vec<(c_int, c_int)> = block_dispatches(100, count).collect();
-            assert_eq!(parts.len() as c_int, (count + max - 1) / max);
-            let mut next = 100;
-            for (first, blocks) in parts {
-                assert_eq!(first, next);
-                assert!((1..=max).contains(&blocks));
-                next += blocks;
-            }
-            assert_eq!(next, 100 + count);
-        }
     }
 
     #[test]

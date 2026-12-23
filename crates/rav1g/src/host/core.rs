@@ -21,7 +21,7 @@ use super::memory::poison_constants;
 use super::types::{Av1Core, ComputeCommandBuffer, ComputeShader, GpuBufferObject, av1_stage_dump_region};
 use super::{perf, stage_dump};
 use crate::gpu::d3d12::com_ref;
-use crate::gpu::{BufferLocation, BufferRef, Commands, LayoutRef, PipelineRef};
+use crate::gpu::{BufferLocation, BufferRef, Commands, LayoutRef, MAX_GROUPS, PipelineRef};
 use crate::sys::{AV1_COMMON, HwFrameBuffer, HwOutputImage, av1_perf_inter_detail};
 
 /// The recording of the frame the decoder is building.
@@ -119,6 +119,13 @@ pub(crate) unsafe fn alloc_constants<T>(cb: &mut ComputeCommandBuffer) -> Consta
     // SAFETY: the caller's contract; a piece starts at a multiple of 256 bytes.
     let bytes = unsafe { alloc_constant_bytes(cb, size_of::<T>()) };
     Constants { data: bytes.data.cast(), location: bytes.location }
+}
+
+/// The dispatches for a list of `count` blocks whose shader has `threads` threads a block, in groups of 64: which block
+/// of the list each starts with, and its blocks. One dispatch, unless the list needs more than [`MAX_GROUPS`] groups.
+pub(crate) fn list_dispatches(count: c_int, threads: c_int) -> impl Iterator<Item = (c_int, c_int)> {
+    let most = (MAX_GROUPS as c_int * 64 / threads).max(1);
+    (0..count).step_by(most as usize).map(move |first| (first, (count - first).min(most)))
 }
 
 /// `av1_perf_gpu_mark`: a timestamp behind a stage (nothing without a timing callback).
@@ -260,4 +267,34 @@ pub(crate) unsafe fn perf_inter_mark(dec: *mut Av1Core, stage: c_int, section: c
 pub(crate) unsafe fn stage_dump_mode_info(dec: *mut Av1Core, cm: *mut AV1_COMMON) {
     // SAFETY: the caller's contract.
     unsafe { stage_dump::stage_dump_mode_info(dec, cm) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_of_blocks_takes_more_than_one_dispatch() {
+        let groups = MAX_GROUPS as c_int;
+        assert_eq!(groups, 65535);
+        // The most filter intra blocks a step of a 3840x2160 frame can have, a 4x4 block in every 8x8, between inter
+        // blocks; and the transform blocks of a lossless frame of the largest size of AV1's levels (A.3), 8192x4352.
+        let (filter_intra, lossless) = (3840 / 8 * (2160 / 8), 8192 * 4352 / 16 * 3 / 2);
+        // A thread a block, those of the transforms, a group a block, and a block of 128x128 with 4 threads a 4x4.
+        for threads in [1, 2, 4, 8, 16, 32, 64, 4096] {
+            let most = groups * 64 / threads;
+            for count in [0, 1, most - 1, most, most + 1, 2 * most, 2 * most + 1, filter_intra, lossless] {
+                let mut next = 0;
+                for (first, blocks) in list_dispatches(count, threads) {
+                    assert_eq!(first, next);
+                    assert!(blocks > 0 && (blocks * threads + 63) / 64 <= groups);
+                    next += blocks;
+                    // All groups are full, but for the last one of the list: a thread finds its block by its number.
+                    assert!(next == count || blocks * threads % 64 == 0);
+                }
+                assert_eq!(next, count);
+                assert_eq!(list_dispatches(count, threads).count() as c_int, (count + most - 1) / most);
+            }
+        }
+    }
 }

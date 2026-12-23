@@ -12,8 +12,8 @@
 use std::ffi::c_int;
 
 use super::core::{
-    alloc_constant_bytes, alloc_constants, buffer, commands, layout, perf_gpu_mark, pipeline, stage_dump_active,
-    stage_dump_residuals,
+    alloc_constant_bytes, alloc_constants, buffer, commands, layout, list_dispatches, perf_gpu_mark, pipeline,
+    stage_dump_active, stage_dump_residuals,
 };
 use super::frame::joined_runs;
 use super::tables::{TX_SIZE_HIGH, TX_SIZE_WIDE};
@@ -200,8 +200,10 @@ pub(crate) unsafe fn idct_run(dec: *mut Av1Core) {
             if matches!(tx_type as c_int, TX_4X4 | TX_4X8 | TX_8X4 | TX_8X8) {
                 // One lane per block; the small kernels encode the scans in the shader.
                 commands.set_pipeline(shader);
-                commands.set_inline_constants(5, &[offset, count], 0);
-                commands.dispatch((count as u32).div_ceil(64), 1, 1);
+                for (first, count) in list_dispatches(count, 1) {
+                    commands.set_inline_constants(5, &[offset + first, count], 0);
+                    commands.dispatch((count as u32).div_ceil(64), 1, 1);
+                }
                 continue;
             }
             // The lossless transform is 4x4.
@@ -209,11 +211,13 @@ pub(crate) unsafe fn idct_run(dec: *mut Av1Core) {
             let block_w = TX_SIZE_WIDE[tx_size] as usize;
             let block_h = TX_SIZE_HIGH[tx_size] as usize;
             let work_items_per_block = block_w.min(block_h) as c_int;
-            let inline = [offset, work_items_per_block * count];
             commands.set_pipeline(shader);
             commands.bind_constants(3, scans.location().offset(SCAN_STARTS[tx_size] as u64));
-            commands.set_inline_constants(5, &inline, 0);
-            commands.dispatch(((inline[1] + 63) / 64) as u32, 1, 1);
+            for (first, count) in list_dispatches(count, work_items_per_block) {
+                let threads = work_items_per_block * count;
+                commands.set_inline_constants(5, &[offset + first, threads], 0);
+                commands.dispatch((threads as u32).div_ceil(64), 1, 1);
+            }
         }
         commands.write_barrier(residuals);
         perf_gpu_mark(dec, AV1_PERF_GPU_IDCT);
