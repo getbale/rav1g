@@ -4668,6 +4668,11 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
                 }
             }),
             data_left: state.data_left,
+            tile_bytes: f
+                .tiles
+                .iter()
+                .filter_map(|group| Some(group.data.data.as_ref()?.len()))
+                .sum(),
             hdr: ParseHdrMetadata {
                 content_light: state.content_light.as_deref(),
                 mastering_display: state.mastering_display.as_deref(),

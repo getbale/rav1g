@@ -41,7 +41,7 @@ panic and the way the data is read are on a path that is taken.
 `upstream_diff.sh <checkout of rav1d at the commit>` holds the directory against upstream: every file
 is upstream's byte for byte, or one of the seventeen changed files below, or one of the five files of
 rav1g (`PATCHES.md`, `UPSTREAM`, `upstream_diff.sh`, `src/parse.rs`, `src/parse_stats.rs`). It writes the diff of the changed
-files (+2289 −5369 lines) for a review. CI runs it (job `rav1d`), and so does `testing/precheck.sh`.
+files (+2294 −5369 lines) for a review. CI runs it (job `rav1d`), and so does `testing/precheck.sh`.
 
 Size: 68 files, 1.5 MB, 40,000 lines here; upstream has 1,364 files (296 under `src`, 329,000 lines
 there).
@@ -199,7 +199,8 @@ under dav1d's licence, BSD-2-Clause.
   (`frame_end`). `Parser::wait` waits until no frame is in parse and keeps the state of the stream;
   `Parser::set_operating_point`, `Parser::frames` and `Parser::broken` are what their names say. A frame and a shown slot come with the place of their OBU in the data
   that was sent (`data_left`, which `Parser::send` sets for each OBU), for an application that
-  decides itself which frame of a temporal unit is output. `ParseColorCodes` (with a sequence header)
+  decides itself which frame of a temporal unit is output, and a frame with the bytes of its tiles
+  (`tile_bytes`), for one that sizes its memory by them. `ParseColorCodes` (with a sequence header)
   and `ParseHdrMetadata` (with a frame and a shown slot) are what the stream says about its colour, for
   the application to pass on: the parse does not use them. The data behind an error is parsed on, and
   nothing of the data of a call stays with the parser.
