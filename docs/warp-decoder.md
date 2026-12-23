@@ -647,8 +647,9 @@ during the flush only, twice in a row; and the whole stream with flushes right a
 twice, and behind the last unit. The frames out before a flush must be the first frames of the stream;
 those after it exactly the frames the model says a decoder started at the cut point puts out, with the
 md5 of their temporal units and the `SKIPPED` count of the model; a new decoder on the cut stream
-(`-anystart`) must put out the same. With one frame in parse also images refused for three units
-without a flush (`-refuse`): those frames are not out, every other frame is right. Same job, same three
+(`-anystart`) must put out the same. With one frame in parse also images refused for four units, two of
+them show_existing_frames, without a flush (`-refuse`): those frames are not out, every other frame is
+right, and no frame finds the command list still open (`DECODER ERROR: RECORD`). Same job, same three
 runs ([integration.md](integration.md), "Seeking").
 
 ### Memory check

@@ -17,7 +17,10 @@ use std::ffi::{c_int, c_void};
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::core::Interface;
 
-use super::frame::{commit_command_buffer, give_back_unused_image, prepare_command_buffer, release_unsubmitted_frame};
+use super::frame::{
+    commit_command_buffer, discard_command_buffer, give_back_unused_image, prepare_command_buffer,
+    release_unsubmitted_frame,
+};
 use super::log::log;
 use super::output::{copy_output, output_image};
 use super::perf::{av1_perf_ticks, perf_add, perf_callback, perf_collect, perf_now, ticks_to_ms};
@@ -403,7 +406,12 @@ pub(crate) unsafe fn decode_sef_begin(
             let info = format!("show_existing_frame film_grain={}", td.do_filmgrain);
             set_dump_info(td, &info);
         }
-        output_image(dec, cm, fb)
+        let image_state = output_image(dec, cm, fb);
+        if image_state == 2 {
+            // No image, so nothing to submit. (A frame that is decoded is submitted without its image.)
+            discard_command_buffer(dec);
+        }
+        image_state
     }
 }
 

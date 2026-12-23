@@ -33,9 +33,11 @@ What is checked, each case a task of rav1g-dec with -save_md5:
 
 Two more tasks: the whole stream with -flush 0,0,<end> (a flush right after the creation, twice, and one
 behind the last unit with frames in flight: the frames out are a prefix of the stream), and, with one
-frame in parse, images refused for three temporal units without a flush (-refuse, -continue_on_error):
-those frames are decoded and not output, each such call returns "Failed to allocate output frame.", and
-the frames that follow are right (a refused image costs the output of its frame, not its references).
+frame in parse, images refused for four temporal units without a flush (-refuse, -continue_on_error), two
+show_existing_frames, an inter frame and a key frame: those frames are decoded and not output, each such
+call returns "Failed to allocate output frame.", and the frames that follow are right (a refused image
+costs the output of its frame, not its references). In no task may the decoder say that the command list
+of a frame does not start (RECORD: a frame before it left the list open).
 
 With --frames-in-parse N the tasks get -parseframes N -t N.
 
@@ -71,8 +73,9 @@ POST = 16
 OTHERS = ('inflight', 'seq', 'refuse', 'back', 'twice')
 FLAGS = {'inflight': '', 'seq': '', 'fork': '-flushdrain -flushrefuse', 'refuse': '-flushrefuse', 'back': '',
          'twice': ''}
-# -refuse: the units whose images are refused (one frame in parse: those units' frames).
-REFUSED = (4, 9, 16)
+# -refuse: the units whose images are refused (one frame in parse: those units' frames). Units 4 and 6 are
+# show_existing_frames, which are recorded for their image alone, 9 an inter frame and 16 a key frame.
+REFUSED = (4, 6, 9, 16)
 
 
 class Failed(Exception):
@@ -237,6 +240,10 @@ def run_tool(args, cases, problems):
         problems.append('%s: no decoder of the run says that it has %d frames in parse' % (label, args.frames_in_parse))
     if DEVICE_REMOVED in text:
         problems.append('%s: a task lost the D3D12 device' % label)
+    open_lists = len(re.findall(r'^DECODER ERROR: RECORD', text, re.M))
+    if open_lists:
+        problems.append('%s: the command list did not start for %d frames (the "DECODER ERROR: RECORD" lines)' % (
+            label, open_lists))
     if done.returncode != 0:
         problems.append('%s: exit code %d, 0 was expected (no decode error)' % (label, done.returncode))
     # The lines of a task come between its BEGIN and its RESULT.

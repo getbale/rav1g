@@ -28,8 +28,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DEVICE_REMOVED, DXGI_MEMORY_SEGMENT_GROUP,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+    IDXGIFactory4,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObjectEx};
 use windows::core::{IUnknown, Interface};
@@ -1098,10 +1099,14 @@ pub struct CommandList {
 
 impl CommandList {
     /// Starts the recording of a frame on the allocator of its slot. The list is closed between two
-    /// frames, so the call does not fail for a reason the decoder could act on.
-    pub fn reset(&self, allocator: &CommandAllocator) {
+    /// frames, so an error is one of the decoder (a list that is still open goes on with the allocator it
+    /// was started on) or the removal of the device, which is not returned: it shows elsewhere.
+    pub fn reset(&self, allocator: &CommandAllocator) -> windows::core::Result<()> {
         // SAFETY: a plain call on a live list with a live allocator.
-        let _ = unsafe { self.list.Reset(&allocator.allocator, None) };
+        match unsafe { self.list.Reset(&allocator.allocator, None) } {
+            Err(error) if error.code() == DXGI_ERROR_DEVICE_REMOVED => Ok(()),
+            result => result,
+        }
     }
 
     /// Ends the recording of a frame. An error of the recording shows as the removal of the device.

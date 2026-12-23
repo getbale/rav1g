@@ -143,11 +143,25 @@ pub(crate) unsafe fn prepare_command_buffer(dec: *mut Av1Core) {
         let allocator = allocator.expect("a slot has its command allocator");
         let list = wrapped_ref::<_, CommandList>(&(*dec).compute.command_list).expect("the decoder has its list");
         allocator.reset();
-        list.reset(allocator);
+        if let Err(error) = list.reset(allocator) {
+            super::log::log(true, &format!("RECORD the command list of a frame does not start: {error}"));
+        }
         (*td).command_buffer.cb_ptr = 0;
 
         perf_begin_command_buffer(dec, td);
     }
+}
+
+/// The recording that [`prepare_command_buffer`] started is given up: the list is closed and not submitted,
+/// so that the next frame can start it on its own allocator. The slot or output context stays with the
+/// caller ([`release_unsubmitted_frame`]).
+///
+/// # Safety
+/// As for [`prepare_command_buffer`], after it and in place of [`commit_command_buffer`].
+pub(crate) unsafe fn discard_command_buffer(dec: *mut Av1Core) {
+    // SAFETY: the caller's contract.
+    let list = unsafe { wrapped_ref::<_, CommandList>(&(*dec).compute.command_list) };
+    list.expect("the decoder has its list").close_quietly();
 }
 
 /// `av1_commit_command_buffer` of the C++: closes the command list, submits it, and sets the slot's fence
