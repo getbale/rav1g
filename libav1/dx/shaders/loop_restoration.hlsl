@@ -14,6 +14,7 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#include "int24.h"
 #include "restoration.h"
 
 #define Round2(value, n) (((value) + (((1 << (n)) >> 1))) >> (n))
@@ -133,33 +134,33 @@ int wiener_filter(uint lx, uint ly, int unit_id, int bit_depth) {
   const int limit = (1 << (bit_depth + 1 + FILTER_BITS - InterRound0)) - 1;
   const int horizontal_bias = 1 << (bit_depth + FILTER_BITS - 1);
   const int offset = unit_id * 64;
-  const int4 hfilter0 = LrWiener.Load4(offset + 0);
-  const int4 hfilter1 = LrWiener.Load4(offset + 16);
+  const int4 hfilter0 = i24((int4)LrWiener.Load4(offset + 0));
+  const int4 hfilter1 = i24((int4)LrWiener.Load4(offset + 16));
 
   for (uint r = ly; r < INPUT_HEIGHT; r += WG_HEIGHT) {
     int s = (input_sample(lx + 4, r) << 7) + horizontal_bias;
-    s += hfilter0.x * input_sample(lx + 1, r);
-    s += hfilter0.y * input_sample(lx + 2, r);
-    s += hfilter0.z * input_sample(lx + 3, r);
-    s += hfilter0.w * input_sample(lx + 4, r);
-    s += hfilter1.x * input_sample(lx + 5, r);
-    s += hfilter1.y * input_sample(lx + 6, r);
-    s += hfilter1.z * input_sample(lx + 7, r);
+    s += hfilter0.x * i24(input_sample(lx + 1, r));
+    s += hfilter0.y * i24(input_sample(lx + 2, r));
+    s += hfilter0.z * i24(input_sample(lx + 3, r));
+    s += hfilter0.w * i24(input_sample(lx + 4, r));
+    s += hfilter1.x * i24(input_sample(lx + 5, r));
+    s += hfilter1.y * i24(input_sample(lx + 6, r));
+    s += hfilter1.z * i24(input_sample(lx + 7, r));
     work[wiener_index(lx, r)] = clamp(Round2(s, InterRound0), 0, limit);
   }
 
   GroupMemoryBarrierWithGroupSync();
 
-  const int4 vfilter0 = LrWiener.Load4(offset + 32);
-  const int4 vfilter1 = LrWiener.Load4(offset + 48);
+  const int4 vfilter0 = i24((int4)LrWiener.Load4(offset + 32));
+  const int4 vfilter1 = i24((int4)LrWiener.Load4(offset + 48));
   int s = (wiener_sample(lx, ly + 3) << 7) - (1 << (bit_depth + InterRound1 - 1));
-  s += vfilter0.x * wiener_sample(lx, ly + 0);
-  s += vfilter0.y * wiener_sample(lx, ly + 1);
-  s += vfilter0.z * wiener_sample(lx, ly + 2);
-  s += vfilter0.w * wiener_sample(lx, ly + 3);
-  s += vfilter1.x * wiener_sample(lx, ly + 4);
-  s += vfilter1.y * wiener_sample(lx, ly + 5);
-  s += vfilter1.z * wiener_sample(lx, ly + 6);
+  s += vfilter0.x * i24(wiener_sample(lx, ly + 0));
+  s += vfilter0.y * i24(wiener_sample(lx, ly + 1));
+  s += vfilter0.z * i24(wiener_sample(lx, ly + 2));
+  s += vfilter0.w * i24(wiener_sample(lx, ly + 3));
+  s += vfilter1.x * i24(wiener_sample(lx, ly + 4));
+  s += vfilter1.y * i24(wiener_sample(lx, ly + 5));
+  s += vfilter1.z * i24(wiener_sample(lx, ly + 6));
   return Round2(s, InterRound1);
 }
 
@@ -175,7 +176,7 @@ uint lookup_sgr_a2(uint z) {
 
 uint2 source_column3(uint x, uint y) {
   const uint3 samples = uint3(input_sample(x, y), input_sample(x, y + 1), input_sample(x, y + 2));
-  const uint3 squares = samples * samples;
+  const uint3 squares = u24(samples) * u24(samples);
   return uint2(samples.x + samples.y + samples.z, squares.x + squares.y + squares.z);
 }
 
@@ -198,7 +199,8 @@ void vertical_sums(uint id, bool use3) {
     const uint2 middle = source_column3(x + 1, y + 1);
     const uint above = input_sample(x + 1, y);
     const uint below = input_sample(x + 1, y + 4);
-    store_column(COLUMN5_BASE + idx, COLUMN5_COUNT, middle + uint2(above + below, above * above + below * below));
+    const uint2 outer = uint2(above + below, u24(above) * u24(above) + u24(below) * u24(below));
+    store_column(COLUMN5_BASE + idx, COLUMN5_COUNT, middle + outer);
     if (use3 && x > 0 && x < COLUMN5_WIDTH - 1) {
       store_column(COLUMN3_BASE + y * COLUMN3_WIDTH + x - 1, COLUMN3_COUNT, middle);
     }
@@ -214,10 +216,12 @@ void vertical_sums(uint id, bool use3) {
 
 uint pack_box(uint2 sums, uint area, uint reciprocal, uint strength, uint2 shifts, uint2 rounding) {
   const uint2 normalized = (sums + rounding) >> shifts;
-  const uint variance = max(0, int(normalized.y * area - normalized.x * normalized.x));
-  const uint z = Round2(variance * strength, SGRPROJ_MTABLE_BITS);
+  const uint variance = max(0, int(u24(normalized.y) * area - u24(normalized.x) * u24(normalized.x)));
+  const uint z = Round2(u24(variance) * u24(strength), SGRPROJ_MTABLE_BITS);
   const uint a2 = lookup_sgr_a2(min(z, 255u));
-  const uint b2 = ((1 << SGRPROJ_SGR_BITS) - a2) * sums.x * reciprocal;
+  // The first product fits 24 bits up to 10 bits a sample, the depths of the decoder: at most 255 * 25 * 1023.
+  // With 12 bits it would not.
+  const uint b2 = u24(u24((1 << SGRPROJ_SGR_BITS) - a2) * u24(sums.x)) * reciprocal;
   // a2 can equal 256. Rounded b2 is bounded by 256 times the largest sample and fits above it.
   return a2 | (Round2(b2, SGRPROJ_RECIP_BITS) << 9);
 }
@@ -272,7 +276,7 @@ int box_filter5(uint x, uint y, uint sample) {
     coefficients += filter5_row(row, x);
   }
   const uint shift = even ? 5 : 4;
-  const uint v = coefficients.x * sample + coefficients.y;
+  const uint v = u24(coefficients.x) * u24(sample) + coefficients.y;
   return Round2(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS);
 }
 
@@ -284,7 +288,7 @@ int box_filter3(uint x, uint y, uint sample, uint box_base) {
       coefficients += (dx == 1 || dy == 1 ? 4u : 3u) * box;
     }
   }
-  const uint v = coefficients.x * sample + coefficients.y;
+  const uint v = u24(coefficients.x) * u24(sample) + coefficients.y;
   return Round2(v, SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS);
 }
 
@@ -323,7 +327,7 @@ int sgr_filter(uint lx, uint ly, uint id, int4 rType, int bit_depth) {
   const int w0 = rType.y;
   const int w1 = rType.z;
   const int w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
-  const int v = w1 * u + w0 * filtered5 + w2 * filtered3;
+  const int v = i24(w1) * i24(u) + i24(w0) * i24(filtered5) + i24(w2) * i24(filtered3);
   return Round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
 }
 #endif
