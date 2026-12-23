@@ -14,7 +14,7 @@ use rav1g::switches::{PanicTest, Poison};
 
 // The player's values (testing/player_common/cmd_parser.h, decoder_creator.h).
 pub const SLOTS_MIN: i32 = 2;
-pub const SLOTS_MAX: i32 = 4;
+pub const SLOTS_MAX: i32 = 8;
 /// -parseframes: the most frames a decoder parses at the same time.
 pub const PARSE_FRAMES_MAX: i32 = 4;
 pub const LOWMEM_ALL: i32 = 7;

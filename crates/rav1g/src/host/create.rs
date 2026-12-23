@@ -37,9 +37,10 @@ use super::stage_buffers::{
     initial_map_bytes,
 };
 use super::types::{
-    Av1Core, DeviceOnly, DeviceOnlyConst, DeviceUpload, FrameThreadDataCount, FrameThreadDataDefault, GpuBufferObject,
-    HostRW, ImagePoolSize, IntraTypeCount, MemoryType, OutputCbSize, OutputThreadDataCount, ReadBack,
-    RefFrameBufferCount, RefFrameBufferCountSharedBack, UploadUAV, av1_frame_thread_data,
+    Av1Core, DeviceOnly, DeviceOnlyConst, DeviceUpload, FrameThreadDataCount, FrameThreadDataDefault,
+    FrameThreadDataLarge, GpuBufferObject, HostRW, ImagePoolSize, IntraTypeCount, MemoryType, OutputCbSize,
+    OutputThreadDataCount, ReadBack, RefFrameBufferCount, RefFrameBufferCountSharedBack, UploadUAV,
+    av1_frame_thread_data,
 };
 use crate::gpu::d3d12::{com_ref, com_release, com_store, wrapped_ref};
 use crate::gpu::{self, CommandAllocator, Device, Event, SemiPlanar, VideoMemory, create_hardware_device};
@@ -233,7 +234,7 @@ impl ParsePlan {
             // the device buffers stay the same (the pools and slots do not grow with it). A frame in
             // parse holds a slot: never more of them than slots (four by default above 2560x1440).
             if large && threads >= 2 && (cfg.frame_slots == 0 || cfg.frame_slots >= 3) {
-                let slots = if cfg.frame_slots == 0 { FrameThreadDataCount } else { frame_slots_from_cfg(cfg) };
+                let slots = if cfg.frame_slots == 0 { FrameThreadDataLarge } else { frame_slots_from_cfg(cfg) };
                 threads.min(FRAMES_IN_PARSE_MAX).min(slots)
             } else {
                 1
@@ -242,8 +243,8 @@ impl ParsePlan {
             cfg.frames_in_parse.min(FRAMES_IN_PARSE_MAX).min(threads)
         };
         let slots = match cfg.frame_slots {
-            0 if large => FrameThreadDataCount,
-            0 => (frames + 1).clamp(FrameThreadDataDefault, FrameThreadDataCount),
+            0 if large => FrameThreadDataLarge,
+            0 => (frames + 1).clamp(FrameThreadDataDefault, FrameThreadDataLarge),
             _ => frame_slots_from_cfg(cfg),
         };
         ParsePlan { threads, frames, slots }
@@ -1963,7 +1964,7 @@ mod tests {
         (cfg.frame_slots, cfg.threads) = (0, 0);
         (cfg.width, cfg.height) = (0, 0);
         assert_eq!(frame_slots_from_cfg(&cfg), 2);
-        for (asked, slots) in [(1, 2), (3, 3), (4, 4), (9, 4), (-1, 2)] {
+        for (asked, slots) in [(1, 2), (3, 3), (4, 4), (8, 8), (9, 8), (-1, 2)] {
             cfg.frame_slots = asked;
             assert_eq!(frame_slots_from_cfg(&cfg), slots);
         }
@@ -1994,9 +1995,17 @@ mod tests {
         assert_eq!((rcfg.ref_fb_count, rcfg.low_memory), (13, 0));
         // The frame buffer bound at the recording: no buffer for the slots above two, and never fewer
         // than a decoder with two slots has. Without the shared back buffer the part changes nothing.
-        for (parts, slots, buffers) in
-            [(35, 3, 10), (35, 4, 10), (35, 2, 10), (3, 4, 12), (32, 3, 13), (32, 4, 14), (39, 3, 10)]
-        {
+        for (parts, slots, buffers) in [
+            (35, 3, 10),
+            (35, 4, 10),
+            (35, 2, 10),
+            (3, 4, 12),
+            (32, 3, 13),
+            (32, 4, 14),
+            (39, 3, 10),
+            (39, 8, 10),
+            (3, 8, 16),
+        ] {
             (cfg.low_memory, cfg.frame_slots) = (parts, slots);
             let rcfg = ResourceConfig::from_cfg(&cfg);
             assert_eq!((rcfg.ref_fb_count, rcfg.low_memory), (buffers, parts), "parts {parts}, {slots} slots");

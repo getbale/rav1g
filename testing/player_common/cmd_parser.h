@@ -27,7 +27,7 @@
 // -slots: the decoder's pipeline slots (aom_codec_dec_cfg_t::frame_slots).
 // (A task without -slots uses the library default.)
 #define PLAYER_SLOTS_MIN 2
-#define PLAYER_SLOTS_MAX 4
+#define PLAYER_SLOTS_MAX 8
 // -parseframes: the frames whose parse may run at the same time (Rav1gSettings::frames_in_parse), 1 to
 // RAV1G_FRAMES_IN_PARSE_MAX; 0 is the library's default for the frame size (1 up to 2560x1440, 2 above),
 // which a task without the flag gets.
