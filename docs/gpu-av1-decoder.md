@@ -2092,3 +2092,6 @@ its cases. So:
   constant or by something that follows from the group's number.
 - **The md5 lists on the console come before its timing for every change of a shader.** No other device has shown this
   fault, and the wrong shader was faster than the right one.
+- **The shader build refuses such a branch** (`testing/shader_cache/group_branch.py`, which reads DXC's listings). It finds
+  three in the wrong shader and none in the right one. Of the decoder's other shaders the two of super-resolution have
+  one or two; their pictures are right on the console, and they are named there. So not every such branch goes wrong.

@@ -29,6 +29,9 @@ import time
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # testing/language_bar loads this file by its path
+import group_branch  # noqa: E402
+
 REPO = os.path.normpath(os.path.join(HERE, '..', '..'))
 SHADERS = os.path.join(REPO, 'libav1', 'dx', 'shaders')
 FORMAT = 2  # of the key material and of a cache entry; a change makes every key new
@@ -430,6 +433,10 @@ def command_build(args):
             meta = json.load(f)
         if meta.get('wide'):
             fail('%s: the cache entry has 64-bit values in its code (%s)' % (name, meta['wide']))
+        branches = group_branch.find_in(listing)
+        if branches and name not in group_branch.RIGHT_ON_THE_CONSOLE:
+            fail('%s: a branch that the console\'s compiler can take the wrong way (group_branch.py): %s' %
+                 (name, '; '.join(branches)))
         digest = copy_bytecode(bytecode, os.path.join(bytecodes, name + '.dxil'), meta['bytecode_sha256'])
         if args.listings:
             shutil.copyfile(listing, os.path.join(args.listings, name + '.asm'))
