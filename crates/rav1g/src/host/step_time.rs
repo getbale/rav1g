@@ -54,8 +54,9 @@ struct Config {
 }
 
 static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
-/// Experiment: how the intra steps run: -intrastepmin <10000 * part + min_steps>. 0: a dispatch and a barrier each; else
-/// all in one dispatch of 8 * part thread groups.
+/// Experiment: how the intra steps run: -intrastepmin <10000 * part + min_steps>, part = 1000 * options + groups. groups 0: a
+/// dispatch and a barrier for each step, options is the variant of the shader (0 to 4); else all steps in one dispatch of
+/// 8 * groups thread groups, options & 1: one thread polls with an atomic operation, & 2: with no limit (software devices).
 static PART: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(52);
 pub(crate) fn part() -> c_int {
     PART.load(Ordering::Relaxed)

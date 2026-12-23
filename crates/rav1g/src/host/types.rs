@@ -123,6 +123,8 @@ pub struct compute_shader_lib {
     pub shader_intra_lean_hbd: ComputeShader,
     pub shader_intra_flow: ComputeShader,
     pub shader_intra_flow_hbd: ComputeShader,
+    /// Experiment: other formulations of `shader_intra_lean` (INTRA_VARIANT 1 to 4), for 8 bits and for more.
+    pub shader_intra_variants: [[ComputeShader; 2]; 4],
     pub shader_filmgrain_filter: ComputeShader,
     pub shader_copy_plane: ComputeShader,
     pub shader_copy_plane_10bit10x3: ComputeShader,

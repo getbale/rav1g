@@ -891,10 +891,16 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
         if td.intra_iters >= 0 || have_recon {
             let constants = alloc_constants::<IntraData>(&mut td.command_buffer);
             let data = constants.data;
-            let intra_main: *const ComputeShader = if td.is_hbd != 0 {
-                &raw const (*lib).shader_intra_lean_hbd
-            } else {
-                &raw const (*lib).shader_intra_lean
+            // Experiment: thread groups of the one dispatch of all steps by eight (0: a dispatch for each step), and the options:
+            // of the former how it waits, else the variant of the shader.
+            let part = super::step_time::part();
+            let (options, flow) = (part / 1000, part % 1000);
+            let intra_main: *const ComputeShader = match (options, td.is_hbd != 0) {
+                (1..=4, hbd) if flow == 0 => {
+                    &raw const (*lib).shader_intra_variants[options as usize - 1][usize::from(hbd)]
+                }
+                (_, true) => &raw const (*lib).shader_intra_lean_hbd,
+                (_, false) => &raw const (*lib).shader_intra_lean,
             };
 
             (*data).flags[0] = c_int::from((*cm).seq_params.enable_intra_edge_filter);
@@ -966,13 +972,18 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 // The lists of the wavefront: per iteration a list for each size of a transform block (64x64 down to
                 // 4x4 by area) and each kind of prediction, then the filter intra blocks.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
-                let flow = super::step_time::part();
                 if flow != 0 {
+                    // The counter of a step and what it is at behind the step: 127 of them in turn, 256 bytes apart. They only count
+                    // up; the one of a step moves on when the 126 steps behind it are done, and nobody waits for it any more.
+                    let counter = |it: c_int| (it % 127) as usize;
+                    let address = |it: c_int| 256 * (1 + counter(it) as u32);
                     let mut pieces: Vec<[u32; 4]> = Vec::new();
                     for it in 0..=td.intra_iters {
                         let base = (it * IntraTypeCount) as usize;
-                        let step = it as u32;
-                        let wait = if it == 0 { 0 } else { (*dec).intra_done[it as usize - 1] };
+                        let (step, wait) = match it {
+                            0 => (address(0), 0),
+                            _ => (address(it) | address(it - 1) << 16, (*dec).intra_done[counter(it - 1)]),
+                        };
                         let before = pieces.len();
                         let mut add = |(first, count): (c_int, c_int), log2: u32, kind: c_int| {
                             let (first, count) = (first as u32, count as u32);
@@ -1002,7 +1013,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         }
                         let added = pieces.len() - before;
                         assert!(added != 0, "a wavefront iteration has blocks");
-                        let done = &mut (*dec).intra_done[it as usize];
+                        let done = &mut (*dec).intra_done[counter(it)];
                         *done = done.wrapping_add(added as u32);
                     }
                     let bytes = size_of_val(&pieces[..]);
@@ -1016,7 +1027,11 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     };
                     commands.set_pipeline(pipeline(shader));
                     commands.bind_read(3, table.location);
-                    commands.set_inline_constants(7, &[pieces.len() as u32, (*dec).intra_ticket], 0);
+                    // How often a thread group may look at a counter in a frame, all of its waits together: behind that it goes on, and
+                    // the picture is wrong. On the console a look is about a microsecond; a software device needs more of them.
+                    let looks = if options & 2 != 0 { 1u32 << 30 } else { 1 << 17 };
+                    let inline = [pieces.len() as u32, (*dec).intra_ticket, (options & 1) as u32, looks];
+                    commands.set_inline_constants(7, &inline, 0);
                     commands.dispatch(groups, 1, 1);
                     // Every group takes a number behind the last piece before it ends.
                     (*dec).intra_ticket = (*dec).intra_ticket.wrapping_add(pieces.len() as u32 + groups);

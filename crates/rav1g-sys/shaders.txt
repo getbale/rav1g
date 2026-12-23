@@ -66,6 +66,14 @@ intra_lean
 intra_lean_hbd
 intra_flow
 intra_flow_hbd
+intra_lean_v1
+intra_lean_v1_hbd
+intra_lean_v2
+intra_lean_v2_hbd
+intra_lean_v3
+intra_lean_v3_hbd
+intra_lean_v4
+intra_lean_v4_hbd
 inter_ext_borders_hbd
 reconstruct_block_hbd
 loopfilter_vert_hbd
