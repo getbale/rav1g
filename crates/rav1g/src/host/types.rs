@@ -466,9 +466,9 @@ impl av1_frame_thread_data {
 
 /// Work items: one per frame in flight (at most `FrameThreadDataCount`, each holds a slot) and one per
 /// show_existing_frame copy in flight (at most `OutputThreadDataCount`, each holds an output context).
-pub const GpuItemPoolSize: usize = 8;
+pub const GpuItemPoolSize: usize = (FrameThreadDataCount + 2 * OutputThreadDataCount) as usize;
 /// The most frame buffers a decoder has: `RefFrameBufferCount` and one for each slot above two.
-pub const FrameBufferPoolSize: usize = 14;
+pub const FrameBufferPoolSize: usize = (RefFrameBufferCount + FrameThreadDataCount - FrameThreadDataDefault) as usize;
 
 pub struct Av1Core {
     pub compute: dx_compute_context,
@@ -520,7 +520,7 @@ pub struct Av1Core {
     pub palette_size: usize,
     pub memory_available_cb: ::std::option::Option<unsafe extern "C" fn(priv_: *mut c_void) -> i64>,
     pub memory_available_priv: *mut c_void,
-    pub frame_thread_data: [av1_frame_thread_data; 4],
+    pub frame_thread_data: [av1_frame_thread_data; FrameThreadDataCount as usize],
     pub frame_slots: c_int,
     pub output_thread_data: [av1_frame_thread_data; 2],
     /// The slot (or output context) of the frame that is being recorded, for the stages; with one
@@ -729,12 +729,18 @@ pub const CompoundDiffUv: c_int = 6;
 pub const CompoundDiffUvGlobalWarp: c_int = 7;
 pub const CompoundGlobalWarp: c_int = 5;
 pub const CompoundMasked: c_int = 4;
-pub const DevMemPoolSize: c_int = 128;
+/// The buffers a decoder can create, those that take the place of a smaller one included: with eight slots 35 of two
+/// slots and 10 for each of the others, a palette buffer and three that grow a slot, and those of the pools.
+pub const DevMemPoolSize: c_int = 192;
 pub const DeviceOnly: c_int = 0;
 pub const DeviceOnlyConst: c_int = 4;
 pub const DeviceUpload: c_int = 1;
 pub const EntropyThreadCount: c_int = 8;
-pub const FrameThreadDataCount: c_int = 4;
+/// The pipeline slots a decoder can have.
+pub const FrameThreadDataCount: c_int = 8;
+const _: () = assert!(super::pool::SLOTS == FrameThreadDataCount as usize);
+/// The slots a decoder above 2560x1440 has by default, and the most any decoder has by default.
+pub const FrameThreadDataLarge: c_int = 4;
 pub const FrameThreadDataDefault: c_int = 2;
 pub const HostRW: c_int = 2;
 pub const ImagePoolSize: c_int = 16;
