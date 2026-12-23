@@ -40,6 +40,9 @@ pub struct av1_frame_thread_data {
     pub intra_push_loops: c_int,
     pub scale_factors: [ScaleFactor; 8],
     pub scale_enable: c_int,
+    /// The 64x64 luma areas with a block that has residuals, a byte each, `residual_cols` in a row.
+    pub tile_residual_areas: *mut u8,
+    pub residual_cols: c_int,
 }
 
 impl av1_frame_thread_data {

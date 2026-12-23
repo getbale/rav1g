@@ -191,6 +191,8 @@ pub struct Arena {
     /// The slot of the frame as `av1_mi_push_block` reads it, which the function finds through the data
     /// of a tile (`av1_tile_data::frame_data`).
     frame_data: Box<av1_frame_thread_data>,
+    /// `av1_frame_thread_data::residual_areas` of the host.
+    residual_areas: Buffer<u8>,
     /// The parser finished the frame without an error.
     pub ok: bool,
 }
@@ -236,9 +238,14 @@ impl Arena {
                 intra_push_loops: 0,
                 scale_factors: Default::default(),
                 scale_enable: 0,
+                tile_residual_areas: std::ptr::null_mut(),
+                residual_cols: (size.mi_cols + 31) >> 5 << 1,
             }),
+            residual_areas: Buffer::new((((size.mi_cols + 31) >> 5 << 1) * ((size.mi_rows + 31) >> 5 << 1)) as usize),
             ok: false,
         };
+        let mut arena = arena;
+        arena.frame_data.tile_residual_areas = arena.residual_areas.ptr();
         // SAFETY: the buffers, which nothing else works on. The edges are filled once: the host does not
         // clear them between frames either.
         unsafe {
@@ -266,14 +273,26 @@ impl Arena {
         arena
     }
 
+    /// The areas with residuals the sink marked (`av1_frame_thread_data::residual_areas`), and how many are in a row.
+    ///
+    /// # Safety
+    /// The frame is parsed: nothing writes them any more.
+    pub unsafe fn residual_areas(&self) -> (&[u8], usize) {
+        // SAFETY: the caller's contract.
+        (unsafe { self.residual_areas.values() }, self.frame_data.residual_cols as usize)
+    }
+
     /// The arena for another frame of the same size, cleared as the D3D12 host clears its slot for a
     /// frame (`crates/rav1g/src/host/frame.rs`): the data of the tiles. The host keeps the mode info grid of a frame of
     /// the same size, does not clear the records, the transform block records and the coefficients
     /// (the transform stage clears what it read), and starts a tile's block map in `setup_tile`. The timing run uses one arena for all frames, so that the parser writes memory the
     /// process already has; clearing only this keeps the profiles of that run on the parser.
     pub fn reset(&mut self, gm_warp: [c_int; 8]) {
-        // SAFETY: a buffer of the arena, which nothing else works on.
-        unsafe { self.tiles.ptr().write_bytes(0, self.tiles.len()) };
+        // SAFETY: the buffers of the arena, which nothing else works on.
+        unsafe {
+            self.tiles.ptr().write_bytes(0, self.tiles.len());
+            self.residual_areas.ptr().write_bytes(0, self.residual_areas.len());
+        }
         // The edges stay as the frame before left them, as in the host.
         self.wave_stamp += 1;
         for palettes in &self.palettes {

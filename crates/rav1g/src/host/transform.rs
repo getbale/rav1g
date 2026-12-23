@@ -12,7 +12,8 @@
 use std::ffi::c_int;
 
 use super::core::{
-    alloc_constant_bytes, alloc_constants, buffer, commands, layout, perf_gpu_mark, pipeline, stage_dump_residuals,
+    alloc_constant_bytes, alloc_constants, buffer, commands, layout, perf_gpu_mark, pipeline, stage_dump_active,
+    stage_dump_residuals,
 };
 use super::frame::joined_runs;
 use super::tables::{TX_SIZE_HIGH, TX_SIZE_WIDE};
@@ -107,18 +108,22 @@ pub(crate) unsafe fn idct_front(dec: *mut Av1Core) {
         commands.set_layout(shader.layout());
         commands.set_pipeline(shader);
         commands.bind_write(0, residuals.location());
-        // IDCT and prediction use these same planes of the coded frame. The 128-sample padding
-        // covers every destination block through the last superblock, including packed loads
-        // at the edges. Clear all three planes, also where there are no transform records.
-        // Each submitted frame clears its own extent before doing any IDCT or prediction.
-        let words = super::residual::clear_work_items(
-            (*(*dec).idct_residuals).size,
-            frame_buffer.planes[1].res_offset,
-            frame_buffer.planes[2].res_offset,
-        );
-        let value = [words, 0];
-        commands.set_inline_constants(1, &value, 0);
-        commands.dispatch(((value[0] + 63) / 64) as u32, 1, 1);
+        // The transforms write the blocks that have coefficients, and the predictions read the residuals of
+        // every block without `skip`. So the 64x64 areas with such a block are cleared, with their chroma
+        // (a stage dump of the residuals shows the planes, so it gets all of them cleared).
+        let all = stage_dump_active(dec);
+        let areas = || super::residual::clear_list(&td.residual_areas, td.residual_cols, all);
+        let count = areas().count();
+        if count != 0 {
+            let clear = alloc_constant_bytes(&mut td.command_buffer, (4 + count) * size_of::<u32>());
+            let words = std::slice::from_raw_parts_mut(clear.data.cast::<u32>(), 4 + count);
+            let planes = &frame_buffer.planes;
+            let layout = [planes[0].res_stride, planes[1].res_stride, planes[1].res_offset, planes[2].res_offset];
+            words[..4].copy_from_slice(&layout.map(|value| value as u32));
+            words[4..].iter_mut().zip(areas()).for_each(|(word, area)| *word = area);
+            commands.bind_constants(1, clear.location);
+            commands.dispatch(count as u32, 1, 1);
+        }
 
         let shader = pipeline(&raw const (*lib).shader_idct_sort);
         commands.set_layout(shader.layout());

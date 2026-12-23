@@ -210,7 +210,7 @@ impl ParsePlan {
             // parse are what spread it over the cores; most frames take their CDFs from a frame 3 or 4
             // back, not the one before. Console, idle state, 4 threads, 2 -> 4 frames in parse: a 100
             // Mbps 4K60 stream 53.4 -> 63.6 fps, 46 Mbps 4K50 63.0 -> 68.7, 40 Mbps 4K60 75.2 -> 80.4;
-            // the device buffers stay 488.4 MiB (the pools and slots do not grow with it). A frame in
+            // the device buffers stay the same (the pools and slots do not grow with it). A frame in
             // parse holds a slot: never more of them than slots (four by default above 2560x1440).
             if large && threads >= 2 && (cfg.frame_slots == 0 || cfg.frame_slots >= 3) {
                 let slots = if cfg.frame_slots == 0 { FrameThreadDataCount } else { frame_slots_from_cfg(cfg) };
@@ -450,12 +450,6 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         request!(assign, *units, mem.host(unit * max_rst_units_per_plane));
     }
 
-    let [_, (_, u), (_, v)] = super::residual::plane_layout(target_width, target_height);
-    request!(
-        assign,
-        dec.idct_residuals,
-        mem.buffer(super::residual::frame_bytes(u, v), DeviceOnly, c"idct_residuals", -1)
-    );
     // The buffers that grow with the frames (stage_buffers.rs): a part of the worst case, which is one
     // transform block and two prediction blocks for every 4x4 unit and a warp block for every 8x8.
     // The block index list of a slot (the last one): two words for every 4x4 unit of a plane. Intra transform
@@ -503,7 +497,12 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     // On narrow frames the output row pitch can be larger than the decoded row pitch.
     // Keep the entire staging layout ahead of the other frames in the pool.
     let staging_size = super::output::staging_size(target_width, target_height, hbd, cfg.semi_planar);
-    let back_buffer1_size = fb_size.max(staging_size);
+    // The residuals of a frame lie in back_buffer1 too (`dec.idct_residuals` is the pool): they are written
+    // and read in front of the loop filter, and everything that goes into the back buffer (CDEF, superres,
+    // film grain, the output staging) comes behind the prediction.
+    let [_, (_, u), (_, v)] = super::residual::plane_layout(target_width, target_height);
+    let residual_size = super::residual::frame_bytes(u, v) as c_int;
+    let back_buffer1_size = fb_size.max(staging_size).max(residual_size);
     dec.back_buffer1.size = back_buffer1_size as usize;
     dec.fb_offset = back_buffer1_size + dec.shared_back_buffer * fb_size;
     dec.enable_superres = cfg.enable_superres;
@@ -517,6 +516,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
             -1
         )
     );
+    dec.idct_residuals = dec.frame_buffer_pool;
 
     let cdef_blocks = target_width * target_height / 64 / 64;
 
@@ -589,7 +589,8 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     let grain_offsets = super::film_grain::GRAIN_BUFFER_TEMPLATE_BYTES
         + size_of::<i32>() * ((target_width / 32 + 4) * (target_height / 32 + 1)) as usize;
     // The constants of a frame (`core::alloc_constants`): a block or two of fixed size for each of its stages, about
-    // 35 KiB together, and the starts of the transform block lists of every tile.
+    // 36 KiB together, the list of the areas whose residuals are cleared (8 KiB at 3840x2160, 64 KiB at the most the
+    // shader takes), and the starts of the transform block lists of every tile.
     let constant_bytes = 128 * 1024 + super::transform::TILE_CONSTANT_BYTES * max_tiles as usize;
     for i in 0..cfg.gpu_pipeline_depth {
         let td = &mut dec.frame_thread_data[i as usize];
@@ -837,14 +838,15 @@ unsafe fn log_memory_summary(is_error: bool, label: &str, dec: &Av1Core, rcfg: &
     let buffers = mem.buffers();
     let total = mem.device_bytes();
     let shared = dec.shared_back_buffer != 0;
-    let staging_extra = dec.back_buffer1.size.saturating_sub(dec.fb_size as usize);
-    let staging_extra =
-        if staging_extra == 0 { String::new() } else { format!(", plus {staging_extra} bytes for output staging") };
+    let first_extra = match dec.back_buffer1.size.saturating_sub(dec.fb_size as usize) {
+        0 => String::new(),
+        extra => format!(", the first {extra} bytes larger for the residuals or the output staging"),
+    };
     log(
         is_error,
         &format!(
             "MEMORY {label}: {}x{} {}-bit, slots {}, frame buffers {} + {} back buffer{} of {} bytes ({:.1} MiB) \
-             each{staging_extra}; {} device buffers, {total} bytes ({:.1} MiB); host pool {} of {} bytes ({:.1} MiB) in use",
+             each{first_extra}; {} device buffers, {total} bytes ({:.1} MiB); host pool {} of {} bytes ({:.1} MiB) in use",
             rcfg.width as u32,
             rcfg.height as u32,
             rcfg.bitdepth as u32,
@@ -1899,12 +1901,18 @@ mod tests {
     }
 
     #[test]
-    fn narrow_output_staging_sits_ahead_of_the_frame_buffers() {
+    fn the_first_back_buffer_holds_its_largest_user_ahead_of_the_frame_buffers() {
         // SAFETY: a configuration is numbers and pointers.
         let mut cfg: aom_codec_dec_cfg_t = unsafe { std::mem::zeroed() };
-        (cfg.width, cfg.height, cfg.bitdepth) = (33, 610, 8);
-        for (output_kind, staging) in [(0, 491_520), (1, 245_760)] {
-            cfg.output_kind = output_kind;
+        // On a narrow frame that is the output staging (its rows have a pitch of their own) or the residuals (planes
+        // of whole 128x128 areas), at 4K the residuals by 0.2 MiB, and at 2048x1024 a frame with its borders.
+        for (width, height, bitdepth, output_kind, first, frame) in [
+            (33, 610, 8, 0, 491_520, 163_840),
+            (33, 610, 8, 1, 360_448, 163_840),
+            (3840, 2160, 10, 1, 25_559_040, 25_346_048),
+            (2048, 1024, 10, 1, 6_422_528, 6_422_528),
+        ] {
+            (cfg.width, cfg.height, cfg.bitdepth, cfg.output_kind) = (width, height, bitdepth, output_kind);
             for low_memory in [AV1_LOW_MEMORY_SHARED_BACK_BUFFER as i32, crate::sys::AV1_LOW_MEMORY_NONE as i32] {
                 cfg.low_memory = low_memory;
                 let rcfg = ResourceConfig::from_cfg(&cfg);
@@ -1912,9 +1920,10 @@ mod tests {
                 let mut plan = Requests::plan();
                 // SAFETY: the plan only computes sizes for this decoder.
                 assert!(unsafe { allocate_buffers(&raw mut *dec, &mut plan, &rcfg) });
-                assert_eq!(dec.back_buffer1.size, staging);
-                assert_eq!(dec.fb_size, 163_840);
-                assert_eq!(dec.fb_offset as usize, staging + dec.shared_back_buffer as usize * 163_840);
+                let what = format!("{width}x{height}, {bitdepth} bits, output {output_kind}, parts {low_memory}");
+                assert_eq!(dec.back_buffer1.size, first, "{what}");
+                assert_eq!(dec.fb_size as usize, frame, "{what}");
+                assert_eq!(dec.fb_offset as usize, first + dec.shared_back_buffer as usize * frame, "{what}");
             }
         }
     }

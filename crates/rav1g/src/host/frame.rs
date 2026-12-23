@@ -102,6 +102,8 @@ unsafe fn record_front(pbi: *mut AV1Decoder, dec: *mut Av1Core) -> Option<super:
     // SAFETY: the caller's contract.
     unsafe {
         let cm = &raw mut (*pbi).common;
+        // The residuals lie in the back buffer the frame before may have used for its filters and output.
+        super::core::commands(dec).write_barrier(super::core::buffer((*dec).frame_buffer_pool));
         // Step 1: -parseopt gpugrid: the mode info grid of the frame, built by the GPU from the records
         // in front of every stage that reads it (and of the stage dump of the mode info, `gpu_grid.rs`).
         super::gpu_grid::record(dec, cm);
@@ -814,6 +816,11 @@ pub(crate) unsafe fn setup_frame_begin(
         td.layout = std::mem::zeroed();
         td.layout.size = (*dec).fb_size as usize;
         layout_frame_buffer(&mut td.layout, buf.crop_widths[0], buf.crop_heights[0], td.is_hbd);
+        let (cols, rows) = super::residual::areas(buf.crop_widths[0], buf.crop_heights[0]);
+        td.residual_areas.clear();
+        td.residual_areas.resize((cols * rows) as usize, 0);
+        td.tile_residual_areas = td.residual_areas.as_mut_ptr();
+        td.residual_cols = cols;
 
         // A frame that is a value takes its frame buffer when it is recorded, in a decoder that was
         // created for that (`bind_frame_for_record`).

@@ -932,6 +932,14 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
         let bh = 1 << bh_log;
         let bw_log_uv = (bw_log - 1).max(0);
         let bh_log_uv = (bh_log - 1).max(0);
+        // A block without `skip` reads its residuals (gen_pred_blocks.hlsl: the same condition).
+        if mi.skip == 0 {
+            for row in (mi_row >> 4)..=((mi_row + bh - 1) >> 4) {
+                for col in (mi_col >> 4)..=((mi_col + bw - 1) >> 4) {
+                    *td.tile_residual_areas.offset((row * td.residual_cols + col) as isize) = 1;
+                }
+            }
+        }
         let is_inter = mi.ref_frame[0] > INTRA;
         let is_inter_intra = is_interintra_pred(mi.sb_type, mi.mode, mi.ref_frame);
         // The tile's index list has room for what a block can add: two words for each of its intra transform

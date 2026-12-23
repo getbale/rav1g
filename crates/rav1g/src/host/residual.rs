@@ -28,10 +28,19 @@ pub(crate) fn frame_bytes(u_offset: c_int, v_offset: c_int) -> usize {
     v_offset as usize + (v_offset - u_offset) as usize
 }
 
-/// Number of Store4 operations in the residual clear. Every plane size is a multiple of 16 bytes.
-pub(crate) fn clear_work_items(allocated: usize, u_offset: c_int, v_offset: c_int) -> c_int {
-    let bytes = frame_bytes(u_offset, v_offset).min(allocated);
-    (bytes / size_of::<[u32; 4]>()) as c_int
+/// The 64x64 luma areas of the planes, with 32x32 samples of each chroma plane: how many in a row, and rows.
+pub(crate) fn areas(width: c_int, height: c_int) -> (c_int, c_int) {
+    (((width + 127) & !127) >> 6, ((height + 127) & !127) >> 6)
+}
+
+/// What `fill_buffer.hlsl` has for the areas it clears: the column of an area and, 16 bits up, its row. Those of
+/// `used` (a byte an area, `cols` in a row: `av1_frame_thread_data::residual_areas`), or all of them.
+pub(crate) fn clear_list(used: &[u8], cols: c_int, all: bool) -> impl Iterator<Item = u32> {
+    let cols = cols as u32;
+    (0u32..)
+        .zip(used)
+        .filter(move |&(_, &used)| all || used != 0)
+        .map(move |(area, _)| (area % cols) | ((area / cols) << 16))
 }
 
 #[cfg(test)]
@@ -71,50 +80,61 @@ mod tests {
         }
     }
 
+    /// What a group of `fill_buffer.hlsl` writes for a word of the list.
+    fn clear_area(buffer: &mut [u8], planes: &[(c_int, c_int); 3], word: u32) {
+        let (col, row) = ((word & 0xffff) as usize, (word >> 16) as usize);
+        let [(y_stride, _), (uv_stride, u), (_, v)] = planes.map(|(stride, offset)| (stride as usize, offset as usize));
+        for lane in 0..64 {
+            let luma = col * 128 + (row * 64 + lane) * y_stride;
+            buffer[luma..luma + 128].fill(0);
+            let chroma = if lane < 32 { u } else { v } + col * 64 + (row * 32 + (lane & 31)) * uv_stride;
+            buffer[chroma..chroma + 64].fill(0);
+        }
+    }
+
+    /// The bytes of a sample's 4 neighbours in a row, for luma or chroma at half its position: a load of a prediction.
+    fn load(planes: &[(c_int, c_int); 3], plane: usize, x: usize, y: usize) -> std::ops::Range<usize> {
+        let (stride, offset) = planes[plane];
+        let (x, y) = if plane == 0 { (x, y) } else { (x / 2, y / 2) };
+        let at = offset as usize + y * stride as usize + (x & !3) * 2;
+        at..at + 8
+    }
+
     #[test]
-    fn clears_active_planes_on_slot_reuse() {
+    fn clears_what_the_predictions_read_on_slot_reuse() {
         let (max_width, max_height) = (512, 640);
         let (_, allocated) = original_layout(max_width, max_height);
-        let mut reference = vec![0xcd; allocated];
-        let mut ranged = reference.clone();
+        // The memory is that of a back buffer: what a frame finds there is what the one before left.
+        let mut memory = vec![0xcd; allocated];
         let mut seed = 0x6d538c54;
         // Alternate growth and shrinkage, including an odd crop and a minimum-sized frame.
         let sizes = [(512, 640), (131, 127), (1, 1), (256, 257), (385, 513), (383, 65), (512, 640)];
-        for (w, h) in sizes {
-            let (planes, bytes) = original_layout(w, h);
-            let [_, (_, u), (_, v)] = plane_layout(w, h);
-            let prefix = clear_work_items(allocated, u, v) as usize * 16;
-            if bytes < allocated {
-                // A larger frame or a previous use of this memory could have left dirty data here.
-                reference[bytes] = 0x43;
-                ranged[bytes] = 0x43;
-            }
-            assert_eq!(prefix, bytes);
-            // fill_buffer.hlsl writes one 16-byte word per work item to the start of the buffer.
-            reference.fill(0);
-            ranged[..prefix].fill(0);
-            assert!(reference[..bytes] == ranged[..bytes]);
-            if bytes < allocated {
-                assert_eq!(reference[bytes], 0);
-                assert_eq!(ranged[bytes], 0x43);
-            }
-
-            // Sparse IDCT writes leave most of the plane, including skipped blocks, untouched.
-            for (plane, (stride, offset)) in planes.into_iter().enumerate() {
-                let w = if plane == 0 { w } else { (w + 1) / 2 };
-                let h = if plane == 0 { h } else { (h + 1) / 2 };
-                for _ in 0..128 {
-                    let x = random(&mut seed, w as u32) as c_int;
-                    let y = random(&mut seed, h as u32) as c_int;
-                    let address = (offset + y * stride + 2 * x) as usize;
-                    let word = (1 + random(&mut seed, 65535) as u16).to_le_bytes();
-                    reference[address..address + 2].copy_from_slice(&word);
-                    ranged[address..address + 2].copy_from_slice(&word);
+        for (frame, (w, h)) in sizes.into_iter().cycle().take(21).enumerate() {
+            let planes = plane_layout(w, h);
+            let (cols, rows) = areas(w, h);
+            // Up to the end of the last superblock of 128x128, where a block may reach.
+            let (coded_w, coded_h) = (((w + 127) & !127) as usize, ((h + 127) & !127) as usize);
+            assert_eq!((cols as usize * 64, rows as usize * 64), (coded_w, coded_h));
+            // Every third frame clears all, as one with a stage dump; the others the areas with residuals.
+            let all = frame % 3 == 0;
+            let used: Vec<u8> = (0..cols * rows).map(|_| u8::from(random(&mut seed, 3) == 0)).collect();
+            let before = memory.clone();
+            clear_list(&used, cols, all).for_each(|word| clear_area(&mut memory, &planes, word));
+            for y in (0..coded_h).step_by(2) {
+                for x in (0..coded_w).step_by(8) {
+                    let cleared = all || used[(y / 64) * cols as usize + x / 64] != 0;
+                    for plane in 0..3 {
+                        let bytes = load(&planes, plane, x, y);
+                        if cleared {
+                            assert_eq!(memory[bytes], [0; 8], "{w}x{h}, plane {plane}, {x}, {y}");
+                        } else {
+                            assert_eq!(memory[bytes.clone()], before[bytes], "{w}x{h}, plane {plane}, {x}, {y}");
+                        }
+                    }
                 }
             }
-            // The next smaller frame can leave the discarded tail dirty. A frame that grows
-            // clears that tail before any predictor reads it again.
-            assert!(reference[..bytes] == ranged[..bytes]);
+            // The transforms write, the filters and the output after them write over everything.
+            memory.fill(1 + random(&mut seed, 255) as u8);
         }
     }
 }

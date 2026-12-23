@@ -8,6 +8,7 @@
 //! - the grid, as the index of the record each 4x4 unit points to,
 //! - the transform block records and the coefficients,
 //! - the block index list and the block maps,
+//! - the areas with residuals (each run against its own records),
 //! - the palette blocks, and the loop restoration units.
 //!
 //! A buffer is compared over its full size, so what one run wrote and the other did not is a
@@ -16,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use crate::host::tables::{MI_SIZE_HIGH_LOG2, MI_SIZE_WIDE_LOG2};
 use crate::plain::{Arena, COEF_PATTERN};
 use crate::sys::{MB_MODE_INFO, MI_GRID_BASE, av1_tile_data, tx_block_info_gpu};
 
@@ -288,8 +290,48 @@ pub fn build_grid(arena: &Arena) {
     }
 }
 
+/// The 64x64 areas whose residuals the decoder clears in front of the transforms, against the records of the frame:
+/// a prediction reads the residuals of its block if `skip` is 0, so the area of every 4x4 unit of such a block has
+/// to be marked, and no other. Returns how many are not.
+fn residual_areas(report: &mut Report, number: u64, arena: &Arena) -> u64 {
+    // SAFETY: a parsed frame.
+    let (marked, cols) = unsafe { arena.residual_areas() };
+    let mut read = vec![0; marked.len()];
+    for index in 0..arena.tiles.len() {
+        // SAFETY: a tile of a parsed frame and the records of its part of the pool.
+        let records = unsafe {
+            let tile = &*arena.tiles.ptr().add(index);
+            std::slice::from_raw_parts(arena.mi_pool.ptr().add(tile.mi_offset as usize), tile.mi_count as usize)
+        };
+        for mi in records.iter().filter(|mi| mi.skip == 0) {
+            let size = mi.sb_type as usize;
+            for row in 0..1 << MI_SIZE_HIGH_LOG2[size] {
+                for col in 0..1 << MI_SIZE_WIDE_LOG2[size] {
+                    read[(mi.mi_row as usize + row) / 16 * cols + (mi.mi_col as usize + col) / 16] = 1;
+                }
+            }
+        }
+    }
+    if marked != read {
+        report.difference("residual areas", || {
+            let first = marked.iter().zip(&read).position(|(a, b)| a != b).unwrap_or_default();
+            format!(
+                "frame {number}: the area at column {} row {} is marked {}, its blocks say {}",
+                first % cols,
+                first / cols,
+                marked[first],
+                read[first]
+            )
+        });
+    }
+    read.iter().filter(|&&area| area == 0).count() as u64
+}
+
 /// Holds the frame of the run that is checked (`r`) against that of the reference (`c`).
 pub fn frame(report: &mut Report, number: u64, c: &Arena, r: &Arena) {
+    // (Both, against their own records: the marks of both come from the same function.)
+    *report.coverage.entry("64x64 areas without residuals").or_default() += residual_areas(report, number, c);
+    residual_areas(report, number, r);
     report.frames += 1;
     if c.size != r.size {
         report.difference("frame size", || format!("frame {number}: reference {:?}, checked {:?}", c.size, r.size));

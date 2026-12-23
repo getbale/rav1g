@@ -154,7 +154,6 @@ pub struct compute_shader_lib {
     pub sig_idct: Option<ID3D12RootSignature>,
     pub sig_copy_plane: Option<ID3D12RootSignature>,
     pub sig_idct_sort: Option<ID3D12RootSignature>,
-    pub sig_common0102: Option<ID3D12RootSignature>,
     pub sig_common0110: Option<ID3D12RootSignature>,
     pub sig_pred_blocks: Option<ID3D12RootSignature>,
     pub sig_intra_pred: Option<ID3D12RootSignature>,
@@ -363,6 +362,12 @@ pub struct av1_frame_thread_data {
     /// (`gen_block_map`) when the frame is recorded.
     pub block_maps: Vec<Vec<c_int>>,
     pub tile_block_maps: *mut Vec<c_int>,
+    /// The 64x64 luma areas of the slot's frame with a block that has residuals (`skip` 0, AV1 5.11.11),
+    /// a byte each, `residual_cols` in a row: what the predictions read of the residual planes, and so
+    /// what `transform::idct_front` clears. Each tile thread writes the bytes of its tile.
+    pub residual_areas: Vec<u8>,
+    pub tile_residual_areas: *mut u8,
+    pub residual_cols: c_int,
     /// The contiguous backing of each pool for the recorded stages of this frame.
     pub parse_buffers: [*mut GpuBufferObject; KINDS],
     pub dump_active: c_int,
@@ -474,6 +479,8 @@ pub struct Av1Core {
     pub image_alloc_priv: *mut c_void,
     pub restoration_info_alloc: [*mut c_void; 3],
     pub idct_blocks: *mut GpuBufferObject,
+    /// The buffer with the residuals of the frame that is recorded, at its start: the pool below, whose first
+    /// buffer is `back_buffer1` (`create::allocate_buffers`).
     pub idct_residuals: *mut GpuBufferObject,
     pub frame_buffer_pool: *mut GpuBufferObject,
     /// The scan orders of the transform sizes (`transform::fill_scans`).
@@ -657,6 +664,7 @@ impl Av1Core {
                 (&raw mut (*dec).frame_thread_data[slot].pieces).write(Vec::new());
                 (&raw mut (*dec).frame_thread_data[slot].index_lists).write(Vec::new());
                 (&raw mut (*dec).frame_thread_data[slot].block_maps).write(Vec::new());
+                (&raw mut (*dec).frame_thread_data[slot].residual_areas).write(Vec::new());
             }
             for context in 0..OutputThreadDataCount as usize {
                 (&raw mut (*dec).output_thread_data[context].perf.detail).write(None);
@@ -666,6 +674,7 @@ impl Av1Core {
                 (&raw mut (*dec).output_thread_data[context].pieces).write(Vec::new());
                 (&raw mut (*dec).output_thread_data[context].index_lists).write(Vec::new());
                 (&raw mut (*dec).output_thread_data[context].block_maps).write(Vec::new());
+                (&raw mut (*dec).output_thread_data[context].residual_areas).write(Vec::new());
             }
             Some(Box::from_raw(dec))
         }

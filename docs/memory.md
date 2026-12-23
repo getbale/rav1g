@@ -49,14 +49,15 @@ tile ends.
 | `palette` | Palette buffers created; frames that allow screen content tools (each binds a palette buffer of the size of a frame buffer); frames that have palette blocks; the bytes of the palette blocks of a frame (what a palette buffer really holds), peak and mean, and at once. |
 | `cpu bytes written` | CPU writes per frame into memory the GPU reads, mean and peak for all writes and for each part. It counts the mode info records (96 bytes each, down from 224 in the measurements below), the grid (4 bytes per 4x4 unit, down from 8), coefficients (an upper bound of 4 bytes per value up to the last nonzero one), transform block records (16 bytes), the block index list, CDEF lists, stage constants and palette blocks. This line leaves out the block-list counters, loop restoration units, film grain offsets and clears. The clears are reported by `-gputime`. |
 
-Not measured, because the stream does not change them: `idct_residuals` (24.4 MiB) and
-`loopfilter_blocks` follow the size of the frame; the grids and maps of a slot are addressed by position.
+Not measured, because the stream does not change them: the residuals
+([since 0.9.0-alpha.7](#the-residuals-in-the-back-buffer) in the first buffer of the frame buffer pool) and
+`loopfilter_blocks` follow the size of the frame; the mode info grid of a slot is addressed by position.
 
 ## Defaults above 2560x1440
 
 The decoder starts with four pipeline slots, four frames in parse and four parser threads.
-At 3840x2176 10-bit it uses 433.9 MiB of device buffers. With three slots it uses
-429.1 MiB. The budget guard tries three slots with two frames in parse, then two slots
+At 3840x2176 10-bit it uses 409.7 MiB of device buffers. With three slots it uses
+404.9 MiB. The budget guard tries three slots with two frames in parse, then two slots
 with one frame in parse. The GPU builds the mode info grid, so the sink skips the grid
 writes, 1.98 MiB per 4K frame.
 
@@ -846,3 +847,28 @@ what a frame writes, and its constants had 1 MiB in a decoder of any size. With 
   5.11.3: which samples a block reads); six deliberate errors in the fast path are found. All 244 vectors pass,
   also in a build in which every buffer ends at memory that is not there, and the stage dumps of ten streams
   differ from those before in nothing but `index_base`.
+
+### The residuals in the back buffer
+
+2026-12-23, since 0.9.0-alpha.7. `idct_residuals` was a buffer of its own: 24.4 MiB in a decoder for 3840x2160.
+The transforms of a frame write the residuals into it, and the predictions read them. The first buffer of the
+frame buffer pool, `back_buffer1`, serves what comes behind the predictions: CDEF, superres, film grain and the
+output that is put together there. Both belong to the queue and not to a slot, and a frame never needs both at a
+time. So the residuals now lie at the start of the pool. The decoder for 3840x2160 10-bit takes 24.2 MiB less:
+409.7 MiB. One for 8-bit streams saves the size of a frame buffer, about half of it: the residuals have 16 bits at
+every depth, and the first buffer is as large as the largest of its uses.
+
+- *The barrier.* A frame's command list starts with a barrier for the pool: the list in front of it may have ended
+  with a read of the back buffer (the display pass, the output written straight into the texture).
+- *The clear.* Every frame cleared all residuals: 25 MB of writes, 0.33 ms a frame on the console at 4K. A
+  prediction reads the residuals of its block only if the block has some (`skip` 0, AV1 5.11.11: the shaders add
+  them under the same condition), so only the 64x64 areas with such a block are cleared. The thread that counts
+  the lists of a tile marks them (`residual_areas`, a byte an area), and the recording puts their list into the
+  constants of the frame: 4 bytes an area, 8 KiB at most at 4K. `fill_buffer.hlsl` clears an area a group. Of the
+  areas of a frame 17 and 60 % have residuals in the two films, 79 % in `j4k40`, 20 % in `fg4k_300` and 6 % in
+  `a1_8b4k_300`. A stage dump of the residuals clears all.
+- *Checked:* `rav1g-parse-check` works the areas out from the records of every frame, 4x4 unit by unit, and holds
+  the marks against them; `testing/residual_clear_check` holds the list and the addresses of the shader against
+  what the predictions load, in a buffer that is full of other values before every frame. The 244 vectors pass as
+  above. Film grain, superres, growing frames, each part of the memory saving by itself and the output into a
+  buffer give the md5s of the decoder before; CI holds the textures and the display pass.
