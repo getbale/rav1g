@@ -13,6 +13,7 @@ use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
 use crate::align::{Align16, Align64, AlignedVec2, AlignedVec64};
 use crate::cdf::{CdfContext, CdfThreadContext};
+use crate::coef_tokens::TokenScratch;
 use crate::cpu::{rav1d_get_cpu_flags, CpuFlags};
 use crate::disjoint_mut::{DisjointImmutGuard, DisjointMut, DisjointMutArcSlice, DisjointMutGuard};
 use crate::env::BlockContext;
@@ -746,24 +747,6 @@ impl Atom for TileStateRef {
     }
 }
 
-pub const CF_LEN: usize = 32 * 32;
-
-/// Array of 32 * 32 coef elements (either `i16` or `i32`).
-#[derive(FromZeroes)]
-#[repr(align(64))]
-pub struct Cf([i32; CF_LEN]);
-
-impl Cf {
-    #[allow(unused)]
-    pub fn select<BD: BitDepth>(&self) -> &[BD::Coef; CF_LEN] {
-        FromBytes::ref_from_prefix(AsBytes::as_bytes(&self.0)).unwrap()
-    }
-
-    pub fn select_mut<BD: BitDepth>(&mut self) -> &mut [BD::Coef; CF_LEN] {
-        FromBytes::mut_from_prefix(AsBytes::as_bytes_mut(&mut self.0)).unwrap()
-    }
-}
-
 /// 4D array of pixel elements (either `u8` or `u16`).
 ///
 /// Indices are `[2 a/l][32 bx/y4][3 plane][8 palette_idx]`.
@@ -828,20 +811,6 @@ pub struct ScratchInter {
 pub struct ScratchPal {
     pub pal_order: [[u8; 8]; 64],
     pub pal_ctx: [u8; 64],
-}
-
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchLevelsPal([u8; 32 * 34]);
-
-impl ScratchLevelsPal {
-    pub fn levels_mut(&mut self) -> &mut [u8; 32 * 34] {
-        &mut self.0
-    }
-
-    pub fn pal_mut(&mut self) -> &mut ScratchPal {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
 }
 
 pub const SCRATCH_INTER_INTRA_BUF_LEN: usize = 64 * 64;
@@ -916,7 +885,7 @@ impl ScratchAcTxtpMap {
 #[derive(FromZeroes, FromBytes, AsBytes)]
 #[repr(C)]
 pub struct ScratchInterIntra {
-    pub levels_pal: ScratchLevelsPal,
+    pub pal: ScratchPal,
     pub ac_txtp_map: ScratchAcTxtpMap,
     pub pal_idx_y: [u8; 32 * 64],
     pub pal_idx_uv: [u8; 64 * 64], // also used as pre-pack scratch buffer
@@ -983,7 +952,7 @@ pub(crate) struct Rav1dTaskContext {
     pub l: BlockContext,
     pub a: usize, // Offset into `f.a`
     pub rt: RefmvsTile,
-    pub cf: Cf,
+    pub tokens: TokenScratch,
     pub al_pal: AlPal,
     pub pal_sz_uv: [[u8; 32]; 2], /* [2 a/l][32 bx4/by4] */
     pub scratch: TaskContextScratch,
@@ -1009,7 +978,7 @@ impl Rav1dTaskContext {
             l: Default::default(),
             a: Default::default(),
             rt: Default::default(),
-            cf: FromZeroes::new_zeroed(),
+            tokens: TokenScratch::new(),
             al_pal: FromZeroes::new_zeroed(),
             pal_sz_uv: Default::default(),
             scratch: FromZeroes::new_zeroed(),

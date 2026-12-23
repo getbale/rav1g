@@ -1446,7 +1446,7 @@ fn decode_b(
             let scratch = t.scratch.inter_intra_mut();
             read_pal_indices(
                 ts_c,
-                scratch.levels_pal.pal_mut(),
+                &mut scratch.pal,
                 &mut scratch.pal_idx_uv,
                 pal_sz[0],
                 false,
@@ -1464,7 +1464,7 @@ fn decode_b(
             let scratch = t.scratch.inter_intra_mut();
             read_pal_indices(
                 ts_c,
-                scratch.levels_pal.pal_mut(),
+                &mut scratch.pal,
                 &mut scratch.pal_idx_uv,
                 pal_sz[1],
                 true,

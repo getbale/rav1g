@@ -100,6 +100,7 @@ pub mod align;
 pub(crate) mod c_arc;
 pub(crate) mod c_box;
 mod cdf;
+mod coef_tokens;
 mod const_fn;
 pub mod cpu;
 mod ctx;

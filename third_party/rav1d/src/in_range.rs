@@ -76,6 +76,12 @@ macro_rules! impl_const_new {
                 Self(value)
             }
 
+            /// rav1g: [`Self::get`] for the tables that are computed from other tables.
+            #[allow(unused)]
+            pub const fn const_get(self) -> $T {
+                self.0
+            }
+
             #[allow(unused)]
             pub const fn new_array<const N: usize>(a: [$T; N]) -> [Self; N] {
                 let mut b = [DefaultValue::DEFAULT; N];

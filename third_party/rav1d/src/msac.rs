@@ -75,12 +75,15 @@ pub struct Rav1dMsacDSPContext {
         n_symbols: usize,
         _cdf_len: usize,
     ) -> c_uint,
+    /// rav1g: [`MsacContext::avx2`].
+    avx2: bool,
 }
 
 impl Rav1dMsacDSPContext {
     pub const fn default() -> Self {
         Self {
             symbol_adapt16: rav1d_msac_decode_symbol_adapt_c,
+            avx2: false,
         }
     }
 
@@ -100,6 +103,7 @@ impl Rav1dMsacDSPContext {
             }
 
             self.symbol_adapt16 = rav1g_dav1d_msac_decode_symbol_adapt16_avx2;
+            self.avx2 = true;
         }
 
         self
@@ -220,8 +224,57 @@ impl Default for MsacAsmContext {
 }
 
 impl MsacAsmContext {
-    fn allow_update_cdf(&self) -> bool {
+    pub fn allow_update_cdf(&self) -> bool {
         self.allow_update_cdf != 0
+    }
+}
+
+/// rav1g: the state of the symbol decoder (AV1 8.2.6) in the registers of a loop that decodes many
+/// symbols: `dif`, `rng` and `cnt` of [`MsacAsmContext`] by value ([`MsacContext::window`],
+/// [`MsacContext::set_window`]).
+#[derive(Clone, Copy)]
+pub struct MsacWindow {
+    pub dif: EcWin,
+    /// `rng` in the upper 16 bits, as the bits of `dif` it is compared with.
+    pub rng: EcWin,
+    /// The bits of `dif` behind its upper 16. Below zero it is larger than every shift, as a `u32`:
+    /// nothing is read again once the data have ended.
+    cnt: u32,
+}
+
+impl MsacWindow {
+    pub const SHIFT: usize = EC_WIN_SIZE - 16;
+
+    /// The upper byte of `rng`.
+    #[inline(always)]
+    pub fn range(self) -> u32 {
+        if EC_WIN_SIZE == 64 {
+            // One instruction with BMI2: the byte behind goes to the upper end.
+            self.rng.rotate_left(8) as u32
+        } else {
+            (self.rng >> (EC_WIN_SIZE - 8)) as u32
+        }
+    }
+
+    /// The bound between the two values of a bit that are as likely as each other (AV1 8.2.5,
+    /// `rng >> 8 << 7` and the 4 of the value behind).
+    #[inline(always)]
+    pub fn half(self) -> EcWin {
+        (self.range() as EcWin) << (Self::SHIFT + 7) | 4 << Self::SHIFT
+    }
+
+    /// The state after a symbol: `dif` without the lower bound of the symbol, and `rng`, its
+    /// interval.
+    #[inline(always)]
+    pub fn renorm(self, s: &mut MsacContext, dif: EcWin, rng: EcWin) -> Self {
+        debug_assert!(rng >> Self::SHIFT != 0 && dif < rng);
+        let d = rng.leading_zeros();
+        let (cnt, empty) = self.cnt.overflowing_sub(d);
+        let (mut dif, rng, mut cnt) = (dif << d, rng << d, cnt);
+        if empty {
+            (dif, cnt) = s.refill(dif, cnt);
+        }
+        Self { dif, rng, cnt }
     }
 }
 
@@ -229,6 +282,8 @@ impl MsacAsmContext {
 pub struct MsacContext {
     asm: MsacAsmContext,
     data: Option<CArc<[u8]>>,
+    /// rav1g: [`Self::avx2`].
+    avx2: bool,
 }
 
 impl Deref for MsacContext {
@@ -255,6 +310,66 @@ impl MsacContext {
         // as asm sets `buf_pos`, so we don't need to rely on its safety,
         // and because codegen is no less optimal this way.
         self.buf.pos as usize - self.data().as_ptr() as usize
+    }
+
+    /// rav1g: whether the processor has AVX2, BMI1, BMI2 and LZCNT ([`CpuFlags::AVX2`]).
+    #[inline(always)]
+    pub fn avx2(&self) -> bool {
+        self.avx2
+    }
+
+    /// rav1g: the state for a loop in registers.
+    #[inline(always)]
+    pub fn window(&self) -> MsacWindow {
+        MsacWindow {
+            dif: self.dif,
+            rng: (self.rng as EcWin) << MsacWindow::SHIFT,
+            cnt: self.cnt as u32,
+        }
+    }
+
+    /// rav1g: the state of such a loop at its end, for the functions that decode one symbol.
+    #[inline(always)]
+    pub fn set_window(&mut self, window: MsacWindow) {
+        self.dif = window.dif;
+        self.rng = (window.rng >> MsacWindow::SHIFT) as c_uint;
+        self.cnt = window.cnt as c_int;
+    }
+
+    /// rav1g: the next bytes of the data for a state whose `cnt` went below zero, bit for bit as the
+    /// assembly functions read them (`.refill`, `.refill_eob` and `.pad_with_ones` of msac.asm).
+    /// Behind the end of the data come ones: from the assembly 27 or so, which is more than a valid
+    /// stream reads (AV1 8.2.4), without it no end of them ([`ctx_refill`]). Returns `dif` and `cnt`.
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self, dif: EcWin, cnt: u32) -> (EcWin, u32) {
+        const BYTES: usize = EC_WIN_SIZE / 8;
+        let bits_left = cnt as i32 + 16;
+        debug_assert!((1..16).contains(&bits_left));
+        let rest = &self.data()[self.buf_index()..];
+        if rest.is_empty() {
+            let ones = cnt.wrapping_sub(16);
+            let ones = if !cfg!(feature = "asm") {
+                EcWin::MAX >> bits_left
+            } else if EC_WIN_SIZE == 64 {
+                (ones as EcWin).rotate_right(ones % 64)
+            } else {
+                ones as EcWin >> (ones % 32)
+            };
+            return (dif | ones, cnt);
+        }
+        let bits = match rest.first_chunk::<BYTES>() {
+            Some(bytes) => EcWin::from_be_bytes(*bytes),
+            None => {
+                let mut bytes = [0; BYTES];
+                bytes[..rest.len()].copy_from_slice(rest);
+                EcWin::from_be_bytes(bytes)
+            }
+        };
+        let read = ((EC_WIN_SIZE as i32 - bits_left) as usize / 8).min(rest.len());
+        // SAFETY: `read` is at most the number of bytes between `pos` and the end of the data.
+        self.buf.pos = unsafe { self.buf.pos.add(read) };
+        (dif | !bits >> bits_left, cnt.wrapping_add(8 * read as u32))
     }
 
     fn with_buf(&mut self, mut f: impl FnMut(&[u8]) -> &[u8]) {
@@ -512,6 +627,7 @@ impl MsacContext {
         let mut s = Self {
             asm,
             data: Some(data),
+            avx2: dsp.avx2,
         };
         let _ = dsp.symbol_adapt16; // Silence unused warnings.
         ctx_refill(&mut s);
