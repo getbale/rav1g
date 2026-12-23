@@ -31,7 +31,7 @@ use super::completion::av1_drain_gpu_decoder;
 use super::compute::{prepare_for_decoder, unfinished_states, upload_luts};
 use super::log::{clear_create_error, log, log_create_error};
 use super::memory::{Allocator, Plan, log_video_memory, memory_type_name};
-use super::pool::{COEF_CHUNK, KINDS, Kind, MODE_INFO_CHUNK, Pools, TXB_CHUNK};
+use super::pool::{COEF_CHUNK, KINDS, Kind, MODE_INFO_CHUNK, PoolChunks, Pools, TXB_CHUNK};
 use super::stage_buffers::{
     BLOCK_MAP, GRID_RUNS, IDCT_BLOCKS, INDEX_LIST, PRED_BLOCKS, PRED_BLOCKS_WARP, RECORD, initial_bytes,
     initial_map_bytes,
@@ -121,8 +121,8 @@ const FULL_MODE_INFO_POOL_SAMPLES: u64 = 1920 * 1152;
 /// The low memory parts of a decoder whose configuration asks for the default (`low_memory` 0): the
 /// shared back buffer, and for a decoder above 1920x1088 every part: the mode info pool at half, the
 /// coefficient pool at four fifths and the frame buffer bound at the recording (`AV1_LOW_MEMORY_DEFAULT`;
-/// the last two measured on the console with no cost in time, docs/memory.md). Memory is short at 4K, where half the pool is 55.8 MiB and the frames are
-/// film, which uses a fifth of it at most; up to 1080p the whole pool is 29.5 MiB or less, and the
+/// the last two measured on the console with no cost in time, docs/memory.md). Memory is short at 4K, where half the pool is 23.9 MiB and the frames are
+/// film, which uses a fifth of it at most; up to 1080p the whole pool is 12.7 MiB or less, and the
 /// streams that come near the worst case (lossless, low quantizers: 58 % in the conformance set) are of
 /// such sizes. Parts an application names are taken as they are, at every size.
 fn default_low_memory(width: u32, height: u32) -> i32 {
@@ -151,9 +151,10 @@ fn late_frame_buffer(low_memory: i32) -> bool {
 ///
 /// `AV1_LOW_MEMORY_MODE_INFO` halves the mode info pool (the default of a decoder above 1920x1088,
 /// [`default_low_memory`]); `AV1_LOW_MEMORY_COEFS` starts the coefficient pool at four fifths before
-/// the extra chunks (12.0 MiB saved at 3840x2176; docs/memory.md, candidate 6). The pools grow
+/// the extra chunks (12.0 MiB saved at 3840x2176; docs/memory.md, candidate 6). A decoder with both begins with
+/// less ([`first_pool_chunks`]) and has these when a stream needs them. The pools grow beyond them
 /// only when the oldest frame cannot take another piece (pool_buffers.rs).
-fn pool_chunks(cells: usize, low_memory: i32) -> ([usize; KINDS], [usize; KINDS]) {
+fn pool_chunks(cells: usize, low_memory: i32) -> PoolChunks {
     let mut rule = [cells.max(1); KINDS];
     if low_memory & AV1_LOW_MEMORY_MODE_INFO as i32 != 0 {
         rule[Kind::ModeInfo as usize] = cells.div_ceil(2).max(1);
@@ -163,7 +164,26 @@ fn pool_chunks(cells: usize, low_memory: i32) -> ([usize; KINDS], [usize; KINDS]
     }
     let mut total = rule;
     total[Kind::Coefs as usize] += (cells / 32).max(1);
-    (rule, total)
+    PoolChunks { rule, total }
+}
+
+/// The chunks of the pools a decoder begins with when it has both `AV1_LOW_MEMORY_MODE_INFO` and
+/// `AV1_LOW_MEMORY_COEFS` (the default above 1920x1088): a quarter of the worst case of a frame of `cells` 64x64
+/// areas for the mode info, a third for the coefficients and half for the transform block records, 47.7 MiB
+/// less at 3840x2176 than [`pool_chunks`] gives. One of the streams measured has frames that take more than half
+/// of them (docs/memory.md, "Small pools first"). A stream that needs more moves to the larger set (`pool.rs`, "Two
+/// sets of pools"). `None`: the decoder has the one set.
+fn first_pool_chunks(cells: usize, low_memory: i32) -> Option<PoolChunks> {
+    let both = (AV1_LOW_MEMORY_MODE_INFO | AV1_LOW_MEMORY_COEFS) as i32;
+    if low_memory & both != both {
+        return None;
+    }
+    let total = [4, 3, 2].map(|part| cells.div_ceil(part).max(1));
+    let mut rule = total;
+    // The ends of pieces, as in the larger set.
+    let ends = (cells / 32).max(1);
+    rule[Kind::Coefs as usize] = total[Kind::Coefs as usize].saturating_sub(ends).max(1);
+    Some(PoolChunks { rule, total })
 }
 
 /// Pipeline slots asked for by the decoder configuration: 0 is the default, anything else is clamped to
@@ -263,11 +283,11 @@ fn headroom_from_cfg(cfg: &aom_codec_dec_cfg_t) -> u64 {
     if cfg.memory_headroom == 0 { MEMORY_GUARD_HEADROOM } else { (cfg.memory_headroom as u64).max(MEMORY_GUARD_MARGIN) }
 }
 
-/// The decoder the budget guard creates: of the device bytes of a plan and of the smaller plans behind
-/// it (`sizes`, falling), the index of the first that leaves `headroom` of what the application has
-/// `available`, or the last one when none does. The headroom never refuses; the margin does, afterwards.
-fn first_with_headroom(sizes: &[u64], available: u64, headroom: u64) -> usize {
-    sizes.iter().position(|planned| planned + headroom <= available).unwrap_or(sizes.len() - 1)
+/// The decoder the budget guard creates: of what a plan and the smaller plans behind it need with the
+/// headroom ([`PlannedBytes::needed`], falling), the index of the first for which the application has enough
+/// `available`, or the last one when none is. The headroom never refuses; the margin does, afterwards.
+fn first_with_headroom(needed: &[u64], available: u64) -> usize {
+    needed.iter().position(|&needed| needed <= available).unwrap_or(needed.len() - 1)
 }
 
 impl ResourceConfig {
@@ -557,9 +577,12 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     // area needs at worst. A frame has at most one mode info record per 4x4 unit and 24 coefficients
     // (16 luma + 2 * 4 chroma) per 4x4 unit, a little more with their counts; a pool holds that for
     // one frame, or less with the low memory parts. No slot has a share of them.
-    let (rule, total) = pool_chunks(max_tiles as usize, cfg.low_memory);
-    dec.pool_rule = rule;
-    dec.pool_total = total;
+    let sizes = pool_chunks(max_tiles as usize, cfg.low_memory);
+    (dec.pool_sizes, dec.second_pool_sizes) = match first_pool_chunks(max_tiles as usize, cfg.low_memory) {
+        Some(first) => (first, Some(sizes)),
+        None => (sizes, None),
+    };
+    let total = dec.pool_sizes.total;
     request!(
         assign,
         dec.mode_info_pool,
@@ -594,6 +617,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     // the areas whose residuals are cleared.
     let area_bytes = super::transform::TILE_CONSTANT_BYTES + super::transform::AREA_CONSTANT_BYTES;
     let constant_bytes = 120 * 1024 + area_bytes * max_tiles as usize;
+    let run_bytes = initial_run_bytes(dec);
     for i in 0..cfg.gpu_pipeline_depth {
         let td = &mut dec.frame_thread_data[i as usize];
         td.slot_index = i;
@@ -626,11 +650,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         // the frame's records, which the thread that records writes and the pass reads: at most one a
         // chunk of the mode info pool.
         if gpu_grid {
-            request!(
-                assign,
-                td.mi_runs,
-                mem.buffer(RECORD[GRID_RUNS] * (dec.pool_total[Kind::ModeInfo as usize] + 1), HostRW, c"mi_runs", i)
-            );
+            request!(assign, td.mi_runs, mem.buffer(run_bytes, HostRW, c"mi_runs", i));
         }
         // The two lists of CDEF: written by the thread that records a frame, or, in a decoder for it
         // (`Av1Core::gpu_cdef_lists`), by a pass of the frame's command list: then buffers the CPU has a
@@ -776,21 +796,76 @@ fn stage_growth_bytes(dec: &Av1Core, slots: usize) -> usize {
         + slots
             * (growth(INDEX_LIST) + aligned(dec.stage_worst[BLOCK_MAP])
                 - aligned(initial_map_bytes(dec.stage_worst[BLOCK_MAP]))
-                + aligned(dec.stage_worst[GRID_RUNS])
-                    .saturating_sub(aligned(RECORD[GRID_RUNS] * (dec.pool_total[Kind::ModeInfo as usize] + 1))))
+                + aligned(dec.stage_worst[GRID_RUNS]).saturating_sub(aligned(initial_run_bytes(dec))))
 }
 
-/// The device bytes [`allocate_buffers`] creates for `rcfg`, and the bytes of the buffers that are created
-/// later. `dec` is only written where the creation writes the same values.
+/// The bytes a slot's list of the runs of mode info records is created with: a run for each chunk of the pool, in
+/// the larger set of a decoder with two, and the entry behind the last one.
+fn initial_run_bytes(dec: &Av1Core) -> usize {
+    RECORD[GRID_RUNS] * (super::pool_buffers::largest_set(dec).total[Kind::ModeInfo as usize] + 1)
+}
+
+/// The bytes of the device buffers of a decoder that is going to be created.
+#[derive(Clone, Copy, Debug)]
+struct PlannedBytes {
+    /// What [`allocate_buffers`] creates.
+    created: u64,
+    /// The same with the larger set of pools, to which a heavy stream moves a decoder that begins with a small one
+    /// (`pool.rs`).
+    largest: u64,
+    /// The same while it moves, with both sets, until the last frame in the first one is through.
+    moving: u64,
+    /// What the buffers that are created or grow later can add to `created` ([`deferred_device_bytes`]).
+    deferred: u64,
+}
+
+impl PlannedBytes {
+    /// What the application must have for the decoder, so that `margin` of it is left with the larger pools, and what
+    /// the second set asks for (`pool_buffers.rs`) while there are both: with that a decoder has the room for every
+    /// stream.
+    fn needed(self, margin: u64) -> u64 {
+        (self.largest + margin).max(self.moving + super::stage_buffers::MEMORY_GUARD_MARGIN_BUFFER)
+    }
+
+    /// The device buffers in the lines of the budget guard.
+    fn words(self) -> String {
+        let largest = to_mib(self.largest);
+        if self.largest == self.created {
+            format!("device buffers {largest:.1} MiB")
+        } else {
+            format!(
+                "device buffers {largest:.1} MiB with the larger pools ({:.1} MiB at first, {:.1} MiB while it moves)",
+                to_mib(self.created),
+                to_mib(self.moving)
+            )
+        }
+    }
+
+    /// What can come on top of `largest`.
+    fn growth(self) -> u64 {
+        self.deferred - (self.largest - self.created)
+    }
+}
+
+/// The sizes of the decoder [`allocate_buffers`] creates for `rcfg`. `dec` is only written where the creation writes
+/// the same values.
 ///
 /// # Safety
 /// `dec` is valid for writing.
-unsafe fn planned_device_bytes(dec: *mut Av1Core, rcfg: &ResourceConfig) -> (usize, usize) {
+unsafe fn planned_device_bytes(dec: *mut Av1Core, rcfg: &ResourceConfig) -> PlannedBytes {
     let mut plan = Requests::plan();
     // SAFETY: the caller's contract; a plan assigns nothing.
     unsafe {
         allocate_buffers(dec, &mut plan, rcfg);
-        (plan.planned().1, deferred_device_bytes(&*dec, rcfg))
+        let created = plan.planned().1;
+        let second = (*dec).second_pool_sizes.map(|sizes| super::pool_buffers::set_bytes(&sizes));
+        let pools = super::pool_buffers::set_bytes(&(*dec).pool_sizes);
+        PlannedBytes {
+            created: created as u64,
+            largest: second.map_or(created, |second| created + second - pools) as u64,
+            moving: (created + second.unwrap_or(0)) as u64,
+            deferred: deferred_device_bytes(&*dec, rcfg) as u64,
+        }
     }
 }
 
@@ -881,12 +956,17 @@ unsafe fn log_memory_summary(is_error: bool, label: &str, dec: &Av1Core, rcfg: &
         (true, false) => " (the default: whole up to 1920x1088)",
         (false, _) => " (as asked)",
     };
+    let PoolChunks { rule, total } = super::pool_buffers::largest_set(dec);
+    let first = match dec.second_pool_sizes {
+        Some(_) => format!("; it begins with {:?} chunks", dec.pool_sizes.total),
+        None => String::new(),
+    };
     let shares = format!(
         "mode info pool {}/{cells} of the worst case{why}, coefficient pool {}/{cells} and {} chunks for the ends \
-         of pieces",
-        dec.pool_rule[Kind::ModeInfo as usize],
-        dec.pool_rule[Kind::Coefs as usize],
-        dec.pool_total[Kind::Coefs as usize] - dec.pool_rule[Kind::Coefs as usize]
+         of pieces{first}",
+        rule[Kind::ModeInfo as usize],
+        rule[Kind::Coefs as usize],
+        total[Kind::Coefs as usize] - rule[Kind::Coefs as usize]
     );
     // Said only by a decoder that has the part, so that the line of the others is what it was.
     let late = if late_frame_buffer(rcfg.low_memory) {
@@ -938,18 +1018,24 @@ unsafe fn log_memory_summary(is_error: bool, label: &str, dec: &Av1Core, rcfg: &
             // SAFETY: null, or a buffer of the decoder.
             to_mib(unsafe { object.as_ref() }.map_or(0, |object| object.size) as u64)
         };
+        let second = match dec.second_pool_sizes {
+            Some(PoolChunks { total: [mode_info, coefs, txb], .. }) => {
+                format!("; a stream that needs more moves to a second set of {mode_info}, {coefs} and {txb} chunks")
+            }
+            None => String::new(),
+        };
         log(
             is_error,
             &format!(
                 "MEMORY {label} pools: mode info {} chunks of {MODE_INFO_CHUNK} records, {:.1} MiB; coefficients {} \
                  chunks of {COEF_CHUNK}, {:.1} MiB; transform block records {} chunks of {TXB_CHUNK}, {:.1} MiB; a \
                  chunk is what a 64x64 area needs at worst, and the frames in flight take them in pieces as they \
-                 are parsed{}",
-                dec.pool_total[Kind::ModeInfo as usize],
+                 are parsed{second}{}",
+                dec.pool_sizes.total[Kind::ModeInfo as usize],
                 size(dec.mode_info_pool),
-                dec.pool_total[Kind::Coefs as usize],
+                dec.pool_sizes.total[Kind::Coefs as usize],
                 size(dec.idct_coefs),
-                dec.pool_total[Kind::Txb as usize],
+                dec.pool_sizes.total[Kind::Txb as usize],
                 size(dec.idct_blocks_pool),
                 if rcfg.pool_test_wait {
                     " (the test switch: behind its first piece a frame finds a pool empty while an older frame \
@@ -1299,12 +1385,11 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
         {
             let asked = plan;
             let headroom = headroom_from_cfg(cfg);
-            let mut ladder = vec![(plan, planned_device_bytes(dec, &rcfg).0 as u64)];
+            let mut ladder = vec![(plan, planned_device_bytes(dec, &rcfg))];
             while let Some(next) = ladder[ladder.len() - 1].0.smaller() {
-                let planned = planned_device_bytes(dec, &ResourceConfig::with_slots(cfg, next.slots)).0 as u64;
-                ladder.push((next, planned));
+                ladder.push((next, planned_device_bytes(dec, &ResourceConfig::with_slots(cfg, next.slots))));
             }
-            let (_, available, waited_ms) = settled_budget(dec, ladder[0].1 + headroom);
+            let (_, available, waited_ms) = settled_budget(dec, ladder[0].1.needed(headroom));
             let by_default = if cfg.frames_in_parse <= 0 && cfg.frame_slots == 0 {
                 format!(" (the default for {}x{})", rcfg.width as u32, rcfg.height as u32)
             } else {
@@ -1314,20 +1399,24 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
             // "MEMORY budget: not checked" line below says so.
             if available >= 0 {
                 let available = available as u64;
-                let sizes: Vec<u64> = ladder.iter().map(|step| step.1).collect();
-                let chosen = first_with_headroom(&sizes, available, headroom);
-                let left = |planned: u64| (available as f64 - planned as f64) / f64::from(1 << 20);
+                let needed: Vec<u64> = ladder.iter().map(|step| step.1.needed(headroom)).collect();
+                let chosen = first_with_headroom(&needed, available);
+                // What is left behind the decoder. When both sets of pools are what does not fit, less than the
+                // headroom by as much as is missing.
+                let left = |planned: &PlannedBytes| {
+                    ((available + headroom) as f64 - planned.needed(headroom) as f64) / f64::from(1 << 20)
+                };
                 for (index, (step, planned)) in ladder.iter().enumerate().take(chosen) {
                     log(
                         false,
                         &format!(
-                            "MEMORY headroom: {}{}: device buffers {:.1} MiB would leave {:.1} MiB of the {:.1} MiB \
+                            "MEMORY headroom: {}{}: {} would leave {:.1} MiB of the {:.1} MiB \
                              the application has left for the decoder, less than the headroom of {:.1} MiB{}: not \
                              created so",
                             step.words(),
                             if index == 0 { by_default.as_str() } else { "" },
-                            to_mib(*planned),
-                            left(*planned),
+                            planned.words(),
+                            left(planned),
                             to_mib(available),
                             to_mib(headroom),
                             if index == 0 { format!(" (asked for {waited_ms} ms)") } else { String::new() }
@@ -1340,16 +1429,16 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
                 } else {
                     format!("created in place of {}", asked.words())
                 };
-                if planned + headroom <= available {
+                if planned.needed(headroom) <= available {
                     log(
                         false,
                         &format!(
-                            "MEMORY headroom: {}{}: device buffers {:.1} MiB leave {:.1} MiB of the {:.1} MiB the \
+                            "MEMORY headroom: {}{}: {} leave {:.1} MiB of the {:.1} MiB the \
                              application has left for the decoder, the headroom is {:.1} MiB: {instead}",
                             step.words(),
                             if chosen == 0 { by_default.as_str() } else { "" },
-                            to_mib(planned),
-                            left(planned),
+                            planned.words(),
+                            left(&planned),
                             to_mib(available),
                             to_mib(headroom)
                         ),
@@ -1358,14 +1447,14 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
                     log(
                         false,
                         &format!(
-                            "MEMORY headroom: {}{}: device buffers {:.1} MiB would leave {:.1} MiB of the {:.1} MiB \
+                            "MEMORY headroom: {}{}: {} would leave {:.1} MiB of the {:.1} MiB \
                              the application has left for the decoder, less than the headroom of {:.1} MiB, and \
                              there is no smaller decoder: {instead} if the margin below holds; its frames may be \
                              slow for want of memory",
                             step.words(),
                             if chosen == 0 { by_default.as_str() } else { "" },
-                            to_mib(planned),
-                            left(planned),
+                            planned.words(),
+                            left(&planned),
                             to_mib(available),
                             to_mib(headroom)
                         ),
@@ -1382,10 +1471,10 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
         (*dec).frames_in_parse = plan.frames;
         let frame_slots = rcfg.gpu_pipeline_depth as usize;
         {
-            let (planned, deferred) = planned_device_bytes(dec, &rcfg);
-            (*dec).device_bytes = planned;
+            let planned = planned_device_bytes(dec, &rcfg);
+            (*dec).device_bytes = planned.created as usize;
             let callback = (*dec).memory_available_cb;
-            let needed = planned as u64 + MEMORY_GUARD_MARGIN;
+            let needed = planned.needed(MEMORY_GUARD_MARGIN);
             // Not refused at once: the answer is asked again for as long as it keeps growing
             // (`settled_budget`).
             let (first, available, waited_ms) = settled_budget(dec, needed);
@@ -1410,14 +1499,15 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
             }
             if available >= 0 && needed > available as u64 {
                 log_create_error(&format!(
-                    "MEMORY REFUSED decoder {}x{} {}-bit, slots {}: its device buffers take {planned} bytes ({:.1} \
-                     MiB) and the creation must leave a margin of {:.1} MiB, {:.1} MiB together; the application \
-                     has {:.1} MiB left for the decoder. Nothing was allocated; the D3D12 device is intact",
+                    "MEMORY REFUSED decoder {}x{} {}-bit, slots {}: {} ({} bytes); with the margin of {:.1} MiB it \
+                     needs {:.1} MiB, and the application has {:.1} MiB left for the decoder. Nothing was allocated; \
+                     the D3D12 device is intact",
                     rcfg.width as u32,
                     rcfg.height as u32,
                     rcfg.bitdepth as u32,
                     rcfg.gpu_pipeline_depth,
-                    to_mib(planned as u64),
+                    planned.words(),
+                    planned.largest,
                     to_mib(MEMORY_GUARD_MARGIN),
                     to_mib(needed),
                     to_mib(available as u64)
@@ -1430,29 +1520,29 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
                 log(
                     false,
                     &format!(
-                        "MEMORY budget: device buffers {:.1} MiB + margin {:.1} MiB = {:.1} MiB, the application \
+                        "MEMORY budget: {}; with the margin of {:.1} MiB it needs {:.1} MiB, the application \
                          has {:.1} MiB left for the decoder: accepted; palette buffers and growth of pools and stage \
                          buffers can add about {:.1} MiB",
-                        to_mib(planned as u64),
+                        planned.words(),
                         to_mib(MEMORY_GUARD_MARGIN),
                         to_mib(needed),
                         to_mib(available as u64),
-                        to_mib(deferred as u64)
+                        to_mib(planned.growth())
                     ),
                 );
             } else {
                 log(
                     false,
                     &format!(
-                        "MEMORY budget: not checked ({}); device buffers {:.1} MiB, palette buffers and growth \
+                        "MEMORY budget: not checked ({}); {}, palette buffers and growth \
                          of pools and stage buffers can add about {:.1} MiB",
                         if callback.is_some() {
                             "the application's callback does not know what is left"
                         } else {
                             "no memory_available_cb in the decoder configuration"
                         },
-                        to_mib(planned as u64),
-                        to_mib(deferred as u64)
+                        planned.words(),
+                        to_mib(planned.growth())
                     ),
                 );
             }
@@ -1465,13 +1555,18 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
         let coefs = &*(*dec).idct_coefs;
         coefs.host_ptr.cast::<u8>().write_bytes(0, coefs.size);
         if (*dec).gpu_grid == 0 {
-            let chunks = super::pool_buffers::worst(&*dec) + (*dec).pool_total[Kind::ModeInfo as usize];
-            if (*dec).mi_chunks.try_reserve_exact(chunks).is_err() {
-                return create_failed(dec, &rcfg, Some(&vm_before), "mode info chunk mappings", 0);
+            // By set: a pool that has grown has its own chunks and those of a frame of the worst case at most.
+            let worst = super::pool_buffers::worst(&*dec);
+            let sets = [Some((*dec).pool_sizes), (*dec).second_pool_sizes];
+            for (map, sizes) in (*dec).mi_chunks.iter_mut().zip(sets) {
+                let chunks = sizes.map_or(0, |sizes| worst + sizes.total[Kind::ModeInfo as usize]);
+                if map.try_reserve_exact(chunks).is_err() {
+                    return create_failed(dec, &rcfg, Some(&vm_before), "mode info chunk mappings", 0);
+                }
+                map.resize_with(chunks, Default::default);
             }
-            (*dec).mi_chunks.resize_with(chunks, Default::default);
         }
-        let pools = Pools::with_test_wait((*dec).pool_total, (*dec).pool_rule, rcfg.pool_test_wait);
+        let pools = Pools::with_sets((*dec).pool_sizes, (*dec).second_pool_sizes, rcfg.pool_test_wait);
         (*dec).pools = Some(Box::new(pools));
 
         (*dec).tryhdr10x3 = cfg.tryHDR10x3;
@@ -1656,12 +1751,13 @@ unsafe fn destroy(dec: *mut Av1Core, log_steps: bool) {
                 &format!(
                     "MEMORY pools: the most in use at once: mode info {}, coefficients {}, transform block records \
                      {}; a tile waited for a chunk {} times for the GPU to finish an older frame and {} times for a \
-                     frame in parse in front of its own",
+                     frame in parse in front of its own{}",
                     part(Kind::ModeInfo),
                     part(Kind::Coefs),
                     part(Kind::Txb),
                     stats.waits_for_gpu,
-                    stats.waits_for_frame
+                    stats.waits_for_frame,
+                    if stats.set == 0 { "" } else { "; the decoder is in its second set of pools" }
                 ),
             );
         }
@@ -1829,6 +1925,9 @@ mod tests {
 
         let tenths = |mib: u64| mib * (1 << 20) / 10;
         let (one, two, four) = (tenths(5976), tenths(6465), tenths(6953));
+        let first_with_headroom = |sizes: &[u64], available: u64, headroom: u64| {
+            first_with_headroom(&sizes.iter().map(|size| size + headroom).collect::<Vec<u64>>(), available)
+        };
         // The default: 775.0 MiB left, 897 of 1024 MiB in use while decoding, 45.7 fps. It leaves 128.5
         // MiB, which is what the headroom is taken from: the least that is known to be enough.
         assert_eq!(first_with_headroom(&[two, one], tenths(7750), MEMORY_GUARD_HEADROOM), 0);
@@ -1901,6 +2000,41 @@ mod tests {
             (cfg.low_memory, cfg.frame_slots) = (parts, slots);
             let rcfg = ResourceConfig::from_cfg(&cfg);
             assert_eq!((rcfg.ref_fb_count, rcfg.low_memory), (buffers, parts), "parts {parts}, {slots} slots");
+        }
+    }
+
+    /// The budget guard decides as for a decoder that has the larger pools from the start: the fewer bytes at the
+    /// creation change nothing about which decoder the application's memory is enough for.
+    #[test]
+    fn the_guard_counts_the_larger_pools() {
+        // SAFETY: a configuration is numbers and pointers.
+        let mut cfg: aom_codec_dec_cfg_t = unsafe { std::mem::zeroed() };
+        cfg.bitdepth = 10;
+        let mut planned = |width, height, low_memory| {
+            (cfg.width, cfg.height, cfg.low_memory) = (width, height, low_memory);
+            let mut dec = Av1Core::new().unwrap();
+            // SAFETY: the plan only computes sizes for this decoder.
+            unsafe { planned_device_bytes(&raw mut *dec, &ResourceConfig::from_cfg(&cfg)) }
+        };
+        // With both parts it begins with a small set. Without the part of the coefficients there is one set, whose
+        // coefficient pool is larger by 408 chunks than the second set's.
+        let small = planned(3840, 2176, 0);
+        let one_set = planned(3840, 2176, 35);
+        assert_eq!(small.largest - small.created, 49_981_440);
+        assert_eq!(small.largest, one_set.largest - 408 * 4 * COEF_CHUNK as u64);
+        assert!(small.words().ends_with("447.6 MiB while it moves)"), "{}", small.words());
+        assert!(small.deferred > small.largest - small.created);
+        // With the headroom there is room for both sets as well. With the margin alone that is what counts.
+        assert_eq!(small.needed(MEMORY_GUARD_HEADROOM), small.largest + MEMORY_GUARD_HEADROOM);
+        let second = super::super::pool_buffers::set_bytes(&PoolChunks { rule: [0; KINDS], total: [1020, 1695, 2040] });
+        assert_eq!(small.moving, small.created + second as u64);
+        assert_eq!(small.needed(MEMORY_GUARD_MARGIN), small.moving + (16 << 20));
+        assert!(small.needed(MEMORY_GUARD_MARGIN) > small.largest + MEMORY_GUARD_MARGIN);
+        // One set: nothing to say about another.
+        for decoder in [one_set, planned(1920, 1088, 0)] {
+            assert_eq!((decoder.largest, decoder.growth()), (decoder.created, decoder.deferred));
+            assert_eq!(decoder.needed(MEMORY_GUARD_MARGIN), decoder.created + MEMORY_GUARD_MARGIN);
+            assert_eq!(decoder.words(), format!("device buffers {:.1} MiB", to_mib(decoder.created)));
         }
     }
 

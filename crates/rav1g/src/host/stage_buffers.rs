@@ -38,7 +38,8 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use super::blocks::block_map_used;
 use super::create::to_mib;
 use super::log::log;
-use super::pool::Kind;
+use super::pool::{Kind, Place};
+use super::pool_buffers::backing;
 use super::prediction::pred_block_counts;
 use super::types::{Av1Core, GpuBufferObject, av1_frame_thread_data};
 use crate::gpu::d3d12::com_ref;
@@ -147,9 +148,10 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
     // SAFETY: the caller's contract, for all of this function.
     unsafe {
         let mut records = frame_records(&*td);
-        // At creation the run list holds at least one entry for each mode info chunk. After
-        // a pool growth, make room for the frame's pieces before writing the run list.
-        if !(*td).mi_runs.is_null() && (*td).parse_buffers[Kind::ModeInfo as usize] != (*dec).mode_info_pool {
+        // At creation the run list holds at least one entry for each mode info chunk of the decoder's larger set.
+        // After a pool growth, make room for the frame's pieces before writing the run list.
+        let own = backing(dec, Kind::ModeInfo, Place { set: (*td).pool_set, grown: false });
+        if !(*td).mi_runs.is_null() && (*td).parse_buffers[Kind::ModeInfo as usize] != own {
             records[GRID_RUNS] =
                 (&(*td).pieces)[..(*td).tile_count as usize].iter().map(|tile| tile.mode_info.len()).sum();
         }

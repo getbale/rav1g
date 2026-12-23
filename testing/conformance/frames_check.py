@@ -5,12 +5,14 @@ and what the parse of two frames at a time takes.
 
   python testing/conformance/frames_check.py --tool <rav1g-dec.exe> --streams <dir> --out <dir>
                                              --large <name>[:<temporal units>] --small <name>[:<temporal units>]
+                                             [--light <name>[:<temporal units>]]
                                              [--dense <name>[:<temporal units>]] [--key-frames <name>[:<temporal units>]]
                                              [--tool-args "<args>"] [--no-timing]
 
 <dir> of --streams is what testing/conformance/prepare_streams.sh wrote. --large is a stream above
-2560x1440 (where the library's defaults are four threads and four frames in parse), --small one at or below.
---key-frames is a stream of key frames only, whose frames wait for nothing of each other in their parse.
+2560x1440 (where the library's defaults are four threads and four frames in parse) with a frame that is too large
+for the pools a decoder of that size begins with, --light one above 2560x1440 without such a frame, --small one at
+or below. --key-frames is a stream of key frames only, whose frames wait for nothing of each other in their parse.
 Every run decodes its stream with the reference check, and ends with the exit code its result has (a crash
 while the decoder is released is a failure).
 
@@ -21,11 +23,18 @@ What is checked:
     threads), four slots, and the library's defaults (no flag, and -t 0 -parseframes 0 -slots 0): four
     threads, four frames in parse and four slots for the large stream, one, one and two for the small one.
     With two fixed slots the default is one frame in parse.
-  - **The budget guard.** With a budget (-budget) that holds the decoder of two frames in parse and the
-    headroom the guard wants behind a decoder (128 MiB), the default tries four slots, then three
-    slots, then one frame in parse on two slots as the budget shrinks. The log says so in "MEMORY
-    headroom" lines and the stream decodes. A task that asks for four frames can also fall back. When
-    even the smallest decoder would leave too little headroom, the guard still tries to create it. -headroom 48 is the guard without the headroom.
+  - **The two sets of pools** (docs/memory.md, "Small pools first"). Every decoder of the large stream moves to its
+    second set when the large frame begins, once, and gives the three buffers of the first one back; the
+    decoders of the small stream have one set. With --light: a decoder whose tiles wait (-parseopt poolwait) moves
+    because of the waits, and one that is told that there is no memory for the second set (-budgetshort) goes on in
+    the first. The frames are those of the reference.
+  - **The budget guard.** It counts a decoder with its second set of pools, and for the time it moves with both
+    (which decides when the headroom is the margin alone). With a budget (-budget) that holds
+    the decoder of two frames in parse and the headroom the guard wants behind a decoder (128 MiB), the
+    default tries four slots, then three slots, then one frame in parse on two slots as the budget shrinks.
+    The log says so in "MEMORY headroom" lines and the stream decodes. A task that asks for four frames can
+    also fall back. When even the smallest decoder would leave too little headroom, the guard still tries to
+    create it. -headroom 48 is the guard without the headroom.
   - **A parse that waits for memory** (-parseopt poolwait: behind its first piece of a pool a frame finds
     the pool empty while an older frame holds a piece of it). The large and the small stream, with one
     frame in parse and with two and four: the frames are those of the reference, and the "MEMORY pools"
@@ -57,12 +66,21 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run as conformance  # noqa: E402  (run.py of this directory: the exit codes of the program)
 
-# The margin the budget guard keeps at a creation (AV1_MEMORY_GUARD_MARGIN), MiB, and the headroom it
-# wants behind a decoder (AV1_MEMORY_GUARD_HEADROOM).
+# The margin the budget guard keeps at a creation (AV1_MEMORY_GUARD_MARGIN), MiB, the headroom it wants behind a
+# decoder (AV1_MEMORY_GUARD_HEADROOM), and what a later buffer has to leave (AV1_MEMORY_GUARD_MARGIN_BUFFER).
 MARGIN = 48
 HEADROOM = 128
+MARGIN_BUFFER = 16
 CONFIGURATION = re.compile(r'^CONFIGURATION .*?: threads (\d+) \(asked -?\d+\), frames in parse (\d+) \(asked -?\d+\), '
                            r'slots (\d+) \(asked -?\d+\); device buffers ([0-9.]+) MiB', re.M)
+# What the guard counts: the device buffers, with the larger pools of a decoder that has two sets, and while it moves
+# with both.
+COUNTED = re.compile(r'MEMORY budget: not checked \([^)]*\); device buffers ([0-9.]+) MiB'
+                     r'(?: with the larger pools \([0-9.]+ MiB at first, ([0-9.]+) MiB while it moves\))?')
+# The move to the second set of pools, and why; the buffers of the first one; and the line of a release.
+SECOND_SET = re.compile(r'MEMORY the second set of pools \(frame \d+ (has|waited for)')
+FIRST_SET_RELEASED = re.compile(r'MEMORY pool \S+ (?:initial|grown) backing released')
+IN_SECOND_SET = 'the decoder is in its second set of pools'
 # (label, flags, (threads, frames in parse, slots) for the large stream, the same for the small one).
 CREATED = (
     ('one frame in parse', '-parseframes 1 -t 2', (2, 1, 4), (2, 1, 2)),
@@ -110,6 +128,7 @@ def main():
     parser.add_argument('--out', required=True)
     parser.add_argument('--large', required=True)
     parser.add_argument('--small', required=True)
+    parser.add_argument('--light', default='', help='a large stream whose frames all fit the first set of pools')
     parser.add_argument('--dense', default='', help='a stream whose frames come close to the worst case of its size')
     parser.add_argument('--key-frames', default='', help='a stream of key frames only')
     parser.add_argument('--tool-args', default='')
@@ -126,7 +145,7 @@ def main():
             if name:
                 manifest[name.group(1)] = line.split()
     streams = {}
-    for which in ('large', 'small', 'dense', 'key_frames'):
+    for which in ('large', 'small', 'light', 'dense', 'key_frames'):
         name, limit = (getattr(args, which).split(':') + [''])[:2]
         if name and name not in manifest:
             print('ERROR %s is not a stream of the manifest' % name)
@@ -164,6 +183,17 @@ def main():
                 (int(created.group(1)), int(created.group(2)), int(created.group(3)), float(created.group(4)))
                 if created else None)
 
+    def check_sets(where, text, why):
+        """The move to the second set of pools: |why| 'has' (a large frame) or 'waited for' (a chunk), None: none."""
+        moves = SECOND_SET.findall(text)
+        released = len(FIRST_SET_RELEASED.findall(text))
+        expected = [why] if why else []
+        if moves != expected or released != 3 * len(expected) or (IN_SECOND_SET in text) != bool(why):
+            problems.append('%s: moved to the second set of pools %s (expected: %s), gave %d buffers of pools back, '
+                            'and the line of the release %s the second set' % (
+                                where, moves or 'never', expected or 'never', released,
+                                'names' if IN_SECOND_SET in text else 'does not name'))
+
     summary = ['## Frames in parallel: what is created, the budget guard, a panic', '',
                '| Stream | Asked for | Flags | Threads | Frames in parse | Slots | Device buffers, MiB | Frames |',
                '| --- | --- | --- | ---: | ---: | ---: | ---: | --- |']
@@ -171,21 +201,46 @@ def main():
     for name, limit, column in ((large, large_limit, 2), (small, small_limit, 3)):
         for row in CREATED:
             label, flags, expected = row[0], row[1], row[column]
-            text, status, created = run(name, limit, flags, label)
+            text, status, created = run(name, limit, flags + ' -v', label)
             where = '%s, %s (%s)' % (name, label, flags)
             if status != 'pass':
                 problems.append('%s: the stream did not decode as its reference says (status %s)' % (where, status))
-            if not created:
-                problems.append('%s: no CONFIGURATION line' % where)
+            check_sets(where, text, 'has' if name == large else None)
+            counted = COUNTED.search(text)
+            if not created or not counted:
+                problems.append('%s: no CONFIGURATION or no "MEMORY budget: not checked" line' % where)
                 continue
             if created[:3] != expected:
                 problems.append('%s: created with threads %d, frames in parse %d, slots %d; expected %d, %d, %d' % (
                     (where,) + created[:3] + expected))
-            sizes[(name, label)] = created[3]
+            sizes[(name, label)] = (float(counted.group(1)), float(counted.group(2) or counted.group(1)))
             summary.append('| %s | %s | `%s` | %d | %d | %d | %.1f | %s |' % (
                 name, label, flags, created[0], created[1], created[2], created[3],
                 'as the reference' if status == 'pass' else status))
             print('%s: threads %d, frames in parse %d, slots %d, %.1f MiB, %s' % ((where,) + created + (status,)))
+
+    # The two sets of pools, where no frame is too large for the first one: tiles that wait bring the decoder to the
+    # second set, and without the memory for that it goes on in the first (the first question behind the creation is
+    # the one for the second set, because the frames ahead of it need no other buffer).
+    if args.light:
+        light, light_limit = streams['light']
+        for label, flags, why in (
+                ('a parse that waits', '-parseopt poolwait', 'waited for'),
+                ('no memory for the second set', '-parseopt poolwait -budget 2000 -budgetshort 0', None)):
+            text, status, _ = run(light, light_limit, flags + ' -v', label)
+            where = '%s, %s (%s)' % (light, label, flags)
+            if status != 'pass':
+                problems.append('%s: the stream did not decode as its reference says (status %s)' % (where, status))
+            check_sets(where, text, why)
+            refused = len(re.findall('MEMORY REFUSED the second set of pools', text))
+            if refused != (why is None):
+                problems.append('%s: the second set of pools was refused %d times' % (where, refused))
+            print('%s: status %s, moved: %s, refused: %d' % (where, status, SECOND_SET.findall(text), refused))
+
+    def needed(size, headroom):
+        """The smallest budget in whole MiB that holds a decoder of |size| (of |sizes|) and the headroom."""
+        largest, moving = size
+        return int(max(largest + headroom, moving + MARGIN_BUFFER)) + 1
 
     # The budget guard, on the large stream. Its headroom: a decoder that would leave less than HEADROOM
     # of the budget is created with fewer slots and frames in parse, down to the smallest, and never
@@ -196,11 +251,9 @@ def main():
     summary += ['', '| Budget, MiB | Flags | Frames in parse | Slots | Device buffers, MiB | The guard says |',
                 '| ---: | --- | ---: | ---: | ---: | --- |']
     if one and two and four and four > two > one:
-        # Rounded up, so that a budget "for" a decoder holds it and its headroom.
-        fits_one = int(one) + 1 + HEADROOM
-        fits_two = int(two) + 1 + HEADROOM
-        fits_four = int(four) + 1 + HEADROOM
-        assert fits_one < int(two) + HEADROOM and fits_two < int(four) + HEADROOM
+        fits_one, fits_two, fits_four = (needed(size, HEADROOM) for size in (one, two, four))
+        assert fits_one < fits_two - 1 and fits_two < fits_four - 1
+        two_and_margin = needed(two, MARGIN)
         as_asked = 'created as asked'
         smaller = 'created in place of'
         smallest = 'there is no smaller decoder'
@@ -217,9 +270,10 @@ def main():
                 # The smallest decoder does not leave the headroom: it is created all the same, because
                 # the margin holds. And with the margin as the headroom, the guard of the builds before.
                 (fits_one - 2, '-parseframes 0 -t 0 -slots 0', (4, 1, 2), smallest),
-                # Three fixed slots: as many frames in parse as slots.
-                (int(two) + 1 + MARGIN, '-slots 3 -headroom %d' % MARGIN, (4, 3, 3), as_asked),
-                (int(four) + 1 + MARGIN, '-slots 4 -headroom 1', (4, 4, 4), as_asked)):
+                # Three fixed slots: as many frames in parse as slots. With less than they need, the next smaller one.
+                (two_and_margin, '-slots 3 -headroom %d' % MARGIN, (4, 3, 3), as_asked),
+                (two_and_margin - 2, '-slots 3 -headroom %d' % MARGIN, (4, 1, 2), smaller),
+                (needed(four, MARGIN), '-slots 4 -headroom 1', (4, 4, 4), as_asked)):
             flags = '%s -budget %d' % (flags, budget)
             text, status, created = run(large, large_limit, flags + ' -v', 'budget guard')
             where = '%s, %s' % (large, flags)

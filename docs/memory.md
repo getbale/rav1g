@@ -56,8 +56,9 @@ Not measured, because the stream does not change them: the residuals
 ## Defaults above 2560x1440
 
 The decoder starts with four pipeline slots, four frames in parse and four parser threads.
-At 3840x2176 10-bit it uses 409.7 MiB of device buffers. With three slots it uses
-404.9 MiB. The budget guard tries three slots with two frames in parse, then two slots
+At 3840x2176 10-bit it begins with 362.1 MiB of device buffers, and with three slots with
+357.3 MiB; a stream that needs more moves it to larger pools once, 47.7 MiB more
+([below](#small-pools-first)). The budget guard tries three slots with two frames in parse, then two slots
 with one frame in parse. The GPU builds the mode info grid, so the sink skips the grid
 writes, 1.98 MiB per 4K frame.
 
@@ -878,3 +879,78 @@ every depth, and the first buffer is as large as the largest of its uses.
   what the predictions load, in a buffer that is full of other values before every frame. The 244 vectors pass as
   above. Film grain, superres, growing frames, each part of the memory saving by itself and the output into a
   buffer give the md5s of the decoder before; CI holds the textures and the display pass.
+
+### Small pools first
+
+2026-12-23, since 0.9.0-alpha.8. The three pools of the decoder for 3840x2160 held 85.5 MiB, for frames that few
+streams have: half the worst case of a frame in mode info, four fifths of it in coefficients, all of it in
+transform block records. What one frame of a stream takes at most, in chunks:
+
+| Stream | Largest frame | Mode info | Coefficients | Transform block records |
+| --- | ---: | ---: | ---: | ---: |
+| `j4k40`, 40 Mbit/s | 135 KB | 108 | 86 | 79 |
+| a 60 Mbit/s stream | 277 KB | 118 | 117 | 123 |
+| a 100 Mbit/s stream | 359 KB | 126 | 165 | 147 |
+| a film (4K 10-bit, film grain) | 418 KB | 163 | 158 | 198 |
+| `a1_8b4k_300` | 551 KB | 109 | 293 | 225 |
+| `d2_300`, 46 Mbit/s with a key frame every two seconds | 1645 KB | 263 | 700 | 533 |
+| the pools before | | 1020 | 1695 | 2040 |
+| **the first set** | | **510** | **680** | **1020** |
+
+A decoder with the parts `AV1_LOW_MEMORY_MODE_INFO` and `AV1_LOW_MEMORY_COEFS`, the default above 1920x1088, now
+begins with a first set of pools of a quarter, a third and half of the worst case (`first_pool_chunks` of
+`create.rs`): 37.9 MiB, **47.7 MiB less**. The decoder for 3840x2160 10-bit with four slots begins with 379650816
+bytes of device buffers (362.1 MiB; 409.7 before), the one for 8 bits with 229.1 MiB (276.8 before).
+
+- *What small pools can cost.* The pools hold several frames: some are on the GPU, and those behind them are
+  parsed ahead. When the pools are too small for that, tiles wait until the GPU gives a frame back, and the parse
+  gets less far ahead of the display. And a frame that does not fit at all makes its pool grow: a buffer for the
+  worst case, and a copy of what the frame has so far, out of memory that the CPU reads slowly. Neither may cost a
+  frame that plays today. So the decoder moves to a second set, with the sizes it had before (1020, 1695 and 2040
+  chunks), before that happens: once in its life, for the frames that begin from then on. The frames in flight
+  stay in the first set, whose buffers go back with the last of them. Nothing is copied (`pool.rs`, "Two sets of
+  pools").
+- *When waits make it move.* A tile that waits costs nothing as long as the thread that records has a parsed frame
+  to go on with. So the pools add up for how long both waited, and take off a twentieth of the rest of the time. At
+  20 ms the tile that waits, which has nothing else to do, allocates the second set, without a lock on the pools.
+- *When a large frame makes it move.* The compressed size of a frame is known when it begins, and says what it can
+  need: frames of more than 150 KB have 2.2 to 8.3 coefficients a byte in the streams of the table, those of more
+  than 400 KB 2.9 to 5.3. A frame that would not fit with eight a byte, more than 592 KB at 4K, begins in the second
+  set (`Pools::make_room`). In the table that is only `d2_300`, at its first frame. So does a frame of more tiles than
+  the first set has chunks of mode info, 510 at 4K, because no two tiles share a chunk; only streams made for tests
+  have that many.
+- *The two numbers*, 20 ms and the sizes, come from a model of the pipeline (four frames in parse on four threads,
+  four slots, eight images) with the times the console took for each frame. Late frames at the stream's own rate:
+
+  | Stream | One set, as before | Small pools, no second set | Small pools, then the second set |
+  | --- | ---: | ---: | ---: |
+  | `j4k40` | 0 | 0 | 0, stays in the first set |
+  | the film | 0 | 0 | 0, stays in the first set |
+  | the 100 Mbit/s stream | 0 | 3 | 0, moves after 1 s |
+  | `d2_300` | 5 | 103 | 5 (without the rule for large frames, which moves it at once) |
+
+  The film's waits come to 10 ms, all in its first frames, when four frames are parsed at once and nothing is
+  recorded yet. An allocation of 20, 40 or 80 ms gives the same numbers.
+- *Memory while it moves.* Both sets are there until the last frame of the first one is through: 123.4 MiB of
+  pools for a few frames, 37.9 more than before. When the application has no room for the second set, the decoder
+  stays in the first one and does not ask again: heavy streams then wait more, and a frame that does not fit makes
+  its pool grow as before.
+- *The budget guard* counts a decoder with its second set (`PlannedBytes` of `create.rs`): with the default headroom of
+  128 MiB it creates the decoders it created before, with as many slots. A heavy stream takes the 47.7 MiB back, so an
+  application should not plan with them. The guard also counts the time with both sets, when the second one has to
+  leave 16 MiB, as every buffer that is allocated later: with a `memory_headroom` of 48 MiB, the least there is, the
+  decoder with four slots needs 463.6 MiB, 5.9 more than before. So one that is let through has the room for a heavy
+  stream.
+- *The lines.* `MEMORY decoder created pools` says both sizes, the `MEMORY headroom` and `MEMORY budget` lines the
+  size with the larger pools, the one at first and the one with both, `MEMORY the second set of pools (frame 0 has
+  1573719 bytes in 1 tile): ...` or `(frame 61 waited for a chunk)` when it moves, `MEMORY pool ... backing released` for
+  each buffer of the first set, and `MEMORY pools` at the release whether the decoder is in its second set.
+- *An application that knows its streams* are heavy can ask for one set: `RAV1G_LOW_MEMORY_SHARED_BACK_BUFFER |
+  RAV1G_LOW_MEMORY_MODE_INFO | RAV1G_LOW_MEMORY_LATE_FRAME_BUFFER` has the whole coefficient pool, 59.6 MiB more
+  than the first set.
+- *Checked:* unit tests of the pools hold both reasons to move, a second set that is refused, a frame that begins while
+  another thread makes the set, a pool of the first set that has grown, and when each buffer goes back. The 244 vectors
+  pass with the parts of the memory saving, four slots and four frames in parse, where 74 decoders move to their second
+  set, and with `-parseopt poolwait` besides, which makes 134 of them move. The 4K clips and two films give their md5s
+  frame by frame, with that switch and with a refused second set too. In CI `frames_check.py` holds the reasons, the
+  buffers that come back and the numbers of the guard, `memory_lines.py` the sizes.

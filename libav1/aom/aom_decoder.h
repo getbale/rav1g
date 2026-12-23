@@ -178,23 +178,15 @@ typedef int64_t (*av1_memory_available_cb_fn_t)(void *priv);
  * buffer shared by all frames instead of a buffer of its own from the frame
  * buffer pool, and the pool has two buffers less. Covers every stream.
  *
- * AV1_LOW_MEMORY_MODE_INFO: a slot's share of the mode info pool holds a
- * quarter of the worst case instead of half. A frame takes a second slot when
- * a tile has more blocks than a quarter of its 4x4 units; a tile with more
- * blocks than half of its 4x4 units is a decode error.
- *
- * AV1_LOW_MEMORY_COEFS: a slot's share of the coefficient buffer holds 12/24
- * of the worst case instead of 17/24. A frame takes a second slot earlier; a
- * tile whose coefficients come within one superblock of the worst case (every
- * coefficient of every transform block coded) is a decode error.
- *
- * With AV1_PARSER_RAV1D the decoder has no shares: the frames in flight take
- * their mode info records, coefficients and transform block records in
- * pieces from pools that hold the worst case of one frame
- * (docs/phase2-rav1d.md, step 5). There AV1_LOW_MEMORY_MODE_INFO halves the
+ * The frames in flight take their mode info records, coefficients and
+ * transform block records in pieces from pools that hold the worst case of one
+ * frame (docs/phase2-rav1d.md, step 5). AV1_LOW_MEMORY_MODE_INFO halves the
  * mode info pool and AV1_LOW_MEMORY_COEFS sizes the coefficient pool for 24
- * values a 4x4 unit instead of 30; a frame that does not fit such a pool is
- * a decode error.
+ * values a 4x4 unit instead of 30; such a pool grows when the oldest frame
+ * does not fit it. A decoder with both begins with a quarter of the worst
+ * case of the mode info, a third of the coefficients and half of the
+ * transform block records, and moves to pools of the sizes above when a
+ * stream needs them (docs/memory.md, "Small pools first").
  *
  * AV1_LOW_MEMORY_LATE_FRAME_BUFFER (with AV1_PARSER_RAV1D; docs/memory.md):
  * a frame of a decoder with more than one frame in parse takes its frame

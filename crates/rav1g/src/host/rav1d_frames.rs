@@ -504,6 +504,8 @@ impl Frames {
     /// # Safety
     /// The decoder outlives the thread, and no other thread records frames of it.
     pub(super) unsafe fn run(&self) {
+        // Whether the pools count this thread as one that waits for a parse.
+        let mut told = false;
         loop {
             let (index, ok, dropped) = {
                 let mut shared = self.shared();
@@ -515,9 +517,11 @@ impl Frames {
                     if let Some((index, ok)) = head.and_then(|index| Some((index, shared.parsed[index]?))) {
                         break (index, ok, shared.dropping);
                     }
+                    self.waits_for_parse(head.is_some(), &mut told);
                     shared = self.wait(shared);
                 }
             };
+            self.waits_for_parse(false, &mut told);
             // SAFETY: the entry at the head of the queue, whose parse has ended: it is this thread's.
             let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 if dropped { self.drop_entry(index) } else { self.finish(index, ok) }
@@ -545,6 +549,18 @@ impl Frames {
             shared.parsed[index] = None;
             drop(shared);
             self.changed.notify_all();
+        }
+    }
+
+    /// The submission thread waits for the parse of the frame at the head of the queue, or does not: the pools hear it
+    /// when it changes (`Pools::recording_waits`). They take no other lock but the allocator's, so this may be called
+    /// under that of the queue.
+    fn waits_for_parse(&self, waits: bool, told: &mut bool) {
+        if std::mem::replace(told, waits) != waits {
+            // SAFETY: the decoder outlives its queue; its pools are there from its creation to its release.
+            if let Some(pools) = unsafe { (*self.dec).pools.as_deref() } {
+                pools.recording_waits(waits);
+            }
         }
     }
 

@@ -66,8 +66,8 @@ What follows from them:
   today's smoothness is the floor: no change may drop frames that play today, the heaviest 4K content
   first, judged in the idle state on the console; (3) efficiency: less CPU time, GPU time, memory and
   bandwidth for the same smoothness. More speed than smooth playback needs is not a goal of its own: a
-  faster stage counts for the time it leaves unused. A 4K 10-bit decoder with 4 slots is 429632256 bytes
-  of device buffers today.
+  faster stage counts for the time it leaves unused. A 4K 10-bit decoder with 4 slots begins with 379650816
+  bytes of device buffers today, and has 429632256 when a heavy stream has moved it to its larger pools.
 - Keep the source bit depth (8-bit stays 8-bit, more than 8 becomes 10-bit, never 10 to 8).
 
 ## Repository rules

@@ -106,8 +106,9 @@ both ([docs/rust-port.md](docs/rust-port.md), "Console results of step 5").
   in parse, and 646.5 MiB with two frames in parse on three slots, the default at 4K at that time,
   which fits the 1 GiB (it was 916.6 MiB and did not). Since then the buffers of the stages are sized
   for the frames, the mode info grid has four bytes a unit and the mode info pool of a decoder above
-  1920x1088 is half the worst case: 537.6 MiB, and today 409.7 MiB with four frames in parse on four
-  slots, the default at 4K ([docs/memory.md](docs/memory.md)). With `-lowmem` it is 663.4 MiB and with
+  1920x1088 is half the worst case: 537.6 MiB, and today 362.1 MiB with four frames in parse on four
+  slots, the default at 4K, or 409.7 MiB for a stream that needs larger pools
+  ([docs/memory.md](docs/memory.md)). With `-lowmem` it is 663.4 MiB and with
   `-lowmem -slots 3` 773.5 MiB (measured). A decoder that
   does not fit is refused instead of losing the D3D12 device, and a destroyed decoder returns
   its memory (what stays charged to the app afterwards, up to ~250 MiB, is reused by the next decoder, and the

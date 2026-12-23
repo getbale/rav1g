@@ -2002,7 +2002,10 @@ jobs:
       # What a decoder is created with, the budget guard, a parse that waits for memory, a panic of the
       # decoder, and the time of the parse with one and with two frames in parse
       # (testing/conformance/frames_check.py): the 2160p stream, where the library's defaults are four
-      # threads and four frames in parse, and the 1080p stream with eight tiles. The budget guard with fixed
+      # threads and four frames in parse, and the 1080p stream with eight tiles. The two sets of pools of a
+      # 2160p decoder (docs/memory.md, "Small pools first"): a frame that is too large for the first set moves
+      # it to the second one, in another 2160p stream tiles that wait do, and without the memory for that the
+      # first set is enough. The budget guard with fixed
       # budgets: a decoder that would not leave the headroom (128 MiB) is created with fewer slots and
       # frames in parse and decodes, a fourth slot in the budget of the default gets three (the case of
       # the console in 1 GiB), and nothing is refused for the headroom. The pools (docs/phase2-rav1d.md, step
@@ -2016,7 +2019,7 @@ jobs:
         run: |
           python testing/conformance/frames_check.py --tool out/rav1g-dec/rav1g-dec.exe --streams conformance-streams `
             --out out/frames-check --large nf-dvbdash-d2-10b-2160p.ivf --small syn-tiles-10b-1080p.ivf `
-            --dense av1-1-b8-00-quantizer-00.ivf --key-frames av1-1-b8-02-allintra.ivf
+            --light nf-dvbdash-a1-8b-2160p.ivf --dense av1-1-b8-00-quantizer-00.ivf --key-frames av1-1-b8-02-allintra.ivf
           if ($LASTEXITCODE -ne 0) { throw "frames in parallel: exit code $LASTEXITCODE (1: a check failed, 2: a run could not be done)" }
 
       # The whole set with two frames in parse on two threads and three slots: the results of expected.txt.

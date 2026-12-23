@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use super::blocks::{WaveColumn, WaveEdges};
 use super::memory::Allocator;
-use super::pool::{KINDS, Pools};
+use super::pool::{KINDS, PoolChunks, Pools, SETS};
 use super::thread::{FramePool, Queue};
 use crate::gpu::{CommandAllocator, CommandList, Fence, PlaneViews, Readback, TimestampQueries};
 use crate::sys::{
@@ -370,6 +370,8 @@ pub struct av1_frame_thread_data {
     pub residual_cols: c_int,
     /// The contiguous backing of each pool for the recorded stages of this frame.
     pub parse_buffers: [*mut GpuBufferObject; KINDS],
+    /// The set of pools the frame takes its pieces from (`Pools::begin`).
+    pub pool_set: usize,
     pub dump_active: c_int,
     pub dump_count: c_int,
     pub dump_is_sef: c_int,
@@ -495,14 +497,16 @@ pub struct Av1Core {
     /// The pools of the mode info records, the coefficients and the transform block records
     /// (`pool.rs`; docs/phase2-rav1d.md, step 5). None only until the creation has made them.
     pub pools: Option<Box<Pools>>,
-    /// The chunks of each pool (by `pool::Kind`), and those of them the frames in parse share under the
-    /// rule of `Pools::take`; 0 without pools.
-    pub pool_total: [usize; KINDS],
-    pub pool_rule: [usize; KINDS],
-    /// Published once per pool, if it runs out of chunks during parse.
-    pub grown_pools: [std::sync::atomic::AtomicPtr<GpuBufferObject>; KINDS],
-    /// Only for the CPU-built mode info grid: the mapping of each live chunk.
-    pub mi_chunks: Vec<std::cell::Cell<*mut crate::sys::MB_MODE_INFO>>,
+    /// The sizes of the set of pools the decoder is created with, and of the one it changes to when a stream keeps
+    /// waiting for chunks, if it has one (`pool.rs`, "Two sets of pools").
+    pub pool_sizes: PoolChunks,
+    pub second_pool_sizes: Option<PoolChunks>,
+    /// The buffers of the second set, published when it is made.
+    pub second_pools: [std::sync::atomic::AtomicPtr<GpuBufferObject>; KINDS],
+    /// By set: published once per pool, if it runs out of chunks during parse.
+    pub grown_pools: [[std::sync::atomic::AtomicPtr<GpuBufferObject>; KINDS]; SETS],
+    /// Only for the CPU-built mode info grid: the mapping of each live chunk, by set.
+    pub mi_chunks: [Vec<std::cell::Cell<*mut crate::sys::MB_MODE_INFO>>; SETS],
     pub prediction_blocks: *mut GpuBufferObject,
     pub prediction_blocks_warp: *mut GpuBufferObject,
     pub loopfilter_blocks: *mut GpuBufferObject,
@@ -645,8 +649,10 @@ impl Av1Core {
             (&raw mut (*dec).perf_detail_out).write(None);
             (&raw mut (*dec).rav1d).write(None);
             (&raw mut (*dec).pools).write(None);
-            (&raw mut (*dec).grown_pools).write(std::array::from_fn(|_| std::sync::atomic::AtomicPtr::default()));
-            (&raw mut (*dec).mi_chunks).write(Vec::new());
+            (&raw mut (*dec).second_pool_sizes).write(None);
+            (&raw mut (*dec).second_pools).write(Default::default());
+            (&raw mut (*dec).grown_pools).write(Default::default());
+            (&raw mut (*dec).mi_chunks).write(Default::default());
             (&raw mut (*dec).mem_stats).write(super::mem_stats::MemStats::new());
             (&raw mut (*dec).memory_lock).write(std::sync::Mutex::new(()));
             (&raw mut (*dec).output_lock).write(std::sync::Mutex::new(()));

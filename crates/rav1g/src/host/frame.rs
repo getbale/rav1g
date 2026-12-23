@@ -677,13 +677,18 @@ fn describe_like(buf: &mut HwFrameBuffer, fb: &HwFrameBuffer, hbd: c_int) {
 /// for one), the slot's grid is cleared, the frame's back buffer and its references are counted, and
 /// the slot gets its palette buffer when the frame can have palette blocks. Returns 0, or a `SETUP_*`
 /// code: the caller raises the decoder's error. `perf_start` gets the start of the setup's timer for
-/// [`rav1g_setup_frame_end`].
+/// [`rav1g_setup_frame_end`]. `tile_bytes`: the compressed size of its tiles.
 ///
 /// # Safety
 /// `pbi` is the entropy decoder's state with the header of the frame in `cm`; decode thread.
-pub(crate) unsafe fn rav1g_setup_frame_begin(pbi: *mut AV1Decoder, cm: *mut AV1_COMMON, perf_start: *mut i64) -> c_int {
+pub(crate) unsafe fn rav1g_setup_frame_begin(
+    pbi: *mut AV1Decoder,
+    cm: *mut AV1_COMMON,
+    tile_bytes: usize,
+    perf_start: *mut i64,
+) -> c_int {
     // SAFETY: the caller's contract.
-    unsafe { setup_frame_begin(pbi, cm, perf_start, true).1 }
+    unsafe { setup_frame_begin(pbi, cm, tile_bytes, perf_start, true).1 }
 }
 
 /// [`rav1g_setup_frame_begin`], which is this with `current`. Returns the slot of the frame, and 0 or
@@ -703,6 +708,7 @@ pub(crate) unsafe fn rav1g_setup_frame_begin(pbi: *mut AV1Decoder, cm: *mut AV1_
 pub(crate) unsafe fn setup_frame_begin(
     pbi: *mut AV1Decoder,
     cm: *mut AV1_COMMON,
+    tile_bytes: usize,
     perf_start: *mut i64,
     current: bool,
 ) -> (*mut av1_frame_thread_data, c_int) {
@@ -788,7 +794,7 @@ pub(crate) unsafe fn setup_frame_begin(
             td.tile_pieces = td.pieces.as_mut_ptr();
             td.tile_index_lists = td.index_lists.as_mut_ptr();
             td.tile_block_maps = td.block_maps.as_mut_ptr();
-            pools.begin(td.slot_index as usize, frame_cells(cm));
+            super::pool_buffers::begin(dec, pools, td, frame_cells(cm), tile_bytes);
         }
         // Inter breakdown (-gputimedetail): the tile threads count the blocks they push, each tile into its
         // own counters, which the prediction stage adds up when the frame is recorded.
@@ -1282,21 +1288,21 @@ unsafe fn take_piece(
         let k = kind as usize;
         // A piece, and never more than the tile can still need: a chunk is the worst case of a cell.
         let limit = pieces.cells - pieces.chunks_taken[k];
-        let want = pools.piece(kind, usize::try_from(pieces.cells_left).unwrap_or(0)).min(limit);
+        let want = pools.piece((*td).pool_set, kind, usize::try_from(pieces.cells_left).unwrap_or(0)).min(limit);
         if want == 0 {
             return failed(pieces, TakeFailure::NothingLeft);
         }
         let perf_t = super::perf::av1_perf_ticks();
         let worst = super::pool_buffers::worst(&*dec);
-        let taken = pools.take_growing((*td).slot_index as usize, kind, want, worst, |chunks| {
-            super::pool_buffers::grow(dec, td, kind, chunks)
+        let taken = pools.take_growing((*td).slot_index as usize, kind, want, worst, |growth| {
+            super::pool_buffers::grow(dec, td, growth)
         });
         perf_add(dec, sys::AV1_PERF_CPU_WAIT_SEC_SLOT as usize, perf_t);
         match taken {
-            Take::Piece { first, chunks, grown } => {
+            Take::Piece { first, chunks, place } => {
                 pieces.piece[k] = (first, chunks);
                 pieces.chunks_taken[k] += chunks;
-                Some((first, chunks, super::pool_buffers::backing(dec, kind, grown)))
+                Some((first, chunks, super::pool_buffers::backing(dec, kind, place)))
             }
             Take::Full => {
                 let what = match kind {
@@ -1305,14 +1311,13 @@ unsafe fn take_piece(
                     Kind::Txb => "transform blocks do not fit the pool of their records",
                 };
                 // In a pool below the worst case the frames in parse behind this one may hold a part.
-                let behind = pools.held_behind((*td).slot_index as usize, kind);
+                let (total, behind) = pools.held_behind((*td).slot_index as usize, kind);
                 log(
                     true,
                     &format!(
-                        "MEMORY FAILED frame {}: its {what} ({} chunks of {} items, of which the frames in parse \
+                        "MEMORY FAILED frame {}: its {what} ({total} chunks of {} items, of which the frames in parse \
                          behind it hold {behind}); the frame is a decode error",
                         (*td).frame_number,
-                        pools.stats().total[k],
                         CHUNK_ITEMS[k]
                     ),
                 );
@@ -1351,7 +1356,7 @@ pub(crate) unsafe fn more_mode_info(
         if (*dec).gpu_grid == 0 {
             // With a CPU grid, neighbouring blocks may live in different mappings. The pool's
             // allocation gives this tile exclusive access to these chunk entries until its fence.
-            let map = (*dec).mi_chunks.as_ptr().add(first);
+            let map = (*dec).mi_chunks[(*td).pool_set].as_ptr().add(first);
             for chunk in 0..chunks {
                 (*map.add(chunk)).set(records.add(chunk * CHUNK_ITEMS[Kind::ModeInfo as usize]));
             }
