@@ -503,7 +503,7 @@ span exactly**, and any gap between two stages is counted in the later one.
 | `idct_sort`, `idct` | transform block sort, inverse transform (all types) |
 | `inter`, `recon` | inter prediction (all passes); `recon` adds the residuals of the blocks whose prediction is not final when their inter shader ends (overlapped prediction) and of palette blocks. The other inter blocks get their residuals in the inter shader. |
 | `intra` | intra prediction, the whole wavefront loop |
-| `lf_gen`, `lf_vert`, `lf_horz` | loop filter: block generation, vertical edges (two passes), horizontal edges |
+| `lf_gen`, `lf_vert`, `lf_horz` | loop filter: block generation, vertical edges (until 0.9.0-alpha.7 in two dependent passes, now in one), horizontal edges |
 | `cdef`, `superres`, `loop_rest` | CDEF, super-resolution, loop restoration |
 | `ext_borders` | reference border extension |
 | `film_grain` | applies the grain templates to the frame (`film_grain_filter*`) |
@@ -1258,12 +1258,15 @@ that was not merged) was slower than the default on the same console: `j4k40` in
 
 ## Deblocking checks
 
-With stage dumps, compare `lf_blocks`, `lf_vert_even`, `lf_vert` and `lf_horz`
-in that order. The GPU timing stages are `lf_gen`, `lf_vert` and `lf_horz`.
+With stage dumps, compare `lf_blocks`, `lf_vert` and `lf_horz` in that order. The GPU timing
+stages are `lf_gen`, `lf_vert` and `lf_horz`.
 
 Run `sh testing/loopfilter_check/run.sh --mutate` for scalar references for
-the edge lists and the filter stages. The check covers both bit depths, vertical even
-and odd passes, and all three horizontal schedules.
+the edge lists and the filter stages. The check covers both bit depths, the vertical pass and
+all three horizontal schedules. All 64x64 areas of a plane are filtered in one vertical pass, so
+two thread groups can write one word (two samples each, only with 8 bits): the check says who writes
+which bits of every word, and runs each picture again with noise in what a group reads of
+another one's samples.
 
 ## Intra optimisation A/B (`-intraod`)
 
@@ -3537,7 +3540,7 @@ The stages, in the order of a frame's command list (a frame has those that run f
 | `inter` | the frame buffer after inter prediction, all passes |
 | `recon` | after the residuals of the inter blocks were added |
 | `intra` | after intra prediction: the frame before the loop filter |
-| `lf_vert_even`, `lf_vert` | after the first and the second pass of the vertical loop filter |
+| `lf_vert` | after the vertical loop filter (dumps from before 0.9.0-alpha.8, and those of the C++ decoder, also have `lf_vert_even`, after the first of its two passes) |
 | `lf_horz` | after the horizontal loop filter |
 | `cdef` | the buffer CDEF wrote |
 | `superres_lr`, `superres` | the upscaled frame without CDEF (which loop restoration reads), the upscaled frame |
@@ -3624,7 +3627,7 @@ python3 testing/stage_dump/stage_dump.py mi dumps/<clip>_f1.stages 16 10
 levels), `mi` the mode info record of a 4x4 unit (column, row), field by field.
 
 What a comparison of a wrong frame says about the loop filter: if the first stage that
-differs is `lf_vert_even`, `lf_vert` or `lf_horz` and `lf_blocks`, `lf_params` and the frame
+differs is `lf_vert` or `lf_horz` and `lf_blocks`, `lf_params` and the frame
 in front of the stage are equal, the filter shader computed differently from the same
 input; if `lf_blocks` differs and `mi_grid` (its `*` fields) and `lf_params` are equal, the
 list shader did; if those differ too, the difference is in what the decode threads wrote.

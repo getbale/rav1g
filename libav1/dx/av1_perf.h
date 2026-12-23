@@ -32,7 +32,7 @@ enum {
   AV1_PERF_GPU_RECON,          /* inter residual reconstruction */
   AV1_PERF_GPU_INTRA,          /* intra prediction, whole wavefront */
   AV1_PERF_GPU_LF_GEN,         /* no mark of its own any more: in AV1_PERF_GPU_GEN_BLOCKS */
-  AV1_PERF_GPU_LF_VERT,        /* loop filter, vertical edges (two passes) */
+  AV1_PERF_GPU_LF_VERT,        /* loop filter, vertical edges */
   AV1_PERF_GPU_LF_HORZ,        /* loop filter, horizontal edges */
   AV1_PERF_GPU_CDEF,
   AV1_PERF_GPU_SUPERRES,
@@ -449,8 +449,7 @@ void av1_set_panic_test(int place, int frame);
  *   inter         the frame buffer after inter prediction (all passes)
  *   recon         after the residuals of the inter blocks were added
  *   intra         after intra prediction: the frame before the loop filter
- *   lf_vert_even  after the first of the two vertical loop filter passes
- *   lf_vert       after the second
+ *   lf_vert       after the vertical loop filter
  *   lf_horz       after the horizontal loop filter
  *   cdef          the buffer CDEF wrote
  *   superres_lr   the upscaled frame without CDEF, which loop restoration reads

@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+uint gs_dispatch_base;
+
 namespace {
 constexpr int kPad = 16;
 constexpr uint kGuard = 0xecececec;
@@ -100,10 +102,13 @@ void dispatch(const Kernel &kernel, const Dispatch &d, bool shuffle) {
   kernel.bind(d);
   gs_state.shader = kernel.name;
   std::vector<uint> groups;
-  for (uint base = 0; base < d.work_items; base += kGroup) groups.push_back(base);
+  for (uint group = 0; group < d.groups; ++group) groups.push_back(group * kGroup);
   if (shuffle) std::shuffle(groups.begin(), groups.end(), rng);
   uint64_t order = rng();
-  for (uint base : groups) gs_run_group(kGroup, kernel.entry, &base, &order);
+  for (uint base : groups) {
+    gs_dispatch_base = base;
+    gs_run_group(kGroup, kernel.entry, &base, &order);
+  }
   if (gs_state.races || gs_state.out_of_bounds || gs_state.runaway_groups ||
       gs_state.sync_errors || gs_state.plain_barriers) {
     gs_print_races("  ");
@@ -179,22 +184,32 @@ void reference_strip(Image &image, const EdgeLists &edges, uint block, bool hori
   }
 }
 
+// Words that two groups wrote, over all vertical fixtures of a bit depth.
+long shared_words;
+
+// One dispatch for the plane, a group per 64x64 area, as the host records it. The lists have to be such that a filter
+// is no longer than the transforms on both sides of its edge allow. The second run has garbage in what
+// the order of the groups decides (SharedWords).
 Image compare_vertical(const Image &initial, const EdgeLists &edges, int sharpness, uint plane,
                        bool expect_change = true) {
   const FilterKernel &now = initial.depth == 8 ? loopfilter_vert : loopfilter_vert_hbd;
   Image reference = initial;
   Image candidate = initial;
-  auto new_dispatch = make_dispatch(candidate, edges, sharpness, plane);
-  for (uint parity = 0; parity < 2; ++parity) {
-    new_dispatch.work_items = (edges.blocks() + 1 - parity) / 2 * 4;
-    new_dispatch.block_offset = parity;
-    for (uint block = parity; block < edges.blocks(); block += 2)
-      reference_strip(reference, edges, block, false, new_dispatch.limits);
-    std::vector<WordAccess> ownership(candidate.words.size());
-    new_dispatch.frame.access = ownership.data();
-    dispatch(now, new_dispatch, true);
-    fail(parity == 0 ? "vertical even" : "vertical odd", reference, candidate);
-  }
+  auto d = make_dispatch(candidate, edges, sharpness, plane);
+  d.work_items = edges.blocks();
+  d.groups = edges.block_cols * ((edges.block_rows + 15) / 16);
+  for (uint block = 0; block < edges.blocks(); ++block) reference_strip(reference, edges, block, false, d.limits);
+  SharedWords words(candidate.words.size());
+  d.frame.shared = &words;
+  dispatch(now, d, true);
+  fail("vertical", reference, candidate);
+  candidate = initial;
+  d.frame = candidate.buffer();
+  d.frame.shared = &words;
+  words.noise = &rng;
+  dispatch(now, d, true);
+  fail("vertical with noise", reference, candidate);
+  shared_words += words.shared;
   if (expect_change && reference.words == initial.words) {
     std::fprintf(stderr, "FAIL: vertical fixture made no changes\n");
     std::exit(1);
@@ -215,6 +230,7 @@ void run_horizontal(const FilterKernel &kernel, Image &image, const EdgeLists &e
   for (int pass = 0; pass < passes; ++pass) {
     for (int row = pass; row < edges.block_rows; row += step) {
       d.work_items = (mode == 0 ? edges.blocks() : edges.block_cols) * threads_per_strip;
+      d.groups = (d.work_items + kGroup - 1) / kGroup;
       d.block_offset = row * edges.block_cols;
       std::fill(ownership.begin(), ownership.end(), WordAccess{});
       dispatch(kernel, d, true);
@@ -283,14 +299,17 @@ void filter_thresholds(int depth, int sharpness, bool horizontal) {
   }
 }
 
-// Mix transform walks, zero levels, holes, tail lanes and partial blocks. Each run also
-// has two nearby enabled edges within a strip, including a case with an in-place dependency.
+// Mix transform walks, zero levels, holes, tail lanes and partial blocks, with filters limited by the smaller
+// transform on either side, across the borders of the strips too: whole-plane dispatch then has no dependency
+// between strips. Each run also has two nearby enabled edges within a strip, including a case with an in-place
+// dependency, and many transforms 4 wide at the borders of the strips.
 void vertical_random(int depth, int trial) {
   Image frame(129 + rng() % 95, 61 + rng() % 37, depth);
   const int mi_cols = (frame.width + 3) / 4;
   const int mi_rows = (frame.height + 3) / 4;
   EdgeLists edges(mi_cols, mi_rows, false);
   const int scale = 1 << (depth - 8);
+  const uint plane = trial % 3;
   for (int y = 0; y < mi_rows * 4; ++y) {
     for (int x = 0; x < mi_cols * 4; ++x) {
       const int base = 40 + (x / 4 + y / 4 * 11) % 160;
@@ -300,14 +319,18 @@ void vertical_random(int depth, int trial) {
   }
 
   for (int row = 0; row < mi_rows; ++row) {
+    int prev_step = 0;
     for (int bx = 0; bx < edges.block_cols; ++bx) {
       const int limit = std::min(kStrip, mi_cols - bx * kStrip);
       const int stop = trial % 5 == 0 ? rng() % (limit + 1) : limit;
       for (int pos = 0; pos < stop;) {
-        int step = 1 << (rng() % 5);
+        int step = (pos == 0 || pos >= 14) && row % 3 == 0 ? 1 : 1 << (rng() % 5);
         while (pos & (step - 1)) step >>= 1;
-        const uint level = (bx == 0 && pos == 0) || rng() % 4 == 0 ? 0 : 1 + rng() % 63;
-        edges.set(row * edges.block_cols + bx, pos, step, rng() % 4, level);
+        const uint level = prev_step == 0 || rng() % 4 == 0 ? 0 : 1 + rng() % 63;
+        const int size = std::min(prev_step, step);
+        const int type = size <= 1 ? 0 : plane ? 1 : size == 2 ? 2 : 3;
+        edges.set(row * edges.block_cols + bx, pos, step, type, level);
+        prev_step = step;
         pos += step;
       }
     }
@@ -322,8 +345,9 @@ void vertical_random(int depth, int trial) {
   edges.set(0, 0, 1, 0, 0);
   edges.set(0, 1, 1, 1, 31);
   edges.set(0, 2, 1, 2, 63);
-  compare_vertical(frame, edges, trial % 8, trial % 3);
+  compare_vertical(frame, edges, trial % 8, plane);
 }
+
 // Adjacent edges are limited by the smaller transform on either side. Use that rule
 // across vertical strip boundaries as well, so whole-plane dispatch has no cross-strip
 // pixel dependency regardless of the order in which thread groups run.
@@ -379,6 +403,7 @@ int main() {
   gs_state.track_unwritten = true;
   check_generators();
   for (int depth : {8, 10}) {
+    shared_words = 0;
     for (bool horizontal : {false, true}) {
       for (int sharpness = 0; sharpness < 8; ++sharpness) filter_thresholds(depth, sharpness, horizontal);
     }
@@ -386,7 +411,13 @@ int main() {
       vertical_random(depth, trial);
       horizontal_random(depth, trial);
     }
-    std::printf("PASS: %d-bit vertical even/odd and all horizontal schedules, all levels, sharpness and lengths\n", depth);
-    std::puts("PASS: 48 randomized frames per direction with complete-word ownership");
+    // With 8 bits the two sides of a transform 4 wide at the border of two groups write one word; with more, none do.
+    if ((shared_words > 0) != (depth == 8)) {
+      std::fprintf(stderr, "FAIL: %ld words were written by two groups with %d bits\n", shared_words, depth);
+      std::exit(1);
+    }
+    std::printf("PASS: %d-bit vertical pass and all horizontal schedules, all levels, sharpness and lengths\n", depth);
+    std::printf("PASS: 48 randomized frames per direction; %ld words written by two groups, each its own bytes\n",
+                shared_words);
   }
 }

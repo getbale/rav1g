@@ -512,7 +512,8 @@ and the stage dumps of 7 streams equal to `warp_decoder`); `D3D12 DEVICE REMOVAL
 Module 5, everything of `loopfilters.cpp`, as four Rust modules:
 
 - `host/loopfilter.rs`: the deblocking filter (`av1_loopfilter_gpu`: the two shaders that list the edges,
-  the vertical edges in two passes, the horizontal ones in one, or split by `-lfhsplit`).
+  the vertical edges in two passes, in one since 0.9.0-alpha.8, the horizontal ones in one, or split by
+  `-lfhsplit`).
 - `host/postfilter.rs`: CDEF (`-cdefv1` or the default shader), superres, loop restoration, and
   `av1_cdef_looprestoration`, which orders them and moves the frame between the slot's frame buffer, the
   frame's own buffer and the back buffer.

@@ -203,7 +203,10 @@ EdgeLists compare_lists(GenDispatch d, bool horizontal, uint &types) {
   EdgeLists expected(d.mi_cols, d.mi_rows, horizontal);
   std::fill(expected.words.begin(), expected.words.end(), kGuard);
   EdgeLists actual = expected;
-  d.work_items = expected.blocks();
+  // As the host dispatches them: a group per four areas of 64x64 samples, or 64 columns of 4 samples.
+  d.work_items = horizontal ? expected.blocks() : 0;
+  d.groups = horizontal ? (expected.blocks() + kGroup - 1) / kGroup
+                        : (expected.block_cols + 3) / 4 * ((expected.block_rows + 15) / 16);
   d.dst_offset = kListBase * 32;
   d.dst_stride = expected.block_cols * (horizontal ? 2 : 32);
   const GenKernel &now = horizontal ? gen_lf_blocks_hor : gen_lf_blocks_vert;
@@ -258,5 +261,5 @@ void check_generators() {
     std::exit(1);
   }
   std::puts("PASS: vertical and horizontal edge lists match the scalar reference on 72 randomized mode grids");
-  std::puts("PASS: 72 generated plane cases through both vertical passes and the whole-plane horizontal pass");
+  std::puts("PASS: 72 generated plane cases through the vertical and the horizontal pass");
 }
