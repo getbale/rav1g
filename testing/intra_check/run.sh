@@ -217,7 +217,7 @@ intra_main_hbd.gen.h@s/smooth_h_weights\[i\] \* (left - right)/smooth_h_weights[
 intra_main_hbd.gen.h@s/min(above_available << 1, bw) + need_right/min(above_available << 2, bw) + need_right/@edge sample count of the row above twice the specification (AV1 7.11.2.4 numPx)@MISMATCH in the prefetching 8-bit shaders
 intra_v2.gen.h@s/min(aa_cells << 2, b.bw)/min(aa_cells << 3, b.bw)/@intra_v2 edge sample count of the row above twice the specification@MISMATCH between the legacy path and intra_v2
 intra_main_hbd_double.gen.h@s/min(above_available << 2, bw) + need_right/min(above_available << 1, bw) + need_right/@coverage of a row above across maxX that changes the frame@no layout reached
-intra_filter_hbd.gen.h@s/queue\[q\] = queue\[q + 1\];/queue[q] = queue[q];/@10-bit filter intra residual queue@MISMATCH between the legacy path and intra_v2
+intra_filter_hbd.gen.h@s/queue\[q\] = queue\[q + 1\];/queue[q] = queue[q];/@10-bit filter intra residual queue@MISMATCH between the legacy path and the text
 intra_filter.gen.h@s/queue\[q\] = queue\[q + 1\];/queue[q] = queue[q];/@8-bit filter intra residual queue@MISMATCH'
   mkdir "$work/mutant"
   echo "$mutants" | while IFS='@' read -r file expr what expect; do

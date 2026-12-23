@@ -3,7 +3,8 @@
  * wavefront iteration) and intra_v2 (scheduled by intra_v2_sched.h; both
  * test-only files of this directory since the decoder's -intrav2 path was
  * retired) as C++ on generated frames and compares the whole frame buffer
- * byte for byte. 8-bit and 10-bit.
+ * byte for byte, with each other and with the text of the specification
+ * (spec_intra.h). 8-bit and 10-bit.
  *
  * What is real: the shader code (converted by run.sh), the scheduler header
  * the decoder used, the lookup tables (pulled from the decoder sources by
@@ -42,6 +43,7 @@
 #include "hlsl_shim.h"
 #include "intra_v2_sched.h"
 #include "shader_api.h"
+#include "spec_intra.h"
 #include "tables.gen.h"
 
 long g_out_of_bounds = 0;
@@ -199,6 +201,7 @@ struct Block {
   int bucket;  // block type: 8 - log2(width / 4) - log2(height / 4), or 9 for filter intra
   int tile;
   int iter;  // wavefront iteration of the original path
+  spec::Block text[2] = {};  // the same for the specification's processes: Y, or U and V
 };
 
 struct Tile {
@@ -314,7 +317,7 @@ class Generator {
   // One transform block: its iteration in the original path (as
   // av1_mi_push_block finds it), its place in the new schedule, its record.
   void push(int is_uv, int col, int row, int txw, int txh, int above_left, int above_count, int left_count, int cfl,
-            int bucket, uint32_t y, uint32_t y2, uint32_t z) {
+            int bucket, uint32_t y, uint32_t y2, uint32_t z, const spec::Block &text) {
     const int w = 1 << txw;
     const int h = 1 << txh;
     const int stride = is_uv ? stride_uv_ : stride_y_;
@@ -345,6 +348,19 @@ class Generator {
     b.bucket = bucket;
     b.tile = tile_index_;
     b.iter = iter;
+    for (int k = 0; k <= is_uv; ++k) {
+      spec::Block &t = b.text[k];
+      t = text;
+      t.plane = is_uv + k;
+      t.x = 4 * col;
+      t.y = 4 * row;
+      t.log2W = txw + 2;
+      t.log2H = txh + 2;
+      if (cfl) t.alpha = (int)(((k ? y2 : y) >> 22) & 63) - 16;
+      t.residual_stride = geo_.res_stride[t.plane];
+      if (y & (1 << 5))
+        t.Residual = &frame_->residuals[geo_.res_offset[t.plane] + (size_t)t.y * t.residual_stride + 2 * t.x];
+    }
     frame_->blocks.push_back(b);
     mark(is_uv, col, row, w, h);
 
@@ -369,13 +385,15 @@ class Generator {
   }
 
   // The edge bits of a directional mode, as gen_pred_blocks.hlsl sets them.
-  uint32_t direction_flags(int mode, int delta, int txw, int txh, int *filter_above, int *filter_left) {
+  uint32_t direction_flags(int mode, int delta, int txw, int txh, int *filter_above, int *filter_left,
+                           int *filter_type) {
     static const int mode_to_angle_map[] = { 0, 90, 180, 45, 135, 113, 157, 203, 67 };
     int upsample_above = 0;
     int upsample_left = 0;
     const int angle = mode_to_angle_map[mode] + delta * 3;
     if (frame_->edge_filter) {
       const int filt_type = rng_.below(2);  // whether a neighbour block is smooth
+      *filter_type = filt_type;
       const int d90 = abs(angle - 90);
       const int d180 = abs(angle - 180);
       const int blk_wh = (4 << txw) + (4 << txh);
@@ -406,13 +424,20 @@ class Generator {
     uint32_t flags = (uint32_t)txw | ((uint32_t)nonskip << 5) | ((uint32_t)mode_gpu << 6);
     int filter_above = 0;
     int filter_left = 0;
-    if (mode >= V_PRED && mode <= D67_PRED) flags |= direction_flags(mode, delta, txw, txh, &filter_above, &filter_left);
+    spec::Block text = {};
+    text.mode = mode;
+    text.angleDelta = delta;
+    if (mode >= V_PRED && mode <= D67_PRED)
+      flags |= direction_flags(mode, delta, txw, txh, &filter_above, &filter_left, &text.filterType);
     flags |= (uint32_t)inter_intra << 31;
     uint32_t z = 0;
     if (inter_intra)
       z = (uint32_t)rng_.below(kWedgeEntries);
     else if (use_filter)
       z = (uint32_t)txh | ((uint32_t)rng_.below(5) << 4);
+    if (inter_intra) text.Mask = &frame_->wedge[(size_t)z << 6];
+    text.use_filter_intra = use_filter;
+    text.filter_intra_mode = use_filter ? (int)(z >> 4) : 0;
     const int bucket = use_filter ? 9 : (8 - txw - txh);
 
     cnt_x >>= unit_x_log;
@@ -431,28 +456,27 @@ class Generator {
             const int subblk_h = 1 << txh;
             const int have_top = y || (mi_row > tile_.r0);
             const int have_left = x || (mi_col > tile_.c0);
+            const int xr = geo_.mi_cols - col - subblk_w;
+            const int yd = geo_.mi_rows - row - subblk_h;
+            text.haveAbove = have_top;
+            text.haveLeft = have_left;
+            text.haveAboveRight = have_top && col + subblk_w < tile_.c1;
+            for (int i = 0; i < std::min(subblk_w, xr); ++i)
+              text.haveAboveRight = text.haveAboveRight && done(0, col + subblk_w + i, row - 1);
+            text.haveBelowLeft = have_left && row + subblk_h < tile_.r1;
+            for (int i = 0; i < std::min(subblk_h, yd); ++i)
+              text.haveBelowLeft = text.haveBelowLeft && done(0, col - 1, row + subblk_h + i);
             int above_available = have_top;
             if (need_above) {
-              const int xr = geo_.mi_cols - col - subblk_w;
-              int have_top_right = 0;
-              if (need_right && have_top && col + subblk_w < tile_.c1) {
-                have_top_right = 1;
-                for (int i = 0; i < std::min(subblk_w, xr); ++i) have_top_right &= done(0, col + subblk_w + i, row - 1);
-                cov_->top_right += have_top_right;
-              }
+              const int have_top_right = need_right && text.haveAboveRight;
+              cov_->top_right += have_top_right;
               above_available =
                   (have_top ? std::min(subblk_w, subblk_w + xr) : 0) + (have_top_right ? std::min(subblk_w, xr) : 0);
             }
             int left_available = have_left;
             if (need_left) {
-              const int yd = geo_.mi_rows - row - subblk_h;
-              int have_bottom_left = 0;
-              if (need_bot && have_left && yd > 0 && row + subblk_h < tile_.r1) {
-                have_bottom_left = 1;
-                for (int i = 0; i < std::min(subblk_h, yd); ++i)
-                  have_bottom_left &= done(0, col - 1, row + subblk_h + i);
-                cov_->bottom_left += have_bottom_left;
-              }
+              const int have_bottom_left = need_bot && text.haveBelowLeft;
+              cov_->bottom_left += have_bottom_left;
               left_available =
                   (have_left ? std::min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? std::min(subblk_h, yd) : 0);
             }
@@ -461,7 +485,7 @@ class Generator {
                                   (above_available ? ((uint32_t)filter_above << 24) : 0) |
                                   (left_available ? ((uint32_t)filter_left << 26) : 0);
             push(0, col, row, txw, txh, have_top && have_left && need_aboveleft, above_available, left_available, 0,
-                 bucket, word, 0, z);
+                 bucket, word, 0, z, text);
           }
         }
       }
@@ -494,7 +518,11 @@ class Generator {
     uint32_t flags = (uint32_t)txw | ((uint32_t)nonskip << 5) | ((uint32_t)mode_gpu << 6);
     int filter_above = 0;
     int filter_left = 0;
-    if (mode >= V_PRED && mode <= D67_PRED) flags |= direction_flags(mode, delta, txw, txh, &filter_above, &filter_left);
+    spec::Block text = {};
+    text.mode = mode;
+    text.angleDelta = delta;
+    if (mode >= V_PRED && mode <= D67_PRED)
+      flags |= direction_flags(mode, delta, txw, txh, &filter_above, &filter_left, &text.filterType);
     flags |= (uint32_t)inter_intra << 31;
     uint32_t mode_u = 1 << 3;
     uint32_t mode_v = 2 << 3;
@@ -503,8 +531,13 @@ class Generator {
       mode_u |= (uint32_t)(rng_.below(33)) << 22;  // alpha index + 16
       mode_v |= (uint32_t)(rng_.below(33)) << 22;
       z = cfl_limits;
+      text.MaxLumaW = (int)(cfl_limits & 0xffff);
+      text.MaxLumaH = (int)(cfl_limits >> 16);
     }
-    if (inter_intra) z = (uint32_t)rng_.below(kWedgeEntries);
+    if (inter_intra) {
+      z = (uint32_t)rng_.below(kWedgeEntries);
+      text.Mask = &frame_->wedge[(size_t)z << 6];
+    }
     const int bucket = 8 - txw - txh;
 
     for (int unit_y = 0; unit_y <= unit_y_log; ++unit_y) {
@@ -519,28 +552,27 @@ class Generator {
             const int subblk_h = 1 << txh;
             const int have_top = y || (mi_row1 > tile_.r0);
             const int have_left = x || (mi_col1 > tile_.c0);
+            const int xr = ((geo_.mi_cols - mi_col - bw) + (2 << bwl_uv) - ((x + 1) << (txw + 1))) >> 1;
+            const int yd = ((geo_.mi_rows - mi_row - bh) + (2 << bhl_uv) - ((y + 1) << (txh + 1))) >> 1;
+            text.haveAbove = have_top;
+            text.haveLeft = have_left;
+            text.haveAboveRight = have_top && xr > 0 && mi_col + (((x << txw) + subblk_w) << 1) < tile_.c1;
+            for (int i = 0; i < std::min(subblk_w, xr); ++i)
+              text.haveAboveRight = text.haveAboveRight && done(1, col + subblk_w + i, row - 1);
+            text.haveBelowLeft = have_left && yd > 0 && mi_row + (((y << txh) + subblk_h) << 1) < tile_.r1;
+            for (int i = 0; i < std::min(subblk_h, yd); ++i)
+              text.haveBelowLeft = text.haveBelowLeft && done(1, col - 1, row + subblk_h + i);
             int above_available = have_top;
             if (need_above) {
-              const int xr = ((geo_.mi_cols - mi_col - bw) + (2 << bwl_uv) - ((x + 1) << (txw + 1))) >> 1;
-              int have_top_right = 0;
-              if (need_right && have_top && xr > 0 && mi_col + (((x << txw) + subblk_w) << 1) < tile_.c1) {
-                have_top_right = 1;
-                for (int i = 0; i < std::min(subblk_w, xr); ++i) have_top_right &= done(1, col + subblk_w + i, row - 1);
-                cov_->top_right += have_top_right;
-              }
+              const int have_top_right = need_right && text.haveAboveRight;
+              cov_->top_right += have_top_right;
               above_available =
                   (have_top ? std::min(subblk_w, subblk_w + xr) : 0) + (have_top_right ? std::min(subblk_w, xr) : 0);
             }
             int left_available = have_left;
             if (need_left) {
-              const int yd = ((geo_.mi_rows - mi_row - bh) + (2 << bhl_uv) - ((y + 1) << (txh + 1))) >> 1;
-              int have_bottom_left = 0;
-              if (need_bot && have_left && yd > 0 && mi_row + (((y << txh) + subblk_h) << 1) < tile_.r1) {
-                have_bottom_left = 1;
-                for (int i = 0; i < std::min(subblk_h, yd); ++i)
-                  have_bottom_left &= done(1, col - 1, row + subblk_h + i);
-                cov_->bottom_left += have_bottom_left;
-              }
+              const int have_bottom_left = need_bot && text.haveBelowLeft;
+              cov_->bottom_left += have_bottom_left;
               left_available =
                   (have_left ? std::min(subblk_h, subblk_h + yd) : 0) + (have_bottom_left ? std::min(subblk_h, yd) : 0);
             }
@@ -549,7 +581,7 @@ class Generator {
                                   (above_available ? ((uint32_t)filter_above << 24) : 0) |
                                   (left_available ? ((uint32_t)filter_left << 26) : 0);
             push(1, col, row, txw, txh, need_aboveleft && have_top && have_left, above_available, left_available,
-                 mode == UV_CFL_PRED, bucket, word | mode_u, word | mode_v, z);
+                 mode == UV_CFL_PRED, bucket, word | mode_u, word | mode_v, z, text);
           }
         }
       }
@@ -856,6 +888,23 @@ static RunResult end_run() {
   if (r.memory_races) gs_print_races("    ");
   g_tracker.w_unit = nullptr;
   return r;
+}
+
+// The blocks in decoding order, one after the other (spec_intra.h).
+static void run_spec(const Geometry &g, const Frame &f, std::vector<uint8_t> *pool) {
+  spec::Frame frame = {};
+  frame.BitDepth = g.hbd ? 10 : 8;
+  frame.MiCols = g.mi_cols;
+  frame.MiRows = g.mi_rows;
+  frame.enable_intra_edge_filter = f.edge_filter;
+  frame.samples = pool->data();
+  for (int p = 0; p < 3; ++p) {
+    frame.offset[p] = g.offset[p];
+    frame.stride[p] = g.stride[p];
+  }
+  for (const Block &b : f.blocks) {
+    for (int k = 0; k <= b.is_uv; ++k) spec::IntraPrediction(frame, b.text[k]).run();
+  }
 }
 
 // The intra loop of av1_prediction_run_all().
@@ -1274,6 +1323,8 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> legacy = f.pixels;
         std::vector<uint8_t> optimized = f.pixels;
         std::vector<uint8_t> v2 = f.pixels;
+        std::vector<uint8_t> expected = f.pixels;
+        run_spec(g, f, &expected);
         const RunResult r1 = run_main(g, f, &legacy, rng.u32(), legacy_api, &cov,
                                       hbd ? nullptr : &intra_filter_legacy_api);
         wave_layout = wave_layouts[(layout * 3 + n) % (sizeof(wave_layouts) / sizeof(wave_layouts[0]))];
@@ -1293,7 +1344,10 @@ int main(int argc, char **argv) {
 
         const char *problem = nullptr;
         size_t at = legacy.size();
-        if (legacy != optimized) {
+        if (legacy != expected) {
+          problem = "MISMATCH between the legacy path and the text of the specification";
+          at = first_difference(legacy, expected);
+        } else if (legacy != optimized) {
           problem = "MISMATCH between the legacy and optimized intra kernels";
           at = first_difference(legacy, optimized);
         } else if (legacy != v2) {
@@ -1378,6 +1432,7 @@ int main(int argc, char **argv) {
     printf("intra_check: FAILED\n");
     return 1;
   }
-  printf("intra_check: the conservative, prefetching and intra_v2 outputs are identical on every frame\n");
+  printf("intra_check: the outputs of the conservative and prefetching shaders, of intra_v2 and of the specification's "
+         "text are identical on every frame\n");
   return 0;
 }
