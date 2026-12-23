@@ -1,5 +1,5 @@
-"""Damage in a stream: every picture the decoder puts out is right, and only those are missing that depend
-on what was damaged (docs/phase2-rav1d.md, "A damaged stream").
+"""Lost frames: every picture the decoder puts out is right, and only those are missing that depend on what
+was lost (docs/phase2-rav1d.md, "Lost frames").
 
 Damages single OBUs of streams of the conformance set, in the ways a stream gets damaged:
 
@@ -9,6 +9,9 @@ Damages single OBUs of streams of the conformance set, in the ways a stream gets
 - size: an OBU says it is larger than the temporal unit;
 - sequence: a sequence header ends early;
 - metadata: a metadata OBU ends early.
+
+A further stream is whole, and its decoder is told once that memory is short (-budgetshort): the palette
+buffer of a hidden frame is refused, and the frame is lost although nothing of it is damaged.
 
 What has to come out is worked out here, independently of the decoder, from the frame headers of the
 undamaged stream: a frame that cannot be decoded is lost, and the reference slots it was to refresh hold
@@ -22,7 +25,8 @@ header and a key frame, and is right again from there. Checked, each task with -
 
 - the frames out are exactly the frames worked out here, in order, with their md5;
 - every error is that of a damaged frame (RAV1G_STATUS_CORRUPT_FRAME), none says that the decoder cannot
-  decode the stream, which an application may take as a reason to go on with another decoder;
+  decode the stream, which an application may take as a reason to go on with another decoder (the one error
+  of the refused buffer says that there was no memory for the frame);
 - with one frame in parse, the decode calls that return an error are as many as the temporal units that
   lost something (with more, a failed parse is told by a later call);
 - no task loses the D3D12 device, and the program ends as it should.
@@ -71,6 +75,12 @@ CASES = [
          ('size', 37, 1)],
     ]),
 ]
+# (stream of the set, temporal unit and frame header in it of the frame that gets no palette buffer, its number
+# in decode order without the show_existing_frames, options). Every frame of the stream allows screen content
+# tools, so each of the first four asks for the buffer of its slot; the third is hidden, and every picture but two
+# of the stream depends on it.
+REFUSED = ('aom/av1-1-b8-24-monochrome.ivf', 1, 1, 2, '-aom_md5 -slots 4 -budget 2000 -budgetshort 2')
+NO_PALETTE = 'No palette buffer for a frame that allows screen content tools'
 WORK = 'lost'
 DEVICE_REMOVED = 'the D3D12 device was removed'
 # The text of RAV1G_STATUS_CORRUPT_FRAME.
@@ -202,22 +212,43 @@ def model(units, damages):
     return out
 
 
+def whole_stream(streams, source):
+    """The IVF header, the temporal units and the reference md5s of a stream of the set."""
+    path = os.path.join(streams, source)
+    if not os.path.isfile(path) or not os.path.isfile(path + '.md5'):
+        raise Failed('%s or its .md5 is not in the stream set' % source)
+    reference = rac.md5_list(path + '.md5')
+    header, units = rac.units_of(path)
+    if len(reference) != len(units) or not all(shown and not lost for shown, lost in model(units, {})):
+        raise Failed('%s: %d temporal units, %d frames in its reference: the whole stream has to put out one '
+                     'frame a temporal unit' % (source, len(units), len(reference)))
+    return header, units, reference
+
+
+def refused_case(streams):
+    """The case of the whole stream whose decoder has no memory for a frame."""
+    source, unit, frame, number, options = REFUSED
+    _, units, reference = whole_stream(streams, source)
+    # The header of the frame was read, and no tile of it is decoded.
+    said = model(units, {unit: {frame: 'groups'}})
+    name = os.path.splitext(os.path.basename(source))[0]
+    case = {'name': name, 'stream': source, 'units': len(units), 'options': options, 'refused': number,
+            'expected': [md5 for md5, (shown, _) in zip(reference, said) if shown],
+            'errors': sum(lost for _, lost in said)}
+    print('%s: no palette buffer for frame %d: %d of %d frames out, %d temporal units lose something' % (
+        name, number, len(case['expected']), len(units), case['errors']))
+    return case
+
+
 def prepare(streams):
     """Writes the damaged streams; returns the cases: name, stream, the md5 list the decoder has to put out,
-    the temporal units that lose something."""
+    the temporal units that lose something, further options, the frame without a palette buffer or None."""
     work = os.path.join(streams, WORK)
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     cases = []
     for source, copies in CASES:
-        path = os.path.join(streams, source)
-        if not os.path.isfile(path) or not os.path.isfile(path + '.md5'):
-            raise Failed('%s or its .md5 is not in the stream set' % source)
-        reference = rac.md5_list(path + '.md5')
-        header, units = rac.units_of(path)
-        if len(reference) != len(units) or not all(shown and not lost for shown, lost in model(units, {})):
-            raise Failed('%s: %d temporal units, %d frames in its reference: the whole stream has to put out one '
-                         'frame a temporal unit' % (source, len(units), len(reference)))
+        header, units, reference = whole_stream(streams, source)
         name = os.path.splitext(os.path.basename(source))[0]
         damages = {}
         for start, copy in zip(range(0, len(copies) * len(units), len(units)), copies):
@@ -234,9 +265,10 @@ def prepare(streams):
         damaged = '%s/%s.ivf' % (WORK, name)
         cut_tile.write_ivf(os.path.join(streams, damaged), header, [
             (index, damaged_unit(obus, damages.get(index, {}))) for index, (_, obus) in enumerate(copied)])
-        cases.append({'name': name, 'stream': damaged, 'units': len(copied),
+        cases.append({'name': name, 'stream': damaged, 'units': len(copied), 'options': '', 'refused': None,
                       'expected': [md5 for md5, (shown, _) in zip(reference * len(copies), said) if shown],
                       'errors': sum(lost for _, lost in said)})
+    cases.append(refused_case(streams))
     return cases
 
 
@@ -247,8 +279,8 @@ def run_tool(args, cases, problems):
     out = os.path.join(args.out, 'tool' + suffix)
     os.makedirs(out, exist_ok=True)
     threads = '-parseframes %d -t 4' % args.frames_in_parse if several else '-t 4'
-    tasks = ['-name %s -i %s -continue_on_error -save_md5 %s/%s.md5 %s -timeout 600' % (
-        case['name'], case['stream'], WORK, case['name'], threads) for case in cases]
+    tasks = [' '.join(('-name %s -i %s -continue_on_error -save_md5 %s/%s.md5 %s -timeout 600 %s' % (
+        case['name'], case['stream'], WORK, case['name'], threads, case['options'])).split()) for case in cases]
     with open(os.path.join(args.streams, WORK, 'tool.list'), 'w', encoding='ascii') as f:
         f.write('\n'.join(tasks) + '\n')
     command = [os.path.abspath(args.tool), '-keep_going', '-list', '%s/tool.list' % WORK] + args.tool_args.split()
@@ -268,6 +300,13 @@ def run_tool(args, cases, problems):
     if done.returncode != 0:
         problems.append('%s: exit code %d, 0 was expected (the tasks go on behind their decode errors)' % (
             label, done.returncode))
+    # A frame is refused by one task only, and its decoder says which.
+    refused = [int(number) for number in
+               re.findall(r'MEMORY REFUSED palette buffer of slot \d+ \(frame (\d+) ', text)]
+    wanted = [case['refused'] for case in cases if case['refused'] is not None]
+    if refused != wanted:
+        problems.append('%s: the palette buffer was refused for the frames %s, %s were to be (-budgetshort counts '
+                        'what the decoder asks)' % (label, refused, wanted))
     for case in cases:
         name = case['name']
         result = re.search(r'^RESULT stream=%s status=(\S+) .* detail="(.*)"\s*$' % re.escape(name), text, re.M)
@@ -284,12 +323,17 @@ def run_tool(args, cases, problems):
         expected = case['expected']
         if got != expected:
             first = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b), min(len(got), len(expected)))
-            problems.append('%s: %s: %d frames out, %d expected, %d of them are in no whole stream; the first that '
+            problems.append('%s: %s: %d frames out, %d expected, %d of them are not among those; the first that '
                             'differs is output frame %d' % (label, name, len(got), len(expected),
                                                             len([md5 for md5 in got if md5 not in expected]), first))
             continue
-        other = [line for line in re.findall(r'^CONTINUE %s: (decode error .*)$' % re.escape(name), text, re.M)
-                 if CORRUPT_FRAME not in line]
+        told = re.findall(r'^CONTINUE %s: (decode error .*)$' % re.escape(name), text, re.M)
+        no_palette = [line for line in told if NO_PALETTE in line]
+        if len(no_palette) != (case['refused'] is not None):
+            problems.append('%s: %s: %d errors tell of a frame without a palette buffer' % (
+                label, name, len(no_palette)))
+            continue
+        other = [line for line in told if CORRUPT_FRAME not in line and line not in no_palette]
         if other:
             problems.append('%s: %s: %d errors are not that of a damaged frame; the first: %s' % (
                 label, name, len(other), other[0]))
@@ -299,8 +343,8 @@ def run_tool(args, cases, problems):
             problems.append('%s: %s: %d decode calls returned an error, %d temporal units lost something' % (
                 label, name, errors, case['errors']))
             continue
-        print('%s: %s: the %d frames out of %d temporal units are the ones that do not depend on the damage; %d '
-              'decode errors' % (label, name, len(got), case['units'], errors))
+        print('%s: %s: the %d frames out of %d temporal units are the ones that do not depend on what was lost; '
+              '%d decode errors' % (label, name, len(got), case['units'], errors))
     print('%s: D3D12 DEVICE REMOVALS: %d' % (label, text.count(DEVICE_REMOVED)))
 
 
@@ -328,7 +372,7 @@ def main():
         print('FAILED %s' % problem)
     summary = 'lost_frames_check.py: %s' % (
         '%d checks failed' % len(problems) if problems else
-        'every frame out of the damaged streams is right, and the ones missing depend on the damage')
+        'every frame out is right, and the ones missing depend on what was lost')
     print(summary)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:

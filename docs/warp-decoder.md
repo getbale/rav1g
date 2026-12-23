@@ -117,6 +117,9 @@ gets a new decoder. The program uses the decoder through the Rust interface of t
   much memory left for it, so the budget guard of the creation can be run on a desktop: with `-v` the
   `MEMORY budget` line of an accepted creation, or the wait and the `MEMORY REFUSED` line of a refused
   one (the task then fails at the creation of its decoder).
+- `-budgetshort <n>`: with `-budget`, the callback answers 1 MiB when the decoder asks for the n-th time
+  behind its creation (from 0), for a palette buffer or a buffer that grows. The buffer is refused, and
+  its frame is lost (`lost_frames_check.py`).
 - `-memstate`: `MEMSTATE stream=<name> at=<before|decoded|released> private=<bytes> commit=<bytes>
   working_set=<bytes> dxgi_local=<bytes> dxgi_non_local=<bytes> settle_ms=<n>` lines: the private
   bytes of the process (`PrivateUsage`; `commit` is `PagefileUsage`, the same number where the system
@@ -635,7 +638,8 @@ or a frame header cut, no tile group, an OBU larger than the unit, a sequence he
 puts the damaged copies behind each other in one stream each and decodes them with `-continue_on_error`. The
 frames out must be exactly those its own reading of the headers says do not depend on the damage, with the md5
 of the whole stream, and with one frame in parse as many decode calls fail as temporal units lost something.
-In CI with one frame in parse (`rust-conformance`, also through `rav1g.h`) and with four (`rust-frames`)
+A third stream is whole: with `-budgetshort` its third frame, which is hidden, gets no palette buffer, and is
+lost in the same way. In CI with one frame in parse (`rust-conformance`, also through `rav1g.h`) and with four (`rust-frames`)
 ([integration.md](integration.md), "When a stream is damaged").
 
 ### A start in the middle of a stream

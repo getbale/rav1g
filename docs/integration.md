@@ -149,8 +149,9 @@ parse; nothing in AV1 tells that.)
   frames behind it came out wrong and without an error.
 
 The check: `testing/conformance/lost_frames_check.py` damages two streams of the conformance set in each of
-these ways and holds the frames out against those that do not depend on the damage (CI: `rust-conformance` with
-one frame in parse, `rust-frames` with four).
+these ways and holds the frames out against those that do not depend on the damage; a third stream is whole, and
+its decoder is told once that memory is short (CI: `rust-conformance` with one frame in parse, `rust-frames`
+with four).
 
 ## When the parse of a frame fails: `PARSE FAILED`
 

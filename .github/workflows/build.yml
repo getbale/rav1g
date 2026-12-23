@@ -1254,10 +1254,11 @@ jobs:
 
       # Lost frames (testing/conformance/lost_frames_check.py; docs/integration.md, "When a stream is
       # damaged"): two streams of the set with single OBUs damaged in many places (tile data, a frame header,
-      # the tile groups, the size of an OBU, a sequence header, a metadata OBU). The frames out are exactly
-      # those that do not depend on the damage, each with the md5 of its temporal unit in the whole stream,
-      # and each temporal unit that lost something is one decode error. Through the Rust interface and
-      # through rav1g.h, one frame in parse.
+      # the tile groups, the size of an OBU, a sequence header, a metadata OBU), and a whole one whose
+      # decoder is told once that memory is short. The frames out are exactly those that do not depend on
+      # what was lost, each with the md5 of its temporal unit in the whole stream, and each temporal unit
+      # that lost something is one decode error. Through the Rust interface and through rav1g.h, one frame
+      # in parse.
       - name: Lost frames in damaged streams, rav1g-dec
         if: ${{ !cancelled() && matrix.suite == 'lifecycle' }}
         shell: pwsh

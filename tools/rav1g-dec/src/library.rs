@@ -13,6 +13,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use rav1g::capi::{self, Rav1gStatus};
 use rav1g::switches::{self, PerfFrame, Poison};
@@ -333,8 +334,24 @@ unsafe extern "C" fn c_frame<S: Sink>(context: *mut c_void, frame: *const capi::
     sink.give_back(frame.image.token as usize);
 }
 
+/// -budgetshort: how often the budget callback is still asked before the answer that is short; negative:
+/// no answer is short.
+static BUDGET_SHORT: AtomicI64 = AtomicI64::new(-1);
+
+/// From here on the budget callback answers 1 MiB when it is asked for the `question`-th time (from 0),
+/// once; never when `question` is negative.
+pub fn set_budget_short(question: i32) {
+    BUDGET_SHORT.store(i64::from(question), Ordering::SeqCst);
+}
+
+/// What the budget callback answers of the `bytes` of -budget.
+fn budget_left(bytes: u64) -> u64 {
+    let short = BUDGET_SHORT.load(Ordering::SeqCst) >= 0 && BUDGET_SHORT.fetch_sub(1, Ordering::SeqCst) == 0;
+    if short { 1 << 20 } else { bytes }
+}
+
 unsafe extern "C" fn c_budget(bytes: *mut c_void) -> i64 {
-    bytes as usize as i64
+    budget_left(bytes as usize as u64) as i64
 }
 
 unsafe extern "C" fn c_perf_frame<S: Sink>(context: *mut c_void, frame: *const PerfFrame) {
@@ -424,7 +441,9 @@ impl Library {
             operating_point: spec.operating_point,
             output_all_layers: spec.all_layers,
             parser_options: spec.parser_options,
-            memory_available: spec.budget.map(|bytes| -> MemoryAvailable { Arc::new(move || Some(bytes)) }),
+            memory_available: spec
+                .budget
+                .map(|bytes| -> MemoryAvailable { Arc::new(move || Some(budget_left(bytes))) }),
             memory_headroom: spec.headroom,
             display: spec.display,
             stream: spec.stream,

@@ -926,6 +926,8 @@ rule, with one and several threads and frames in parse. On the parser and the ho
 whole stream (10,798 of 58,212 with one frame in parse, 10,189 of 58,658 with several).
 `testing/conformance/lost_frames_check.py` does it with two streams of the conformance set and the whole
 decoder: the frames out are exactly those that do not depend on the damage, with the md5 of the whole stream.
+It also decodes a whole stream with a decoder that is told once that memory is short, so that a hidden frame
+gets no palette buffer.
 
 **Gates** (CI run 43447155433 on `a2fb4be`, all 17 jobs green; WARP):
 

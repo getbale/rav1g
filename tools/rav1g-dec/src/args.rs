@@ -103,6 +103,9 @@ pub struct Task {
     pub lowmem_parts: i32,
     /// -budget: what the decoder is told the application has left, in MiB; negative: no budget callback.
     pub budget_mib: i64,
+    /// -budgetshort: with -budget, the question of the decoder behind its creation (from 0) that is answered
+    /// with 1 MiB: the buffer it is about is refused, and its frame is lost. Negative: none.
+    pub budget_short: i32,
     /// -headroom: what the budget guard should leave of the budget behind the decoder, in MiB; 0: the
     /// library's default.
     pub headroom_mib: i64,
@@ -196,6 +199,7 @@ impl Default for Task {
             lowmem: false,
             lowmem_parts: LOWMEM_DEFAULT,
             budget_mib: -1,
+            budget_short: -1,
             headroom_mib: 0,
             poison: Poison::Off,
             continue_on_error: false,
@@ -378,6 +382,9 @@ pub fn usage() {
     say!("                        (the defaults) are accepted");
     say!("  -budget <MiB>         the decoder is told the application has this much memory left for it: the budget");
     say!("                        guard of the creation (MEMORY budget and MEMORY REFUSED lines, with -v)");
+    say!("  -budgetshort <n>      with -budget: the n-th time the decoder asks behind its creation (from 0), for a");
+    say!("                        palette buffer or a buffer that grows, it is told that 1 MiB is left: the buffer");
+    say!("                        is refused and its frame is lost (testing/conformance/lost_frames_check.py)");
     say!("  -headroom <MiB>       with -budget: what the guard should leave of it behind the decoder; a decoder");
     say!("                        that would leave less is created with fewer slots and frames in parse (MEMORY");
     say!("                        headroom lines). Default 0: the library's 128; 48 or less is the guard's margin");
@@ -554,6 +561,7 @@ pub fn parse_args(args: &[String], task: &mut Task, mut globals: Option<&mut Glo
             "-lowmemparts" => task.lowmem_parts = number()?,
             "-lowmem" => task.lowmem = true,
             "-budget" => task.budget_mib = i64::from(number()?),
+            "-budgetshort" => task.budget_short = number()?,
             "-headroom" => task.headroom_mib = i64::from(number()?),
             // The default since the A/B flags of CDEF are retired; accepted, changes nothing.
             "-cdefv2" => {}
@@ -696,6 +704,9 @@ pub fn check_task(task: &mut Task) -> Result<(), String> {
     }
     if task.lowmem {
         task.lowmem_parts = LOWMEM_ALL;
+    }
+    if task.budget_short >= 0 && task.budget_mib < 0 {
+        return Err("-budgetshort needs -budget".to_string());
     }
     if task.queue_size < 1 || task.queue_size > QUEUE_SIZE_MAX {
         return Err(format!("-queue_size {} is not allowed: 1 to {}", task.queue_size, QUEUE_SIZE_MAX));

@@ -1045,10 +1045,13 @@ pub fn run_task(task: &Task, dev: &Device, library: &Library, memstate: bool) ->
 
     // -dumpstages: the writer outlives the decoder's completion thread, which the drain below joins.
     let stage_dumps = shim::Dumps::new();
+    crate::library::set_budget_short(-1);
     let mut decoder = match create_decoder(&run, library, size, &si, &mut create_ms) {
         Ok(decoder) => Some(decoder),
         Err(create_error) => return fail(&create_error, false, decode_ms, create_ms),
     };
+    // -budgetshort counts the questions behind the creation.
+    crate::library::set_budget_short(task.budget_short);
 
     // Process-wide switches, set while no frame is in flight, as the player does at the start of a task.
     // -gputime, -gputimedetail, -gputimeisolate: the timing run of the player.
