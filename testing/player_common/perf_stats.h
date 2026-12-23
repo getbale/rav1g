@@ -196,12 +196,24 @@ struct OutputWaits {
   double max_ms;
 };
 
+// What a thread has used of the processors since it started (process_time.h).
+struct ThreadTime {
+  uint32_t id = 0;
+  std::string name;  // its description, or in brackets the module its code starts in
+  double user_ms = 0.0;
+  double kernel_ms = 0.0;
+  uint64_t cycles = 0;
+};
+
 // What the process has used of the processors since it started, all threads: the decoder's, the driver's and the
-// program's own (process_time.h), and the clock it was read at.
+// program's own (process_time.h), and the clock it was read at, in milliseconds and in cycles.
 struct ProcessTime {
-  double user_ms;
-  double kernel_ms;
-  double clock_ms;
+  double user_ms = 0.0;
+  double kernel_ms = 0.0;
+  double clock_ms = 0.0;
+  uint64_t cycles = 0;
+  uint64_t clock_cycles = 0;
+  std::vector<ThreadTime> threads;
 };
 
 class PerfStats {
@@ -433,6 +445,7 @@ class PerfStats {
                outputs_.empty() ? 0.0 : (user + kernel) / (double)outputs_.size(), (user + kernel) / span,
                span / 1000.0);
       out.push_back(b);
+      AddThreadLines(&out, (double)decoded_total, span);
     }
 
     // What an output frame costs: hidden frames are paid for by the shown ones, and so are the copies of the
@@ -854,6 +867,55 @@ class PerfStats {
     out->push_back(b);
   }
 
+  // The process and its threads by the cycles they ran for, the busiest thread first. A thread that ended before the
+  // task did is in the line of the process only.
+  void AddThreadLines(std::vector<std::string>* out, double frames, double span_ms) const {
+    const double cycles_per_ms = (double)(process_end_.clock_cycles - process_begin_.clock_cycles) / span_ms;
+    if (process_end_.threads.empty() || !(cycles_per_ms > 0.0)) return;
+    struct Used {
+      const ThreadTime* thread;
+      double ms, user_ms, kernel_ms;
+    };
+    std::vector<Used> used;
+    double sum = 0.0;
+    for (size_t i = 0; i < process_end_.threads.size(); ++i) {
+      const ThreadTime& end = process_end_.threads[i];
+      ThreadTime begin;  // Of a thread that started since: nothing.
+      for (size_t k = 0; k < process_begin_.threads.size(); ++k) {
+        const ThreadTime& t = process_begin_.threads[k];
+        // The system gives the number of a thread that ended to a new one.
+        if (t.id == end.id && t.cycles <= end.cycles && t.name == end.name) begin = t;
+      }
+      Used u;
+      u.thread = &end;
+      u.ms = (double)(end.cycles - begin.cycles) / cycles_per_ms / frames;
+      u.user_ms = (end.user_ms - begin.user_ms) / frames;
+      u.kernel_ms = (end.kernel_ms - begin.kernel_ms) / frames;
+      used.push_back(u);
+      sum += u.ms;
+    }
+    std::sort(used.begin(), used.end(), [](const Used& a, const Used& b) { return a.ms > b.ms; });
+    char b[256];
+    snprintf(b, sizeof(b), "cpu of the process by cycles: %.3f ms a decoded frame, %.3f of it in the %u threads there are",
+             (double)(process_end_.cycles - process_begin_.cycles) / cycles_per_ms / frames, sum, (unsigned)used.size());
+    out->push_back(b);
+    double rest = 0.0;
+    unsigned rest_threads = 0;
+    for (size_t i = 0; i < used.size(); ++i) {
+      const Used& u = used[i];
+      if (u.ms < 0.01) {
+        rest += u.ms;
+        ++rest_threads;
+        continue;
+      }
+      snprintf(b, sizeof(b), "cpu of the thread %-28.60s %6u: %7.3f ms a decoded frame (by the clock: user %.3f, kernel %.3f)",
+               u.thread->name.c_str(), (unsigned)u.thread->id, u.ms, u.user_ms, u.kernel_ms);
+      out->push_back(b);
+    }
+    snprintf(b, sizeof(b), "cpu of %u other threads: %.3f ms a decoded frame", rest_threads, rest);
+    out->push_back(b);
+  }
+
   std::vector<av1_perf_frame> frames_;
   std::vector<double> outputs_;
   std::vector<double> decode_calls_;
@@ -862,8 +924,8 @@ class PerfStats {
   std::vector<InterFrame> inter_;
   std::vector<int> inter_index_;
   size_t dropped_ = 0;
-  ProcessTime process_begin_ = {0.0, 0.0, 0.0};
-  ProcessTime process_end_ = {0.0, 0.0, 0.0};
+  ProcessTime process_begin_;
+  ProcessTime process_end_;
 };
 
 }  // namespace perfstats

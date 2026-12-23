@@ -322,7 +322,10 @@ class AV1Decoder {
   }
 
  protected:
-  static void RunDecoderLoop(AV1Decoder* ptr) { ptr->DecodeLoop(); }
+  static void RunDecoderLoop(AV1Decoder* ptr) {
+    SetThreadDescription(GetCurrentThread(), L"player: decode");
+    ptr->DecodeLoop();
+  }
   int DecodeLoop();
   int DecodeOne();
   void LogMemory(const char* where) { LogMemory(dx_desources_.dx12_device.Get(), where); }
