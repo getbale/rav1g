@@ -175,19 +175,19 @@ typedef struct av1_stage_dump av1_stage_dump;
 #define RAV1G_POISON_BUFFERS 2
 
 /*
- `Rav1gDeviceSettings::prepare`, the default: every pipeline state (96) is compiled at the device
+ `Rav1gDeviceSettings::prepare`, the default: every pipeline state (92) is compiled at the device
  creation, and none is named to come first.
  */
 #define RAV1G_PREPARE_ALL 0
 
 /*
  A bit of `Rav1gDeviceSettings::prepare`, alone or with `RAV1G_PREPARE_ONLY`, as those below: the
- states of 8-bit streams (prediction, reconstruction, loop filter; 17 states).
+ states of 8-bit streams (prediction, reconstruction, loop filter; 15 states).
  */
 #define RAV1G_PREPARE_BIT_DEPTH_8 1
 
 /*
- The states of streams of more than 8 bits (17).
+ The states of streams of more than 8 bits (15).
  */
 #define RAV1G_PREPARE_BIT_DEPTH_10 2
 

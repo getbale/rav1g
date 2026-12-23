@@ -375,7 +375,7 @@ The log lines at the start of each task show which defaults and opt-out flags ar
 | Pipeline slots | 2 | `Frame slots: 2` | `-slots 3`, `-slots 4` |
 | Parser | the parse pass of rav1d, with its switches `nolfmask`, `tilethread` and (since package 0.2.197) `gpucdef` on | `Parser: the parse pass of rav1d`, `Parser switches (-parseopt): nolfmask tilethread gpucdef` | none since package 0.2.159: the entropy decoder of libaom (`-parser c`) left the decoder; up to 0.2.157 `Parser: the entropy decoder of libaom (-parser c)`; `-parseopt` for the switches; see [Parser](#parser--parser) |
 | Clears of a slot | none: the wavefront of intra prediction is kept at the edges of the tiles (since package 0.2.146.0) | `Clears: none needed (intra wavefront at the edges of the tiles)` | none: `-gpuclear`, `-cpuclear` and `-syncclear` are retired; see [Clears](#clears) |
-| Intra prediction | frame-wide wavefront with prefetching and single-edge dependencies | `Intra main shader: prefetching with single-edge dependencies` | none: `-intrav2` and `-intrasingleedgelegacy` are retired |
+| Intra prediction | frame-wide wavefront with a dispatch a step, whose thread groups have blocks of one size and one kind of prediction (`intra_pred`) | `Intra prediction: intra_pred, blocks of one size and kind in a thread group (default)` | none: `-intrav2` and `-intrasingleedgelegacy` are retired |
 | Unscaled single-reference and average/distance compound prediction on size lists | `inter_main_v2` and `inter_compound_v2`, with HBD variants | `Inter shaders: inter_main_v2, inter_compound_v2 (default)` | none: `-interfast` and `-interfastlists` ([motion-class lists and shaders](#inter-fast-path-retired--interfast)) are retired |
 
 
@@ -3378,7 +3378,7 @@ it as well.
 
 ### Preparing the pipeline states (`-prepare`, `-preparetest`)
 
-The player's device compiles all 96 pipeline states at the launch unless the task file says which kinds
+The player's device compiles all 92 pipeline states at the launch unless the task file says which kinds
 to prepare ([integration.md](integration.md#preparing-the-pipeline-states-interface-version-4)):
 
 ```text
@@ -3464,10 +3464,10 @@ shaders of every set and the names of all but the largest set:
 ```text
 SHADERSET dxc: DXC 1.9.2602.17 cs_6_0: dxc -nologo -T cs_6_0 -E main -HV 2018 -WX -Wno-ambig-lit-shift; -Od for intra_main_hbd_legacy, intra_main_legacy
 SHADERSET od: DXC 1.9.2602.17 cs_6_0: dxc -nologo -T cs_6_0 -E main -HV 2018 -WX -Wno-ambig-lit-shift -Od
-SHADERPICK od=cdef_filter_v3,loopfilter_vert_hbd: dxc 94 (all others); od 2 (cdef_filter_v3 loopfilter_vert_hbd)
+SHADERPICK od=cdef_filter_v3,loopfilter_vert_hbd: dxc 90 (all others); od 2 (cdef_filter_v3 loopfilter_vert_hbd)
 ```
 
-Without the flag the last line is `SHADERPICK none: dxc 96 (all); od 0` (96 shaders since 0.8.0-alpha.3). A pick with many names
+Without the flag the last line is `SHADERPICK none: dxc 92 (all); od 0`. A pick with many names
 goes on in lines that start with `SHADERPICK +`. The player also logs `Shader pick (-shaderpick):
 <pick>` when a task file has the flag. The `LIBRARY` line and `Experiments: shaders shader-pick` identify the build.
 

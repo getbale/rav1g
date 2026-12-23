@@ -55,6 +55,7 @@ mod film_grain;
 mod frame;
 mod gpu_grid;
 mod grain_template;
+mod intra_dispatch;
 mod libaom;
 pub(crate) mod log;
 mod loopfilter;

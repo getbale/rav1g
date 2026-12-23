@@ -22,7 +22,7 @@ use std::ffi::c_int;
 use crate::compare::Report;
 use crate::host::blocks::{BLOCK_MAP_WARP, is_interintra_pred};
 use crate::host::tables::{MI_SIZE_HIGH_LOG2, MI_SIZE_WIDE_LOG2, TX_SIZE_HIGH_LOG2, TX_SIZE_WIDE_LOG2};
-use crate::host::types::{IntraBlockOffset, IntraTypeCount};
+use crate::host::types::{IntraBlockOffset, IntraFilterList, IntraKinds, IntraSizeLists, IntraTypeCount};
 use crate::plain::{Arena, TileBounds};
 use crate::sys::{MB_MODE_INFO, av1_tile_data};
 
@@ -211,19 +211,31 @@ impl Tile<'_> {
     /// The next entry of the index list is that of the transform block `t`, whose luma under it (for a block
     /// predicted from luma) has `luma_under` as its last step.
     fn transform_block(&mut self, report: &mut Report, t: &Txb, prediction: Prediction, luma_under: c_int) {
-        let Some(&[number, step]) = self.list.get(self.at..).and_then(|rest| rest.first_chunk::<2>()) else {
+        let Some(&[number, list]) = self.list.get(self.at..).and_then(|rest| rest.first_chunk::<2>()) else {
             report.difference("wavefront list", || format!("{}: no entry for {t:?}", self.name()));
             return;
         };
         self.at += 2;
         let (above_right, below_left) = (number & 1 != 0, number & 2 != 0);
-        let (number, step) = ((number >> 2) as c_int, step as c_int);
+        let (number, list) = ((number >> 2) as c_int, list as c_int);
+        let step = (list - IntraBlockOffset).div_euclid(IntraTypeCount);
 
         // Its place in the lists of the blocks: chroma has two blocks an entry, U and V.
         let filter_intra = matches!(prediction, Prediction::Intra(_, _, true));
         let size = (t.w.ilog2() + t.h.ilog2()) as c_int;
-        let list = step * IntraTypeCount + IntraBlockOffset - if filter_intra { 0 } else { 1 + size };
-        if step < 0 || list > 1 << 26 {
+        let kind = match prediction {
+            // The angles; V and H without a delta are copies, as the intra block copy is.
+            Prediction::Intra(V_PRED..=D67_PRED, delta, false) if delta != 0 => 5,
+            Prediction::Intra(1 | 2, _, false) => 0,
+            Prediction::Intra(V_PRED..=D67_PRED, _, false) => 5,
+            Prediction::Intra(SMOOTH_PRED..=11, _, false) => 3,
+            Prediction::Intra(12, _, false) => 4,
+            Prediction::Intra(UV_CFL_PRED, _, false) => 2,
+            Prediction::Intra(..) => 1,
+            _ => 0,
+        };
+        let place = if filter_intra { IntraFilterList } else { IntraSizeLists + (8 - size) * IntraKinds + kind };
+        if step < 0 || list != IntraBlockOffset + step * IntraTypeCount + place || list > 1 << 26 {
             report.difference("wavefront step", || format!("{}: step {step} of {t:?}", self.name()));
             return;
         }
@@ -464,7 +476,7 @@ pub fn frame(report: &mut Report, number: u64, arena: &Arena) {
             continue;
         }
         tile.counts.resize(map.len(), 0);
-        for (list, (count, entry)) in tile.counts.iter().zip(map).enumerate().skip(IntraBlockOffset as usize - 9) {
+        for (list, (count, entry)) in tile.counts.iter().zip(map).enumerate().skip(IntraBlockOffset as usize) {
             if count != entry {
                 report.difference("wavefront count", || {
                     format!("{}: list {list} has {entry} blocks, {count} were counted into it", tile.name())

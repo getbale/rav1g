@@ -1120,8 +1120,7 @@ pub fn run_task(task: &Task, dev: &Device, library: &Library, memstate: bool) ->
         say!("Direct NV12/P010 film grain shader: film_grain_filter_sp_tex_v2 (default)");
     }
     say!("Film grain templates: CPU, uploaded with the random offsets");
-    say!("8-bit filter intra shader: intra_filter_prefetch (default)");
-    say!("Intra wavefront: angle-specific with prefetching and single-edge dependencies");
+    say!("Intra prediction: intra_pred, blocks of one size and kind in a thread group (default)");
     say!(
         "PARSER {}: the parse pass of rav1d reads the bitstream, switches {} (-parseopt)",
         task.name,

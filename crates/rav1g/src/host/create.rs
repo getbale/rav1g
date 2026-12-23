@@ -552,9 +552,9 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         stage_worst[GRID_RUNS] = RECORD[GRID_RUNS] * (max_tiles as usize + 1);
     }
     // The block map of a slot: for every tile the counters it has without intra blocks, and the lists of a step of
-    // the intra wavefront for every 8x8 of the frame (stage_buffers.rs: not a limit).
+    // the intra wavefront for every 16x16 of the frame (stage_buffers.rs: not a limit).
     stage_worst[BLOCK_MAP] =
-        RECORD[BLOCK_MAP] * (block_map_len(0) * max_tiles as usize + ((mi_size >> 2) * IntraTypeCount) as usize);
+        RECORD[BLOCK_MAP] * (block_map_len(0) * max_tiles as usize + ((mi_size >> 4) * IntraTypeCount) as usize);
     dec.stage_worst = stage_worst;
 
     request!(
@@ -767,7 +767,7 @@ unsafe fn settled_budget(dec: *const Av1Core, needed: u64) -> (i64, i64, u32) {
 /// The bytes a decoder may add to its device buffers later, when a stream needs them: a palette buffer
 /// for each slot, the stage buffer growth, and the peak while the replacement pools coexist with
 /// the initial buffers. An estimate, not a limit: the block map of a frame with more steps than one for every
-/// 8x8 gets what it needs (stage_buffers.rs), and the buffer that only a stage dump of `cdef_info` needs is not
+/// 16x16 gets what it needs (stage_buffers.rs), and the buffer that only a stage dump of `cdef_info` needs is not
 /// in it. Whatever is added is held against the budget when it is added.
 fn deferred_device_bytes(dec: &Av1Core, rcfg: &ResourceConfig) -> usize {
     let slots = rcfg.gpu_pipeline_depth as usize;

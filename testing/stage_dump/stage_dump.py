@@ -53,6 +53,7 @@ No dependencies beyond the Python standard library.
 """
 
 import argparse
+import copy
 import hashlib
 import os
 import re
@@ -683,6 +684,15 @@ def compare_records(da, db, dumps_a, dumps_b, limit, out, reordered):
     return False
 
 
+def in_front_of_intra(d, first):
+    """The records of pred_blocks in front of those of the intra lists, of which the first one is `first`."""
+    part = copy.copy(d)
+    record = max(4, d.num("record", 32))
+    part.data = None if d.data is None else d.data[:first * record]
+    part.crcs = None if d.crcs is None else d.crcs[:first]
+    return part
+
+
 def compare_cdef_info(da, db, limit, out):
     keys = ("index_size", "index_stride", "index_rows", "skips_stride", "skip_cols", "skip_rows")
     if [da.num(k) for k in keys] != [db.num(k) for k in keys]:
@@ -1070,7 +1080,17 @@ def cmd_compare(args):
                 orders = {da.fields.get("order"), db.fields.get("order")}
                 reordered = (args.two_parsers and da.stage in ("pred_blocks", "pred_blocks_warp")
                              and orders == {None, "angle_wavefront"})
-                equal = compare_data(da, db, dumps_a, dumps_b, args.samples, lines.append, reordered)
+                # The records of the intra lists have a layout of their own since 0.9.0-alpha.10 (intra_record.h; the
+                # field `intra` is where they begin): against the C++ decoder the others are held equal, and as many.
+                pa, pb = da, db
+                firsts = [d.fields.get("intra") for d in (da, db)]
+                if args.two_parsers and da.stage == "pred_blocks" and firsts.count(None) == 1:
+                    first = int(firsts[0] or firsts[1])
+                    pa, pb = in_front_of_intra(da, first), in_front_of_intra(db, first)
+                    lines.append("      not compared: the %d records of the intra lists (another layout)"
+                                 % (da.num("count") - first))
+                equal = compare_data(pa, pb, dumps_a, dumps_b, args.samples, lines.append, reordered)
+                equal = equal and (pa is da or da.num("count") == db.num("count"))
                 # --two-parsers: the records themselves are listed and do not decide; what the stages make
                 # of them (pred_blocks, lf_blocks, cdef_info) is compared like every other buffer.
                 listed = not equal and args.two_parsers and da.stage in ("mi_grid", "mi_pool")
@@ -1270,7 +1290,8 @@ def main_with(argv):
                    help="list mode info differences for the two parsers without failing the comparison. "
                         "List partial inter and recon differences when the completed intra stage matches, and "
                         "the stage only the C++ decoder has (lf_vert_even). "
-                        "The prediction, loop filter and CDEF lists must still match")
+                        "The prediction (but for the records of intra blocks), loop filter and CDEF lists must "
+                        "still match")
     p.add_argument("--samples", type=int, default=12,
                    help="how many differing samples, blocks, units or records to list (default 12)")
     p.set_defaults(func=cmd_compare)

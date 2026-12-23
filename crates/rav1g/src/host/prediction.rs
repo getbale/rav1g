@@ -20,6 +20,7 @@ use super::core::{
     pipeline_layout, stage_dump_active, stage_dump_data, stage_dump_fb, stage_dump_mode_info,
 };
 use super::frame::joined_runs;
+use super::intra_dispatch::IntraDispatch;
 use super::tables::{
     BILINEAR_FILTERS, INTER_BLOCK_HEIGHT_LUT, INTER_BLOCK_WIDTH_LUT, INTRA_MODE_SHADER_PARAMS, OBMC_MASK,
     QUANT_DIST_LOOKUP_TABLE, QUANT_DIST_WEIGHT, SM_WEIGHT_ARRAYS, SUB_PEL_FILTERS_4, SUB_PEL_FILTERS_4SMOOTH,
@@ -27,9 +28,9 @@ use super::tables::{
 };
 use super::types::{
     Av1Core, CasualInter, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked, ComputeShader,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraSizes, IntraTypeCount, ObmcAbove, ObmcLeft,
-    ReconBlockOffset, ReconstructBlockSizes, ScaleFactor, Warp, av1_frame_thread_data, av1_perf_inter_tile,
-    av1_stage_dump_region,
+    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraFilterList, IntraKinds,
+    IntraSizeLists, IntraSizes, IntraTypeCount, ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes,
+    ScaleFactor, Warp, av1_frame_thread_data, av1_perf_inter_tile, av1_stage_dump_region,
 };
 use crate::gpu::{BufferRef, Commands};
 use crate::sys::{
@@ -124,12 +125,14 @@ struct GenBlockData {
     force_integet_mv: c_int,
     mi_grid_entry: u32,
     mi_grid_last: u32,
-    reserved: c_int,
+    sample_log: u32,
     wedge_offsets: [[c_int; 4]; 22],
     dist_wtd: [[c_int; 4]; 8 * 8],
     lossless_seg: [[c_int; 4]; 8],
 
     global_warp: [[c_int; 4]; 8],
+    planes: [[c_int; 4]; 3],
+    angle_steps: [[c_int; 4]; 8 * 7],
     wm_params: [WarpParams; 8],
 }
 
@@ -177,6 +180,12 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
         (*data).mi_grid_last = ((*td.mode_info_grid).size / size_of::<crate::sys::MiGridEntry>() - 1) as u32;
         (*data).disable_edge_filter = c_int::from((*cm).seq_params.enable_intra_edge_filter == 0);
         (*data).force_integet_mv = c_int::from((*cm).cur_frame_force_integer_mv);
+        // For the records of the intra blocks (intra_record.h).
+        (*data).sample_log = u32::from(td.is_hbd != 0);
+        (*data).planes = plane_words(&*td.frame_buffer);
+        for (steps, params) in (*data).angle_steps.iter_mut().zip(INTRA_MODE_SHADER_PARAMS.chunks_exact(4)) {
+            *steps = [params[0], params[1], 0, 0];
+        }
         for bs in 0..22 {
             (*data).wedge_offsets[bs][0] = (*dec).wedge_offsets[bs][0];
             (*data).wedge_offsets[bs][1] = (*dec).wedge_offsets[bs][1];
@@ -267,6 +276,8 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
             }
         }
         let pred_block_total = offset;
+        // The first tile has the starts of all lists.
+        let first_intra = *tiles[0].gen_block_map.offset(IntraBlockOffset as isize);
         let mut pred_warp_count = 0;
         for it in 0..=SIZES {
             for tile in tiles.iter() {
@@ -343,16 +354,21 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
         // them.
         if stage_dump_active(dec) {
             let order = super::stage_dump::INTRA_ORDER;
-            for (stage, object, stride, count) in [
-                (c"pred_blocks", (*dec).prediction_blocks, 16, pred_block_total),
-                (c"pred_blocks_warp", (*dec).prediction_blocks_warp, 48, pred_warp_count),
+            // Where the records of the intra blocks begin (intra_record.h; the others have the C++ decoder's layout).
+            let intra = format!(" intra={first_intra}");
+            for (stage, object, stride, count, intra) in [
+                (c"pred_blocks", (*dec).prediction_blocks, 16, pred_block_total, intra.as_str()),
+                (c"pred_blocks_warp", (*dec).prediction_blocks_warp, 48, pred_warp_count, ""),
             ]
             .into_iter()
             {
                 let size = (count as usize * stride).min((*object).size);
                 let region = av1_stage_dump_region { src: (*object).dev, offset: 0, size, uav: 1 };
-                let layout =
-                    format!("buffer={} record={stride} count={}{order}\n", stage.to_string_lossy(), size / stride);
+                let layout = format!(
+                    "buffer={} record={stride} count={}{order}{intra}\n",
+                    stage.to_string_lossy(),
+                    size / stride
+                );
                 stage_dump_data(dec, stage, &layout, 160, &[region]);
             }
         }
@@ -405,6 +421,7 @@ struct IntraData {
     filter: [[[c_int; 8]; 8]; 5],
     mode_params_lut: [[[c_int; 4]; 7]; 16],
     sm_weight_arrays: [[c_int; 4]; 128],
+    smooth_rows: [[c_int; 4]; 32],
 }
 
 /// Inter breakdown of the timing run (-gputimedetail, dx/av1_perf.h): what the recording notes about the
@@ -881,15 +898,10 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
         if td.intra_iters >= 0 || have_recon {
             let constants = alloc_constants::<IntraData>(&mut td.command_buffer);
             let data = constants.data;
-            // The parse and the main shader agree on the edges read by each coded angle. Frames without
-            // one-edge angles keep the original prefetch shader verbatim.
-            let single_edge =
-                std::slice::from_raw_parts(tiles, tile_count as usize).iter().any(|tile| tile.intra_single_edge != 0);
-            let intra_main: *const ComputeShader = match (td.is_hbd != 0, single_edge) {
-                (false, false) => &raw const (*lib).shader_intra_main_prefetch,
-                (true, false) => &raw const (*lib).shader_intra_main_prefetch_hbd,
-                (false, true) => &raw const (*lib).shader_intra_main_single_edge,
-                (true, true) => &raw const (*lib).shader_intra_main_single_edge_hbd,
+            let intra_main: *const ComputeShader = if td.is_hbd != 0 {
+                &raw const (*lib).shader_intra_pred_hbd
+            } else {
+                &raw const (*lib).shader_intra_pred
             };
 
             (*data).flags[0] = c_int::from((*cm).seq_params.enable_intra_edge_filter);
@@ -908,6 +920,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             (&raw mut (*data).mode_params_lut).cast::<[c_int; 16 * 7 * 4]>().write(INTRA_MODE_SHADER_PARAMS);
             for i in 0..128 {
                 (*data).sm_weight_arrays[i][0] = c_int::from(SM_WEIGHT_ARRAYS[i]);
+                (*data).smooth_rows[i / 4][i % 4] = c_int::from(SM_WEIGHT_ARRAYS[i]);
             }
 
             commands.set_layout(pipeline_layout(intra_main));
@@ -933,8 +946,8 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     let height_log2 = (i / 6) as c_int;
                     for (first, count) in list_dispatches(count, 1 << (width_log2 + height_log2)) {
                         let wi_count = count << (width_log2 + height_log2);
-                        // wi_count, pass_offset, width_log2, height_log2, fb_base_offset, five unused words
-                        let inline = [wi_count, offset + first, width_log2, height_log2, fb_base_offset, 0, 0, 0, 0, 0];
+                        // wi_count, pass_offset, width_log2, height_log2, fb_base_offset
+                        let inline = [wi_count, offset + first, width_log2, height_log2, fb_base_offset];
                         commands.set_inline_constants(5, &inline, 0);
                         commands.dispatch(((wi_count + 63) >> 6) as u32, 1, 1);
                         pass.detail.dispatch(
@@ -956,15 +969,10 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             if td.intra_iters >= 0 {
                 commands.bind_read(2, mask_lut.location());
-                // The lists of the wavefront: per iteration nine lists by block size (64x64 down to 4x4 by
-                // area), then the filter intra blocks.
+                // The lists of the wavefront: per iteration the filter intra blocks, then a list for each size of a
+                // transform block (64x64 down to 4x4 by area) and each kind of prediction.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
-                let intra_filter = if td.is_hbd != 0 {
-                    &raw const (*lib).shader_intra_filter_prefetch_hbd
-                } else {
-                    &raw const (*lib).shader_intra_filter_prefetch
-                };
-                let mut shader: *const ComputeShader = std::ptr::null();
+                commands.set_pipeline(pipeline(intra_main));
                 // Intra step timing (step_time.rs): a timestamp in front of the first step of a timed frame.
                 let frame_type = (*cm).current_frame.frame_type as c_int;
                 super::step_time::begin(
@@ -976,50 +984,49 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 for it in 0..=td.intra_iters {
                     let dispatched = td.intra_stats[0];
                     let base = (it * IntraTypeCount) as usize;
-                    let offset = *offsets.add(base);
-                    // counts0[8], wi_count, pass_offset
-                    let mut srt = [0; 10];
-                    for size in 0..8 {
-                        srt[size] = *offsets.add(base + size + 1) - *offsets.add(base + size);
-                    }
-                    let counts8 = *offsets.add(base + 9) - *offsets.add(base + 8);
-                    // Threads of 4x4 samples: 1024 of them in a 64x64 block down to 8 in a 4x8, 4 in a 4x4.
-                    let wi_count = (0..8).map(|size| srt[size] << (10 - size)).sum::<c_int>() + (counts8 << 2);
-                    srt[8] = wi_count;
-                    srt[9] = offset;
-                    if wi_count != 0 {
-                        if shader != intra_main {
-                            shader = intra_main;
-                            commands.set_pipeline(pipeline(shader));
-                        }
-                        let groups = ((wi_count + 255) >> 8) as u32;
-                        commands.set_inline_constants(5, &srt, 0);
-                        commands.dispatch(groups, 1, 1);
+                    let mut sizes = [0; IntraSizes as usize];
+                    let mut groups = 0;
+                    let mut run = |dispatch: &mut IntraDispatch| {
+                        let (constants, count) = dispatch.take();
+                        commands.set_inline_constants(5, &constants, 0);
+                        commands.dispatch(count, 1, 1);
                         td.intra_stats[0] += 1;
-                        td.intra_stats[2] += (wi_count + 255) >> 8;
-                    }
-
-                    let (offset, count) = list_range(offsets, base + IntraSizes as usize);
-                    if count != 0 {
-                        if shader != intra_filter {
-                            shader = intra_filter;
-                            commands.set_pipeline(pipeline(shader));
+                        groups += count as c_int;
+                    };
+                    let mut dispatch = IntraDispatch::new();
+                    let mut add = |(mut first, mut count): (c_int, c_int), threads_log2: u32| {
+                        while count != 0 {
+                            let added = dispatch.add(first as u32, count as u32, threads_log2);
+                            if added == 0 {
+                                run(&mut dispatch);
+                            }
+                            first += added as c_int;
+                            count -= added as c_int;
                         }
-                        // A thread group a block.
-                        for (first, count) in list_dispatches(count, 64) {
-                            commands.set_inline_constants(5, &[count << 3, offset + first], 0);
-                            commands.dispatch(count as u32, 1, 1);
-                            td.intra_stats[0] += 1;
+                    };
+                    // The filter intra blocks, a thread group each. They take the longest of all, so they begin first.
+                    let filtered = list_range(offsets, base + IntraFilterList as usize);
+                    add(filtered, 6);
+                    for (size, blocks) in sizes.iter_mut().enumerate() {
+                        for kind in 0..IntraKinds {
+                            let list = IntraSizeLists + size as c_int * IntraKinds + kind;
+                            let list = list_range(offsets, base + list as usize);
+                            *blocks += list.1;
+                            // Threads of 4x1 samples: 1024 of them in a 64x64 block down to 4 in a 4x4.
+                            add(list, 10 - size as u32);
                         }
-                        td.intra_stats[2] += count;
                     }
+                    if dispatch.groups() != 0 {
+                        run(&mut dispatch);
+                    }
+                    td.intra_stats[2] += groups;
 
-                    assert!(count != 0 || wi_count != 0, "a wavefront iteration has blocks");
+                    assert!(groups != 0, "a wavefront iteration has blocks");
                     commands.write_barrier(frame_buffers);
                     td.intra_stats[1] += 1;
                     // Behind the step's barrier: its timestamp, and what it dispatched.
-                    let lists = [srt[0], srt[1], srt[2], srt[3], srt[4], srt[5], srt[6], srt[7], counts8, count];
-                    let groups = ((wi_count + 255) >> 8) + count;
+                    let mut lists = [filtered.1; IntraSizes as usize + 1];
+                    lists[..IntraSizes as usize].copy_from_slice(&sizes);
                     super::step_time::step(dec, it, &lists, groups, td.intra_stats[0] - dispatched);
                 }
                 super::step_time::end(dec);

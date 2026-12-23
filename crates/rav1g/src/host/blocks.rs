@@ -67,8 +67,9 @@ use super::tables::{
 };
 use super::types::{
     CompoundAvrg, CompoundDiff, CompoundDiffUv, CompoundDiffUvGlobalWarp, CompoundGlobalWarp, CompoundMasked,
-    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraTypeCount, ObmcAbove, ObmcLeft,
-    ReconBlockOffset, ReconstructBlockSizes, av1_frame_thread_data, av1_perf_inter_tile,
+    Inter2x2ArrOffset, InterCountsAll, InterSizesAllCommon, IntraBlockOffset, IntraFilterList, IntraKinds,
+    IntraSizeLists, IntraSizes, IntraTypeCount, ObmcAbove, ObmcLeft, ReconBlockOffset, ReconstructBlockSizes,
+    av1_frame_thread_data, av1_perf_inter_tile,
 };
 use crate::sys::{
     AV1_COMMON, AV1_PERF_INTER_CHROMA_2X2, AV1_PERF_INTER_COMP_AVG, AV1_PERF_INTER_COMP_DIFF_UV,
@@ -375,17 +376,48 @@ unsafe fn more_iterations(tile: &mut av1_tile_data, iter: c_int) -> *mut c_int {
 
 /// The two words of an intra transform block in the tile's index list, at `at`, which then is behind them: its
 /// number in its list with the bits of its corners (1: the samples above and to the right are decoded, 2: those to
-/// the left and below), and its iteration, with which `gen_pred_blocks.hlsl` finds where that list starts.
+/// the left and below), and the list, with which `gen_pred_blocks.hlsl` finds where that starts.
 ///
 /// # Safety
-/// `list` is the tile's index list, with room for the entry.
+/// `words` is the tile's index list, with room for the entry.
 #[inline(always)]
-unsafe fn push_intra(list: *mut c_uint, at: &mut c_int, number: c_int, corners: c_int, iter: c_int) {
+unsafe fn push_intra(words: *mut c_uint, at: &mut c_int, number: c_int, corners: c_int, list: c_int) {
     // SAFETY: the caller's contract.
     unsafe {
-        list.offset(*at as isize).cast::<[c_uint; 2]>().write_unaligned([(number << 2 | corners) as u32, iter as u32])
+        words.offset(*at as isize).cast::<[c_uint; 2]>().write_unaligned([(number << 2 | corners) as u32, list as u32])
     };
     *at += 2;
+}
+
+/// The list of an intra transform block in the first step of the wavefront: by its size (the logarithm of its area in 4x4
+/// units), and the blocks of a size by the kind of their prediction ([`intra_kind`]).
+#[inline(always)]
+const fn intra_list(filter_intra: bool, size: c_int, kind: c_int) -> c_int {
+    IntraBlockOffset
+        + if filter_intra { IntraFilterList } else { IntraSizeLists + (IntraSizes - 1 - size) * IntraKinds + kind }
+}
+
+/// The kinds of an intra prediction (`INTRA_*` of `intra_record.h`), each of them a branch of `intra_pred_hbd.hlsl`. A list
+/// has blocks of one kind, so that a thread group executes no other branch than its own.
+const INTRA_COPY: c_int = 0;
+const INTRA_DC: c_int = 1;
+const INTRA_CFL: c_int = 2;
+const INTRA_SMOOTH: c_int = 3;
+const INTRA_PAETH: c_int = 4;
+const INTRA_ANGLE: c_int = 5;
+
+/// The kind of an intra prediction by its mode (6.10.8) and angle delta, as `intra_record()` finds it for the record of the
+/// block. An intra block copy is a copy too.
+const fn intra_kind(mode: usize, delta: i32) -> c_int {
+    match mode {
+        0 => INTRA_DC,
+        // V_PRED and H_PRED without a delta take the samples of one edge as they are.
+        1 | 2 if delta == 0 => INTRA_COPY,
+        9..=11 => INTRA_SMOOTH,
+        12 => INTRA_PAETH,
+        13 => INTRA_CFL,
+        _ => INTRA_ANGLE,
+    }
 }
 
 /// The rows of 4x4 units whose edge a tile keeps: those of a superblock of 128 samples. A transform block
@@ -802,6 +834,10 @@ struct IntraPlane {
 impl IntraPlane {
     fn need(&self, lut: u32) -> bool {
         (lut >> self.mode) & 1 != 0
+    }
+
+    fn kind(&self, delta: i8) -> c_int {
+        if self.is_intrabc { INTRA_COPY } else { intra_kind(self.mode as usize, delta.into()) }
     }
 
     /// Bounds on the edges read from the frame, in 4x4 units. Availability in the block record
@@ -1381,7 +1417,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                     let limits = plane.edge_limits(mi.angle_delta[0], use_filter, &mut tile.intra_single_edge);
 
                     let type_size = txw + txh;
-                    let type_idx_base = if use_filter { IntraBlockOffset } else { IntraBlockOffset - 1 - type_size };
+                    let type_idx_base = intra_list(use_filter, type_size, plane.kind(mi.angle_delta[0]));
                     // The size of a transform block in 4x4 units. (The C++ had to declare these outside its loops:
                     // MSVC 14.51 at /O1 /Ot without /GL read subblk_w from a stack temporary it had not written
                     // yet when the declaration was in the innermost loop; docs/rust-port.md has the listing.)
@@ -1495,7 +1531,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                     let type_index = iter * IntraTypeCount + type_idx_base;
                                     let number = take(map.offset(type_index as isize), 1);
                                     let corners = have_top_right | (have_bottom_left << 1);
-                                    push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, iter);
+                                    push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, type_index);
                                 }
                             }
                         }
@@ -1636,10 +1672,11 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
                                         map = more_iterations(tile, iter);
                                     }
 
-                                    let type_index = iter * IntraTypeCount + IntraBlockOffset - 1 - type_size;
+                                    let kind = plane.kind(mi.angle_delta[1]);
+                                    let type_index = iter * IntraTypeCount + intra_list(false, type_size, kind);
                                     let number = take(map.offset(type_index as isize), 2);
                                     let corners = have_top_right | (have_bottom_left << 1);
-                                    push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, iter);
+                                    push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, type_index);
                                 }
                             }
                         }
@@ -1772,6 +1809,8 @@ const RULE_LEFT_H: u32 = 9;
 const RULE_LEFT_W: u32 = 10;
 const RULE_LEFT_ALL: u32 = 11;
 const RULE_SINGLE_EDGE: u16 = 1 << 12;
+/// [`intra_kind`], three bits.
+const RULE_KIND: u32 = 13;
 /// The row of filter intra, behind the 14 modes.
 const RULE_FILTER_INTRA: usize = 14 * 8;
 
@@ -1817,7 +1856,7 @@ const fn intra_rules() -> [u16; 15 * 8] {
                 rule |= RULE_SINGLE_EDGE;
             }
         }
-        rules[at] = rule;
+        rules[at] = rule | (intra_kind(mode, delta) as u16) << RULE_KIND;
         at += 1;
     }
     rules
@@ -1947,9 +1986,10 @@ unsafe fn intra_plane<const CHROMA: bool>(
         *edges.corner.as_mut_ptr().add(first) = above_right;
         let iter = wave_iteration(entry);
         let map = if iter > tile.gen_intra_iter_set { more_iterations(tile, iter) } else { tile.gen_block_map };
-        let type_base = if use_filter { IntraBlockOffset } else { IntraBlockOffset - 1 - (txw + txh) };
-        let number = take(map.offset((iter * IntraTypeCount + type_base) as isize), 1 + c_int::from(CHROMA));
-        push_intra(tile.gen_indexes, &mut tile.gen_index_ptr, number, corners, iter);
+        let type_base = intra_list(use_filter, txw + txh, c_int::from(rule >> RULE_KIND & 7));
+        let list = iter * IntraTypeCount + type_base;
+        let number = take(map.offset(list as isize), 1 + c_int::from(CHROMA));
+        push_intra(tile.gen_indexes, &mut tile.gen_index_ptr, number, corners, list);
         let iter_high = if CHROMA { &mut tile.gen_intra_iter_uv } else { &mut tile.gen_intra_iter_y };
         *iter_high = (*iter_high).max(iter);
         entry
@@ -2022,7 +2062,7 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
         let bit = |at: u32| c_int::from(rule >> at & 1);
         let above_limit = (bit(RULE_ABOVE_W) << txw) + (bit(RULE_ABOVE_H) << txh) + (bit(RULE_ABOVE_ALL) << 20);
         let left_limit = (bit(RULE_LEFT_H) << txh) + (bit(RULE_LEFT_W) << txw) + (bit(RULE_LEFT_ALL) << 20);
-        let type_base = if use_filter { IntraBlockOffset } else { IntraBlockOffset - 1 - (txw + txh) };
+        let type_base = intra_list(use_filter, txw + txh, c_int::from(rule >> RULE_KIND & 7));
         // A CFL block also reads the luma under it.
         let other = if CHROMA && mode == UV_CFL_PRED as usize { luma_under } else { NO_ENTRY };
         let (up_available, left_available) = if CHROMA {
@@ -2154,9 +2194,10 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
                             map = more_iterations(tile, iter);
                             iter_set = tile.gen_intra_iter_set;
                         }
-                        let number = take(map.offset((iter * IntraTypeCount + type_base) as isize), take_by);
+                        let list = iter * IntraTypeCount + type_base;
+                        let number = take(map.offset(list as isize), take_by);
                         let corners = c_int::from(top_right) | (c_int::from(bottom_left) << 1);
-                        push_intra(index_arr, &mut index_ptr, number, corners, iter);
+                        push_intra(index_arr, &mut index_ptr, number, corners, list);
                         col_off += w;
                     }
                     row_off += h;

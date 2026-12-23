@@ -103,13 +103,13 @@ pub const RAV1G_POISON_MODE_INFO: u32 = 1;
 /// stage in every frame.
 pub const RAV1G_POISON_BUFFERS: u32 = 2;
 
-/// `Rav1gDeviceSettings::prepare`, the default: every pipeline state (96) is compiled at the device
+/// `Rav1gDeviceSettings::prepare`, the default: every pipeline state (92) is compiled at the device
 /// creation, and none is named to come first.
 pub const RAV1G_PREPARE_ALL: u32 = 0;
 /// A bit of `Rav1gDeviceSettings::prepare`, alone or with `RAV1G_PREPARE_ONLY`, as those below: the
-/// states of 8-bit streams (prediction, reconstruction, loop filter; 17 states).
+/// states of 8-bit streams (prediction, reconstruction, loop filter; 15 states).
 pub const RAV1G_PREPARE_BIT_DEPTH_8: u32 = 1;
-/// The states of streams of more than 8 bits (17).
+/// The states of streams of more than 8 bits (15).
 pub const RAV1G_PREPARE_BIT_DEPTH_10: u32 = 2;
 /// The display pass (`Rav1gSettings::display`) of SDR frames (`RAV1G_DISPLAY_TRANSFORM_SCALE` and
 /// `_GAMUT`): one state.
