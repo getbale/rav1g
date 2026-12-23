@@ -28,7 +28,7 @@ to_cpp() {
     -e 's/^cbuffer +[A-Za-z_]+ *\{(.*)\}/\1/' \
     -e 's/^cbuffer +[A-Za-z_]+ *\{$/namespace {/' \
     -e 's/void main\(/void shader_main(/' \
-    -e 's/#include "output_sp.h"/#include "output_sp.gen.h"/' \
+    -e 's/#include "(output_sp|int24)\.h"/#include "\1.gen.h"/' \
     "$1" | sed -E -f "$here/../common/gs_groupshared.sed"
 }
 
@@ -37,6 +37,7 @@ build() {
 }
 
 to_cpp "$shaders/output_sp.h" > "$work/output_sp.gen.h"
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 to_cpp "$shaders/cdef_filter_v3.hlsl" > "$work/cdef_filter_v3.gen.h"
 to_cpp "$shaders/cdef_lists.hlsl" > "$work/cdef_lists.gen.h"
 to_cpp "$shaders/cdef_lists_v2.hlsl" > "$work/cdef_lists_v2.gen.h"
