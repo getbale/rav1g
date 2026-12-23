@@ -52,6 +52,10 @@ def check_run(name, mode, text, area_mpx, scaled, problems):
     if not any(line.startswith('==== summary:') for line in lines):
         bad('no summary')
         return []
+    cpu = [line for line in lines if line.startswith('cpu of the process: ')]
+    match = cpu and re.match(r'cpu of the process: ([\d.]+) ms a decoded frame \(user ([\d.]+), kernel ([\d.]+)\)', cpu[0])
+    if not match or not float(match.group(1)) > 0.0:
+        bad('no processor time of the process: %s' % (cpu[0] if cpu else 'no line'))
     breakdown = [line for line in lines if line.startswith(('-- inter', 'inter ', 'list '))]
     if mode == 'gputime':
         if breakdown:

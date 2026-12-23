@@ -196,8 +196,19 @@ struct OutputWaits {
   double max_ms;
 };
 
+// What the process has used of the processors since it started, all threads: the decoder's, the driver's and the
+// program's own (process_time.h), and the clock it was read at.
+struct ProcessTime {
+  double user_ms;
+  double kernel_ms;
+  double clock_ms;
+};
+
 class PerfStats {
  public:
+  // The processor time at the start of a task, and behind its last frame: the summary has the difference.
+  void BeginProcess(const ProcessTime& now) { process_begin_ = process_end_ = now; }
+  void EndProcess(const ProcessTime& now) { process_end_ = now; }
   void Reset() {
     frames_.clear();
     outputs_.clear();
@@ -408,6 +419,21 @@ class PerfStats {
     Line(&out, "blocked, decode thread, all waits", blocked, Pct(blocked.Sum(), wall.Sum()), "% of wall");
     Line(&out, "blocked on fence, completion thread", cpu[AV1_PERF_CPU_FENCE_WAIT], 0.0, 0);
     Line(&out, "decode call (aom_codec_decode)", calls, 0.0, 0);
+
+    // The timers above are parts and some of them wall time: threads that wait for a processor count too. This is
+    // what the whole task took of the processors, its first frames included.
+    const double user = process_end_.user_ms - process_begin_.user_ms;
+    const double kernel = process_end_.kernel_ms - process_begin_.kernel_ms;
+    const double span = process_end_.clock_ms - process_begin_.clock_ms;
+    if (span > 0.0 && decoded_total) {
+      snprintf(b, sizeof(b),
+               "cpu of the process: %.3f ms a decoded frame (user %.3f, kernel %.3f), %.3f ms an output frame; "
+               "%.2f processors busy over %.2f s",
+               (user + kernel) / (double)decoded_total, user / (double)decoded_total, kernel / (double)decoded_total,
+               outputs_.empty() ? 0.0 : (user + kernel) / (double)outputs_.size(), (user + kernel) / span,
+               span / 1000.0);
+      out.push_back(b);
+    }
 
     // What an output frame costs: hidden frames are paid for by the shown ones, and so are the copies of the
     // frames shown with show_existing_frame.
@@ -836,6 +862,8 @@ class PerfStats {
   std::vector<InterFrame> inter_;
   std::vector<int> inter_index_;
   size_t dropped_ = 0;
+  ProcessTime process_begin_ = {0.0, 0.0, 0.0};
+  ProcessTime process_end_ = {0.0, 0.0, 0.0};
 };
 
 }  // namespace perfstats

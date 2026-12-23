@@ -25,6 +25,7 @@
 #include "common/stream_reader.h"
 #include "common/stage_dump.h"
 #include "player_common/perf_stats.h"
+#include "player_common/process_time.h"
 #include "sm6test/sm6test.h"
 
 #include "shim.h"
@@ -111,7 +112,11 @@ struct rd_perf {
   perfstats::PerfStats stats;
 };
 
-rd_perf* rd_perf_new(void) { return new (std::nothrow) rd_perf(); }
+rd_perf* rd_perf_new(void) {
+  rd_perf* perf = new (std::nothrow) rd_perf();
+  if (perf) perf->stats.BeginProcess(ReadProcessTime());
+  return perf;
+}
 void rd_perf_free(rd_perf* perf) { delete perf; }
 
 void rd_perf_add_frame(rd_perf* perf, const av1_perf_frame* frame) {
@@ -137,6 +142,7 @@ void rd_perf_lines(rd_perf* perf, int progress, rd_line_fn line, void* ctx) {
   // No waits in an output queue: the frames are hashed where they are handed over.
   const perfstats::OutputWaits no_waits = {0, 0.0, 0.0};
   std::lock_guard<std::mutex> lock(perf->cs);
+  perf->stats.EndProcess(ReadProcessTime());
   const std::vector<std::string> summary = perf->stats.Summary(no_waits);
   for (size_t i = 0; i < summary.size(); ++i) line(ctx, summary[i].c_str());
   if (progress) {
