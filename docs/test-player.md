@@ -528,7 +528,7 @@ CPU timers (QueryPerformanceCounter, all in ms per frame):
 | `wait_fb`, `wait_image`, `wait_item` | blocked on the reference frame pool, the output image pool, the GPU work item pool |
 | `fence_wait`, `gpu_latency` | completion thread: time blocked on the frame's fence, and submit-to-fence time |
 | `grain_template` | time to generate the grain templates and write them into the frame's upload buffer (part of `rec_copy`, on the thread that records the frame) |
-| `notify` | time inside the frame-ready callback. With `-progress` this includes its two log writes per frame. |
+| `notify` | time inside the frame-ready callback. Up to `v0.9.0-alpha.10` `-progress` wrote two lines of log in it for every frame, 0.4 to 0.9 ms on the console. |
 | `async_clear` | completion thread: the slot's clear after the frame's fence. 0 since the slot has no wavefront grid any more (0.9.0-alpha.7). |
 
 ### Log lines
@@ -542,7 +542,11 @@ GPUTIME output-buffer wait #3 BLOCKED: pool 4, free 0, held by decoder 3, queued
 GPUTIME output-buffer wait #3 resumed after 41.7 ms
 ```
 
-The number is a running count. "Held by decoder" are buffers rented for frames that are
+The number is a running count. The first eight waits of a task are logged, and later ones
+that take longer than a second (their `BLOCKED` line comes when the second is over); the
+summary counts all of them. A paced run waits at every frame: up to `v0.9.0-alpha.10` it
+logged each wait, which took the thread that records the frames about a millisecond a
+frame. "Held by decoder" are buffers rented for frames that are
 output and still in flight: a frame takes its buffer when its output copy is recorded and
 hands it to the player when its GPU work is done. A frame that is not shown holds none
 (up to package 0.2.8.0 it did, which is how a stream with hidden frames hung; see
@@ -2918,7 +2922,8 @@ these streams and so cannot write one:
   with `-lowmem -slots 3`. One md5 task per launch.
 - A clip with film grain and hidden frames, if one is at hand: the grain of a frame shown
   with `show_existing_frame` is the part of this that no clip has exercised here.
-- In the `-gputime` run: no `BLOCKED` line without its `resumed` line, "held by decoder"
+- In the `-gputime` run: no `BLOCKED` line without its `resumed` line (since
+  `v0.9.0-alpha.11` only the first waits and long ones have lines), "held by decoder"
   never above the slots plus one, `frames decoded` and `output` as dav1d counts them, and
   the `show-existing copies` line (their GPU time should be the `copy_plane` and
   `output_copy` time of a shown frame).
