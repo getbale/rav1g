@@ -1076,6 +1076,8 @@ Seen on the way, not part of the port: on the local decoder (wine, vkd3d, lavapi
 the shared back buffer (`-lowmemparts 0`) gives wrong frames for 147 of the 244 vectors, with the C++
 frame pipeline as with the Rust one; on WARP the same configuration decodes right (the case
 `1080p-10bit-nolowmem` of the "MEMORY" lines passes its md5 check with both programs). Not looked into.
+(2026-12-22: 41 of the vectors, a 16x64 one among them, are right in this configuration;
+[memory.md](memory.md), "Only with the shared back buffer".)
 
 ### Step 5: Rust API and C ABI (2026-11-12)
 

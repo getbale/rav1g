@@ -1290,7 +1290,7 @@ pub fn run_task(task: &Task, dev: &Device, library: &Library, memstate: bool) ->
             Err(error) if task.continue_on_error => {
                 // What an application does with a damaged temporal unit: it gives the decoder the next
                 // one. The decoder has taken back what the failed frame held (its pipeline slot, its
-                // output image); the frames up to the next key frame may be wrong, or fail as well.
+                // output image); the frames that depend on it fail as well, up to the next key frame.
                 decode_errors += 1;
                 say!(
                     "CONTINUE {}: decode error {} at temporal unit {}: {}; the task goes on in the same decoder",

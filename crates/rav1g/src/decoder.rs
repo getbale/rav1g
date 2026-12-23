@@ -92,7 +92,8 @@ pub use rav1g_parse::options::ParseOptions as ParserOptions;
 
 /// What the application has left for the decoder, in bytes: its memory limit less what it uses and less
 /// what it is going to allocate itself (output images that do not exist yet). `None` when it does not
-/// know. Called on the threads that create, use and drop the decoder.
+/// know. Called on the threads that create, use and drop the decoder and on the decoder's own threads (a
+/// buffer that grows while frames are parsed or recorded), for one decoder never by two threads at a time.
 pub type MemoryAvailable = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// What a decoder is created with.
@@ -105,12 +106,13 @@ pub struct Settings {
     /// 8 for a decoder with 8-bit frame buffers (an 8-bit stream), 10 otherwise.
     pub bit_depth: u32,
     /// The threads that parse: the tiles of a frame and, with more than one frame in parse, the frames;
-    /// at most 8. 0 is the default, by the frame size the decoder is created for: 1 up to 2560x1440, 2
+    /// at most 8. 0 is the default, by the frame size the decoder is created for: 1 up to 2560x1440, 4
     /// above.
     pub threads: u32,
     /// Frames whose parse may run at the same time: 1 to 4, and never more than
-    /// the threads. 0 is the default: 2 for a decoder that is created for frames above 2560x1440 with at
-    /// least 2 threads and 3 or more pipeline slots, else 1.
+    /// the threads. 0 is the default: as many as the threads, at most 4 and at most the pipeline slots, for
+    /// a decoder that is created for frames above 2560x1440 with at least 2 threads and 3 or more pipeline
+    /// slots, else 1.
     ///
     /// With 1, [`Decoder::decode`] returns when the frames of its data are parsed, recorded and
     /// submitted. With more it returns when their parse has begun; the frames are parsed on the

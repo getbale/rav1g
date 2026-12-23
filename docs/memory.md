@@ -53,7 +53,7 @@ Not measured, because the stream does not change them: `idct_residuals` (24.4 Mi
 
 ## Defaults above 2560x1440
 
-The decoder starts with four pipeline slots, two frames in parse and two parser threads.
+The decoder starts with four pipeline slots, four frames in parse and four parser threads.
 At 3840x2176 10-bit it uses 487.8 MiB of device buffers. With three slots it uses
 469.7 MiB. The budget guard tries three slots with two frames in parse, then two slots
 with one frame in parse. The GPU builds the mode info grid, so the sink skips the grid
@@ -563,13 +563,14 @@ three slots) takes **513.5 MiB** of device buffers where it takes 537.6: 24.2 Mi
   first form of the part took that back buffer at the recording as well, and CI showed wrong frames
   with it on WARP (run 43859355280: the set with `-parseframes 3 -t 4 -lowmemparts 32`, and the clean
   stream of the decode error check, differ from their second frame on, while the same runs with 33 are
-  right). The local decoder gives such frames without the shared back buffer whatever else is set, with
+  right). The local decoder gave such frames without the shared back buffer whatever else was set, with
   one frame in parse and before this change too (147 of the 244 vectors, the same with `-lowmemparts 0`
   and with 32; [rust-port.md](rust-port.md); in the stage dumps of a 16x64 vector the inter
-  prediction of the second frame differs at its left and right edge). Whether WARP gives them without
-  the part when more than one frame is in parse was not looked at: no job runs that combination. Locally
-  it is a matter of the decoder without the shared back buffer, which no default has, and not of this
-  part; for WARP that is open.
+  prediction of the second frame differed at its left and right edge). It does not any more: on
+  2026-12-22, 41 of the vectors (25 sizes from 16x16 to 226x208, 10 bits, film grain, layers,
+  monochrome) are right with `-lowmemparts 0` and one frame in parse, and with
+  `-parseframes 3 -t 4 -lowmemparts 32`. Since when was not looked for. No default is without the shared
+  back buffer, and no CI job runs WARP without it and with more than one frame in parse.
 - *The references.* The entry of a frame in parse already holds a reference on the description of its
   own frame and of the seven it is predicted from (`rav1d_frames.rs`), so every such frame is alive
   until the entry is through; what moved is when the frame buffers behind the descriptions are named.

@@ -343,10 +343,10 @@ pub fn usage() {
     say!("  -limit <n>            decode only the first n temporal units of the stream");
     say!("  -t <n>                decoder threads: the tiles of a frame and, with more than one frame in");
     say!("                        parse, the frames. Without it, or 0: the library's default for the frame");
-    say!("                        size, 1 up to 2560x1440 and 2 above");
+    say!("                        size, 1 up to 2560x1440 and 4 above");
     say!("  -parseframes <n>      frames whose parse may run at the same time, 1..4 and at most the threads.");
     say!("                        Without it, or 0: the library's default for the frame size, 1 up to");
-    say!("                        2560x1440 and 2 above. With more than 1 the frames are parsed side by side");
+    say!("                        2560x1440 and 4 above. With more than 1 the frames are parsed side by side");
     say!("                        and submitted in decode order by a thread of the decoder");
     say!("                        (docs/phase2-rav1d.md, \"Frames in parallel\"); the output is the same.");
     say!("                        Without -slots the decoder has one slot more than frames in parse, or what");

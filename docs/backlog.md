@@ -87,5 +87,17 @@ hands over.
   chroma window, with the same 2:1 instructions in the listing; two pipelines a mode did not help
   ([stage-fusion.md](stage-fusion.md), "Tried: two pipelines a mode"). 0.6 % of a 60 fps
   frame: left unless the GPU comes near its ceiling.
+- **Limits that only a stream made for them reaches** (a review, 2026-12-22; no stream known does).
+  - In a frame with several tiles the intra wavefront of a tile gets a quarter of its 4x4 cells less two as
+    its limit of steps (`gen_intra_max_iter`, `frame.rs`): 62 for a tile of 64x64, where the longest chain
+    of 4x4 blocks AV1 allows is 89 (64x128: 126 and 149, 128x64: 126 and 135, 64x256: 254 and 269).
+    Behind the limit, blocks that depend on each other share a step.
+  - A frame of more than about 1,700 tiles fills the constants of its slot, and the decoder stops with an
+    error. Level 31 ("maximum parameters") is the only one that allows more than 128 (AV1 annex A.3).
+  - The filter intra blocks of an inter frame that do not depend on each other are one dispatch with a group
+    a block, and D3D12 allows 65,535 groups.
+- **Buffers stay in the state UNORDERED_ACCESS** and are read through root shader resource views behind a UAV
+  barrier, where D3D12 asks for a transition to a read state. No debug layer and no GPU used so far objects,
+  and the console decodes right.
 - **The CI colour job's ffmpeg download** hung past its timeout twice (2026-11-23, 2026-11-24); a rerun
   passed both times. A retry or a cached copy would stop the false failures.

@@ -103,10 +103,11 @@ both ([docs/rust-port.md](docs/rust-port.md), "Console results of step 5").
   The default now also shares one back buffer, 24 MiB less (computed: 615.7 MiB of D3D12
   buffers for a 4K 10-bit stream). With rav1d's parse the frames in flight take their mode
   info and coefficients from pools instead of a share for each slot: 597.6 MiB with one frame
-  in parse, and 646.5 MiB with two frames in parse on three slots, which is the default at 4K
-  and fits the 1 GiB (it was 916.6 MiB and did not). Since then the buffers of the stages are sized
+  in parse, and 646.5 MiB with two frames in parse on three slots, the default at 4K at that time,
+  which fits the 1 GiB (it was 916.6 MiB and did not). Since then the buffers of the stages are sized
   for the frames, the mode info grid has four bytes a unit and the mode info pool of a decoder above
-  1920x1088 is half the worst case: 537.6 MiB ([docs/memory.md](docs/memory.md)). With `-lowmem` it is 663.4 MiB and with
+  1920x1088 is half the worst case: 537.6 MiB, and today 487.8 MiB with four frames in parse on four
+  slots, the default at 4K ([docs/memory.md](docs/memory.md)). With `-lowmem` it is 663.4 MiB and with
   `-lowmem -slots 3` 773.5 MiB (measured). A decoder that
   does not fit is refused instead of losing the D3D12 device, and a destroyed decoder returns
   its memory (what stays charged to the app afterwards, up to ~250 MiB, is reused by the next decoder, and the
@@ -220,10 +221,10 @@ the library as `rav1g.dll`, and a build with the static library linked by MSVC
 **Phase 2, the parser of rav1d in place of the C parser, is complete**
 ([docs/phase2-rav1d.md](docs/phase2-rav1d.md) has the design, the measurements and the progress, step
 by step). The decoder parses with rav1d's parse pass (`third_party/rav1d`), with two frames in parse
-on two threads for a 4K stream, and takes the mode info records, coefficients and transform block
-records of all frames in flight from pools; a 4K 10-bit decoder is 646.5 MiB of device buffers and
-runs in a console app of 1 GiB at 45 to 49 frames per second on the two heavy 4K clips (19.5 and 22.7
-with the C parser). In its last step the entropy decoder of libaom left the decoder: the library
+on two threads for a 4K stream (four of each since), and takes the mode info records, coefficients and
+transform block records of all frames in flight from pools; a 4K 10-bit decoder is 646.5 MiB of device
+buffers and runs in a console app of 1 GiB at 45 to 49 frames per second on the two heavy 4K clips (19.5
+and 22.7 with the C parser). In its last step the entropy decoder of libaom left the decoder: the library
 compiles no C of `libav1` any more (the eight set-up functions and the tables the host still needed of
 libaom's common code are Rust now), `-parser c`, `Settings::parser` and `RAV1G_PARSER_*` are gone, and
 the C parser lives on in one place only, as a reference: the C++ decoder of branch `cpp`, which CI

@@ -237,7 +237,7 @@ typedef int64_t (*av1_memory_available_cb_fn_t)(void *priv);
 typedef struct aom_codec_dec_cfg {
   /* Threads that parse: the tiles of a frame and, with frames_in_parse above
    * 1, the frames. 0 selects the default of AV1_PARSER_RAV1D by the size the
-   * decoder is created for: 1 up to 2560x1440, 2 above; for
+   * decoder is created for: 1 up to 2560x1440, 4 above; for
    * AV1_PARSER_LIBAOM 0 is 1. At most 8. */
   unsigned int threads;
   unsigned int width;       /**< Width */
@@ -296,8 +296,10 @@ typedef struct aom_codec_dec_cfg {
    *    drain (aom_codec_decode with no data), one error a call;
    *  - the callback for the output image is called on a thread of the
    *    decoder, not inside the decode call.
-   * 0 selects the default: 2 when the decoder is created for frames above
-   * 2560x1440 with at least 2 threads and 3 or more pipeline slots, else 1.
+   * 0 selects the default: as many as the threads, at most
+   * AV1_FRAMES_IN_PARSE_MAX and at most the pipeline slots, when the decoder
+   * is created for frames above 2560x1440 with at least 2 threads and 3 or
+   * more pipeline slots, else 1.
    * A frame in parse holds a pipeline slot. If the budget guard
    * (memory_available_cb) finds
    * that the decoder with those slots would not leave memory_headroom, the
@@ -329,10 +331,12 @@ typedef struct aom_codec_dec_cfg {
    * line. A refused creation fails, a frame without its palette buffer is a
    * decode error; nothing was allocated and the device is intact. Without a
    * callback nothing is checked. The callback is called on the thread that
-   * creates the decoder, on the thread that calls aom_codec_decode, and on
-   * the thread that destroys the decoder (aom_codec_destroy logs what the
-   * application has left after each step of the release, "MEMORY destroy"),
-   * so memory_available_priv must be valid until aom_codec_destroy returns. */
+   * creates the decoder, on the thread that calls aom_codec_decode, on the
+   * decoder's own threads (a buffer that grows while frames are parsed or
+   * recorded), and on the thread that destroys the decoder
+   * (aom_codec_destroy logs what the application has left after each step of
+   * the release, "MEMORY destroy"), never by two threads at a time, so
+   * memory_available_priv must be valid until aom_codec_destroy returns. */
   av1_memory_available_cb_fn_t memory_available_cb;
   void *memory_available_priv;
   /* With memory_available_cb: the bytes a creation should leave of what the

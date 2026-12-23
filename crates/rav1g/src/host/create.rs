@@ -174,8 +174,8 @@ fn frame_slots_from_cfg(cfg: &aom_codec_dec_cfg_t) -> i32 {
 /// The most a decoder parses at once (`AV1_FRAMES_IN_PARSE_MAX`).
 const FRAMES_IN_PARSE_MAX: i32 = crate::sys::AV1_FRAMES_IN_PARSE_MAX as i32;
 /// The frame size up to which the defaults are one thread and one frame in parse
-/// (docs/phase2-rav1d.md, "How many threads"): 2560x1440. A decoder for larger frames (4K) has two
-/// threads and, where its slots fit, two frames in parse.
+/// (docs/phase2-rav1d.md, "How many threads"): 2560x1440. A decoder for larger frames (4K) has four
+/// threads and, where its slots fit, four frames in parse.
 const SMALL_FRAME_SAMPLES: u64 = 2560 * 1440;
 
 /// How a decoder parses: the threads, the frames in parse and the pipeline slots, with the defaults of

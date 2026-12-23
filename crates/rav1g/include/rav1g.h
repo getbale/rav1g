@@ -1032,8 +1032,9 @@ typedef struct Rav1gSettings {
    going to allocate itself (output images that do not exist yet), or a negative value when that is
    not known. A creation whose device buffers would leave less than `RAV1G_MEMORY_GUARD_MARGIN` is
    refused (`Rav1gStatus::Memory`, a "MEMORY REFUSED" log line), and so is a palette buffer that would
-   leave less than a third of that (a decode error). It is called on the threads that create, use and
-   destroy the decoder, with `memory_available_context`.
+   leave less than a third of that (a decode error). It is called with `memory_available_context` on
+   the threads that create, use and destroy the decoder and on the decoder's own threads (a buffer that
+   grows while frames are parsed or recorded), for one decoder never by two threads at a time.
    */
   int64_t (*memory_available)(void *context);
   void *memory_available_context;
@@ -1306,7 +1307,7 @@ void rav1g_log_video_memory(void *d3d12_device, const char *label);
  rav1d as its parser (with `RAV1G_PARSER_OPTIONS_DEFAULT`), no budget guard, and
  no output (the application sets `output`). Its threads, frames in parse and pipeline slots are 0, the
  defaults for the frame size the application then sets: one thread, one frame in parse and two slots
- up to 2560x1440; above, two threads and, where the slots fit, two frames in parse with four slots.
+ up to 2560x1440; above, four threads and, where the slots fit, four frames in parse with four slots.
 
  # Safety
  `settings` is valid for writing.
@@ -1560,7 +1561,7 @@ const char *rav1g_shader_variant(void);
 
  # Safety
  `callback` is null or a function that may be called from the decoders' threads with `context` until it
- is replaced.
+ is replaced and the decoders that are there at that moment are destroyed (a call that has begun goes on).
  */
 void rav1g_set_perf_callback(Rav1gPerfCallback callback, void *context);
 
@@ -1571,7 +1572,8 @@ void rav1g_set_perf_callback(Rav1gPerfCallback callback, void *context);
 
  # Safety
  `callback` is null or a function that may be called from the decoders' threads with `context` until it
- is replaced; `frames` is valid for `count` values.
+ is replaced and the decoders that are there at that moment are destroyed (a call that has begun goes
+ on); `frames` is valid for `count` values.
  */
 void rav1g_set_stage_dump(Rav1gStageDumpCallback callback,
                           void *context,
@@ -1582,9 +1584,13 @@ void rav1g_set_stage_dump(Rav1gStageDumpCallback callback,
  The log lines of the decoders ("MEMORY ...", errors), from whatever thread a decoder is on. Without a
  callback the lines go to the debugger output.
 
+ Replacing the callback does not wait for a call that has begun on another thread, so `context` stays
+ valid until the decoders and devices that are there at that moment are destroyed as well. An
+ application sets the callback once and keeps `context` for good.
+
  # Safety
- `callback` is null or a function that may be called from any thread with `context` until it is
- replaced.
+ `callback` is null or a function that may be called from any thread with `context`, for as long as said
+ above.
  */
 void rav1g_set_log_callback(Rav1gLogCallback callback, void *context);
 

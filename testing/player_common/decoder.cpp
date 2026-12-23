@@ -936,7 +936,7 @@ int AV1Decoder::DecodeOne() {
       if (params_.continue_on_error_) {
         // What an application does with a damaged temporal unit: it gives the decoder the next one. The
         // decoder has taken back what the failed frame held (its pipeline slot, its output image); the
-        // frames up to the next key frame may be wrong or fail as well.
+        // frames that depend on it fail as well, up to the next key frame.
         const char* detail = rav1g_decoder_error_detail(decoder_);
         ++decode_errors;
         XB_LOGI << "CONTINUE_ON_ERROR: decode error " << decode_errors << " at temporal unit " << (frame_in - 1)

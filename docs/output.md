@@ -232,12 +232,6 @@ kind in particular:
 - **A device without NV12 or P010 textures**: the application cannot create the image; the decoder is
   created all the same (its log says `textures no`) and can still write the two planes into a buffer.
 
-Known and left as it is, because it is the same in both kinds and no stream of the test sets has it:
-film grain on a frame of **odd** size. The planes kind does not write the last chroma row of a frame of
-odd height with chroma grain (the filter shader bounds chroma by `height >> 1`), and neither kind
-repeats the last luma sample for the chroma scaling of the last column or row, as the specification
-does. The semi-planar kind writes the row; so on such a stream the two kinds differ in it.
-
 ## Cost
 
 The pass is the same pass: no dispatch more, and on the direct path no copy and no use of the back

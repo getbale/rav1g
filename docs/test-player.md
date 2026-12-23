@@ -1409,12 +1409,12 @@ that come out, and their order, are the same.
 
 Since the pools ([phase2-rav1d.md](phase2-rav1d.md#step-5-the-pools), package 0.2.156.0) **a task
 without these flags gets the library's defaults for the frame size**: one thread, one frame in parse
-and two slots up to 2560x1440. Above that size the defaults are two threads, two frames in parse and four slots.
+and two slots up to 2560x1440. Above that size the defaults are four threads, four frames in parse and four slots.
 
 | Flag | Effect |
 | --- | --- |
-| `-parseframes N` | The decoder is asked for `N` frames in parse, 1 to 4 and never more than the threads (`-t`). Without the flag, or with 0: the library's default for the frame size, 2 for a stream above 2560x1440 with at least two threads, else 1. |
-| `-t N` | The threads that parse: the tiles of a frame and the frames in parse. Without the flag, or with 0: the library's default, 2 above 2560x1440, else 1. |
+| `-parseframes N` | The decoder is asked for `N` frames in parse, 1 to 4 and never more than the threads (`-t`). Without the flag, or with 0: the library's default for the frame size, for a stream above 2560x1440 as many as the threads and slots allow (4), else 1. |
+| `-t N` | The threads that parse: the tiles of a frame and the frames in parse. Without the flag, or with 0: the library's default, 4 above 2560x1440, else 1. |
 | `-slots N` | As [below](#pipeline-slots-and-clears--slots--gpuclear--cpuclear--syncclear). Without the flag: four above 2560x1440, else one more than frames in parse, at most four. |
 
 A frame in parse holds a pipeline slot, but no longer a share of the mode info and coefficient
@@ -3138,9 +3138,8 @@ shader changes; frames without superres never read these fields.
 fix: the dump behind CDEF, upscaled on a host as the specification says, is dav1d's frame,
 sample for sample; the dump behind the upscale was a frame of constant rows (84.7% of the
 luma samples differ from dav1d). After the fix the stream is md5-identical to dav1d on WARP,
-64 of 64 frames, and is off `testing/conformance/expected.txt`. The stream has not been run
-on the console since; its frames after the key frame also predict from references of
-another width, which is the console-only bug that is still open.
+64 of 64 frames, and is off `testing/conformance/expected.txt`. On the console it is
+md5-identical too ([gpu-av1-decoder.md](gpu-av1-decoder.md#console-only-mismatches-located-by-stage-dumps-2026-11-12)).
 
 **Host-side check of the shader.** `testing/superres_check` (not part of the player build)
 compiles `upscaling.hlsl` as C++ (the converter and the HLSL types of `testing/sync_check`)
