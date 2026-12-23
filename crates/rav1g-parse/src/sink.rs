@@ -18,10 +18,10 @@
 //!   `av1_mi_push_block`, the host's function, called with the block context the entropy decoder calls
 //!   it with (`decode_tile2`). The entropy decoder counts the lists of a tile when the tile is parsed;
 //!   the sink counts those of a superblock when the superblock is parsed, while its records and its
-//!   part of the grid are in the cache (or, with [`SinkOptions::pipe_lists`], a superblock row behind it).
-//!   The function
-//!   reads the block's record and, through the grid, records of blocks above it and to its left, which
-//!   are read before it; the calls come in the same order, so the lists are the same.
+//!   part of the grid are in the cache (or, with [`SinkOptions::pipe_lists`], a few superblock rows
+//!   behind it). The function reads the block's record and, through the grid, records of blocks above it
+//!   and to its left, which are read before it; the calls come in the same order, so the lists are the
+//!   same.
 //!
 //! With [`SinkOptions::gpu_grid`] the sink writes no grid: the host builds it from the records (a pass of
 //! the GPU). What the parse threads read through the grid, the sink then keeps by itself, a few KB a tile
@@ -72,6 +72,12 @@ use rav1g_sys::{
     mi_grid_entry, mi_grid_record_in_chunks, tx_block_info_gpu,
 };
 
+/// [`SinkOptions::pipe_lists`]: the rows of a tile, in 4x4 luma units, whose lists a thread takes up at once.
+/// Each hand-over wakes a thread, and going to sleep and waking costs the console 10 to 15 us of processor
+/// time; the lists of 64 luma rows take 50 us in a 4K frame at 40 Mbit/s. The lists lag two batches at most,
+/// whose records (270 KB in such a frame) fit the second level cache of a core (512 KB).
+const LIST_BATCH: c_int = 64;
+
 /// `SinkOptions::test_panic`: the frame (counted from 1) whose first superblock panics.
 const TEST_PANIC_FRAME: u64 = 3;
 
@@ -119,12 +125,12 @@ pub struct SinkOptions {
     /// record a 64x64 area keeps its CDEF index in, come from what the sink keeps of a tile. The records
     /// and the lists are the same.
     pub gpu_grid: bool,
-    /// The block lists of a tile are counted a superblock row behind its entropy decoder, by a parse
-    /// thread that has no task of the parser (`ParseSink::idle_work`), or by the tile's thread itself
-    /// when a row has waited for one a row long, and the rest of them when the tile is through
-    /// (`ParseSink::tile_finish`), behind the save of the frame's CDFs. For frames whose tiles are
-    /// parsed by the worker threads (`ParseFrame::tile_tasks`); otherwise, and off, the tile's thread
-    /// counts them superblock by superblock. The lists are the same.
+    /// The block lists of a tile are counted behind its entropy decoder, 256 luma rows ([`LIST_BATCH`]) at a
+    /// time, by a parse thread that has no work of the parser (`ParseSink::idle_work`), or by the tile's
+    /// thread itself when no thread has taken them up by the next 256; those of the tile's last 256 rows by
+    /// its thread when the tile is through (`ParseSink::tile_finish`), behind the save of the frame's
+    /// CDFs. For frames whose tiles are parsed by the worker threads (`ParseFrame::tile_tasks`); otherwise,
+    /// and off, the tile's thread counts them superblock by superblock. The lists are the same.
     pub pipe_lists: bool,
 }
 
@@ -136,7 +142,7 @@ pub enum SinkTimer {
     /// are the coefficients the parse writes itself.
     Calls,
     /// The block lists: `av1_mi_push_block` for every record, superblock by superblock or, with
-    /// [`SinkOptions::pipe_lists`], a superblock row behind.
+    /// [`SinkOptions::pipe_lists`], a few superblock rows behind.
     Lists,
     /// Of [`SinkTimer::Calls`]: the entries of the grid a block call writes. Only with
     /// [`SinkOptions::time_calls`].
@@ -378,8 +384,10 @@ struct TileState {
     /// (`tile_finish`).
     ended: bool,
     finished: bool,
-    /// Where the tile's superblock rows end, in 4x4 units, and the width of a superblock.
+    /// Where the tile's superblock rows end and where the tile does, in 4x4 units, and the size of a
+    /// superblock.
     col_end: c_int,
+    row_end: c_int,
     sb_size: c_int,
     /// For a host with a clock: the time stamps the calls of the tile took ([`SinkOptions::time_calls`]),
     /// and the clock and the time stamp at the tile's begin, which give the length of a time stamp.
@@ -398,7 +406,7 @@ struct TileState {
 /// [`SinkOptions::pipe_lists`], whichever parse thread holds [`Self::claim`].
 ///
 /// The entropy decoder of the tile writes the records and says how far it is ([`Self::ready`], at the
-/// end of every superblock row); the thread that counts reads the records up to there, in order, and
+/// end of every [`LIST_BATCH`]); the thread that counts reads the records up to there, in order, and
 /// writes the lists of the tile (its block map, index list and wavefront: `av1_mi_push_block`), which
 /// the entropy decoder does not touch. New with it: 48 bytes a tile and two lists of the tile's pieces
 /// (16 bytes a piece each, a piece being 256 records: 8 KB a tile for a heavy 4K key frame of 63k
@@ -487,6 +495,13 @@ impl TileLists {
     fn release(&self) {
         self.claim.store(false, Ordering::Release);
     }
+}
+
+/// Whether a superblock row is the last one of a batch ([`LIST_BATCH`]) when `rows_left` rows of its tile, in 4x4
+/// units, come behind it. The batches are counted from the end of the tile. Its thread counts the last one
+/// itself, and by then a thread that took up the one before has had the time of a whole batch for it.
+fn ends_batch(rows_left: c_int, sb_size: c_int) -> bool {
+    rows_left > 0 && (rows_left as u32).div_ceil(sb_size as u32) % (LIST_BATCH / sb_size) as u32 == 0
 }
 
 /// [`TileLists::ready`] of a tile whose entropy decoder has written these pieces.
@@ -824,13 +839,17 @@ impl<H: SinkHost> Sink<H> {
         true
     }
 
-    /// With [`FrameState::pipe_lists`]: the entropy decoder of a tile is through with a superblock row.
-    /// The records up to here are the lists'; a parse thread without a task takes them up. When the
-    /// row before is still there (no thread took it up a row long), the tile's thread counts both.
+    /// With [`FrameState::pipe_lists`]: the entropy decoder of a tile is through with the superblock row
+    /// at `y4`. At the end of a batch of rows ([`ends_batch`]) the records up to here are the lists': a
+    /// parse thread without work takes them up. When the batch before is still there (no thread took it
+    /// up all that time), the tile's thread counts both.
     ///
     /// # Safety
     /// The tile's thread, inside the frame.
-    unsafe fn publish_row(&self, frame_number: usize, state: &TileState) {
+    unsafe fn row_parsed(&self, frame_number: usize, state: &TileState, y4: c_int) {
+        if !ends_batch(state.row_end - y4 - state.sb_size, state.sb_size) {
+            return;
+        }
         // SAFETY: the caller's contract; the lists are the tile's, in its frame's place.
         unsafe {
             let lists = &*state.lists;
@@ -1222,6 +1241,7 @@ impl<H: SinkHost> ParseSink for Sink<H> {
                 ended: false,
                 finished: false,
                 col_end: 0,
+                row_end: 0,
                 sb_size: 0,
                 call_stamps: 0,
                 grid_stamps: 0,
@@ -1230,8 +1250,8 @@ impl<H: SinkHost> ParseSink for Sink<H> {
                 cdef_records: [std::ptr::null_mut(); 4],
             });
             // The tile's lists: the vector of the place is not written while tiles of the frame are in
-            // parse, and no thread takes up the lists before the first superblock row is published below
-            // this (`TileLists::queued`), so their state is this thread's here.
+            // parse, and no thread takes up the lists before the first superblock rows are handed over
+            // (`TileLists::queued`), so their state is this thread's here.
             let lists = &(*self.frames[frame_number].lists.read().unwrap_or_else(PoisonError::into_inner))[tile.index]
                 as *const TileLists;
             state.lists = lists;
@@ -1263,6 +1283,7 @@ impl<H: SinkHost> ParseSink for Sink<H> {
             state.ended = false;
             state.finished = false;
             state.col_end = tile.col_end;
+            state.row_end = tile.row_end;
             state.sb_size = if frame.sb128 { 32 } else { 16 };
             if self.options.gpu_grid {
                 // The edges of the tile: nothing is read of them before a block of this tile has written
@@ -1348,8 +1369,8 @@ impl<H: SinkHost> ParseSink for Sink<H> {
             self.call_end(key, begin);
         }
         // The block lists of the superblock, while its records are at hand; with `pipe_lists` those of
-        // the superblock row at its end, by another thread. They have a timer of their own, so they are
-        // not inside the timed call.
+        // some superblock rows at the end of the last, by another thread. They have a timer of their own,
+        // so they are not inside the timed call.
         // SAFETY: as above.
         let state = unsafe { Self::tile_of(key) };
         // SAFETY: as above; the frame's state is the frame's from its begin to its end.
@@ -1358,7 +1379,7 @@ impl<H: SinkHost> ParseSink for Sink<H> {
         unsafe {
             if frame_state.pipe_lists {
                 if superblock.x4 + state.sb_size >= state.col_end && !state.failed {
-                    self.publish_row(frame, state);
+                    self.row_parsed(frame, state, superblock.y4);
                 }
             } else {
                 self.count_lists(frame, &*state.lists, ready_of(&state.pieces));
@@ -1406,8 +1427,9 @@ impl<H: SinkHost> ParseSink for Sink<H> {
                 return;
             }
             let lists = &*state.lists;
-            // The thread that counts a row of the tile now is through with it in a row's time at most, or it
-            // ended there with a panic: then the parser is broken, and the frame never ends.
+            // The thread that has the batch before the last rows of the tile had all their time for it, so it
+            // is through or nearly; or it ended there with a panic: then the parser is broken, and the frame
+            // never ends.
             let mut spins = 0u32;
             while !lists.try_claim() {
                 if self.broken.load(Ordering::Relaxed) {
@@ -1554,7 +1576,7 @@ mod tests {
     use rav1d::parse::{ParseFrame, ParseHdrMetadata, ParsePalette, ParseSink, ParseSlot, ParseSuperblock, ParseTile};
     use rav1g_sys::{AV1_COMMON, AV1Decoder, MACROBLOCKD, av1_tile_data};
 
-    use super::{FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkOptions, TileMemory};
+    use super::{FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkOptions, TileMemory, ends_batch};
 
     // What the sink calls of the library: no tile of these tests has a block.
     #[unsafe(no_mangle)]
@@ -1619,6 +1641,12 @@ mod tests {
 
     /// A frame of `rows` tiles, one superblock each, whose tiles the worker threads parse.
     fn begin(sink: &Sink<EmptyHost>, rows: u8) -> usize {
+        begin_frame(sink, rows, 16 * i32::from(rows))
+    }
+
+    /// A frame of `rows` tiles, one superblock wide and `bh` high in 4x4 units, whose tiles the worker threads
+    /// parse.
+    fn begin_frame(sink: &Sink<EmptyHost>, rows: u8, bh: i32) -> usize {
         // SAFETY: a C struct of numbers, for which all zero bytes are a value.
         let mut seq_hdr: Dav1dSequenceHeader = unsafe { std::mem::zeroed() };
         // "Unspecified": 0 is no value of the two.
@@ -1629,7 +1657,7 @@ mod tests {
             seq_hdr: &Rav1dSequenceHeader::from(seq_hdr),
             frame_hdr: &frame_hdr,
             bw: 16,
-            bh: 16 * i32::from(rows),
+            bh,
             bpc: 8,
             gmv_warp_allowed: [0; 7],
             ref_scale: [[0; 2]; 7],
@@ -1651,6 +1679,55 @@ mod tests {
     /// The frame's lists of a tile are claimed: a thread counts them, or the tile is through.
     fn claimed(sink: &Sink<EmptyHost>, frame: usize, tile: usize) -> bool {
         sink.frames[frame].lists.read().unwrap()[tile].claim.load(Ordering::Relaxed)
+    }
+
+    /// The superblock rows of a tile of `rows` rows in 4x4 units, counted from 1, behind which its lists are
+    /// handed over.
+    fn batches(rows: i32, sb_size: i32) -> Vec<i32> {
+        (1..=(rows + sb_size - 1) / sb_size).filter(|row| ends_batch(rows - row * sb_size, sb_size)).collect()
+    }
+
+    /// The lists of a tile are handed over every 256 luma rows, counted from its end, and those of its last 256
+    /// never are.
+    #[test]
+    fn lists_are_handed_over_in_batches_from_the_end_of_the_tile() {
+        // 2160 rows: 34 superblock rows of 64 with the last one cut, and 17 of 128.
+        assert_eq!(batches(540, 16), [2, 6, 10, 14, 18, 22, 26, 30]);
+        assert_eq!(batches(540, 32), [1, 3, 5, 7, 9, 11, 13, 15]);
+        // 1080 rows: 17 and 9.
+        assert_eq!(batches(270, 16), [1, 5, 9, 13]);
+        assert_eq!(batches(270, 32), [1, 3, 5, 7]);
+        // A tile that is one batch or less.
+        assert_eq!(batches(64, 16), []);
+        assert_eq!(batches(50, 32), []);
+        assert_eq!(batches(66, 16), [1]);
+    }
+
+    /// A tile hands its lists over at the end of a batch and not before. When no thread has taken up the batch
+    /// before, the tile's thread counts both, and nothing is left for another one.
+    #[test]
+    fn a_batch_that_no_thread_takes_up_is_counted_with_the_next() {
+        let options = SinkOptions { gpu_grid: true, pipe_lists: true, ..SinkOptions::default() };
+        let sink = Sink::with_options(EmptyHost::new(1), options);
+        // One tile of 13 superblock rows: batches end behind the rows 1, 5 and 9.
+        let frame = begin_frame(&sink, 1, 13 * 16);
+        let tile = ParseTile { index: 0, col_start: 0, col_end: 16, row_start: 0, row_end: 13 * 16 };
+        let key = sink.tile_begin(frame, &tile);
+        let mut pending = Vec::new();
+        for row in 0..13 {
+            sink.superblock(frame, key, &ParseSuperblock { x4: 0, y4: row * 16, cdef_idx: [-1; 4], lr: &[] });
+            // The first batch is taken up at once; the second one waits, and goes with the third.
+            if row == 0 {
+                assert!(sink.idle_work(), "there are lists to count");
+            }
+            pending.push(sink.idle_work_pending());
+        }
+        let (yes, no) = (true, false);
+        assert_eq!(pending, [no, no, no, no, yes, yes, yes, yes, no, no, no, no, no]);
+        sink.tile_end(frame, 0);
+        sink.tile_finish(frame, 0);
+        assert!(!sink.idle_work_pending() && !sink.idle_work());
+        assert!(sink.frame_end(frame, true));
     }
 
     /// A thread that panics while it counts a tile's lists keeps their claim. The thread that ends the tile

@@ -10,7 +10,7 @@
 //!
 //! One lock guards the queue. Two values decide what is ready in it and go up without the lock: the
 //! rows of a frame that are parsed (`Rav1dThreadPicture::progress`; a later frame projects the
-//! motion vectors of them, AV1 7.9, and reads their segment ids, 5.11.9) and the CDFs a frame has
+//! motion vectors of them, AV1 7.9, and reads their segment ids, 5.11.21) and the CDFs a frame has
 //! saved (`CdfThreadContext::progress`; AV1 7.20). Whoever raises one takes the lock behind it and
 //! wakes the threads for what is ready now ([`Workers::wake`]). The rows go up often, so there it
 //! asks before whether a tile waits at all ([`Workers::tiles_waiting`]).
