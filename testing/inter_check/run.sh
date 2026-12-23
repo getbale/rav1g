@@ -101,6 +101,12 @@ inter_unscaled.gen.h@s/1024 - 128 \* InterLineBias/1023 - 128 * InterLineBias/@d
 inter_unscaled.gen.h@s/(words.y >> shift) | ((words.z << (24 - shift)) << 8)/(words.y >> shift)/@default unaligned HBD row packing
 inter_unscaled.gen.h@s/clamp(y + input_row, 0, height)/clamp(y + input_row, 0, height + 1)/@default vertical bottom edge
 inter_unscaled.gen.h@s/(4 + prediction.row\[i\]) >> 3/(3 + prediction.row[i]) >> 3/@default compound vertical predictor rounding
+inter_unscaled.gen.h@s/if ((h0.x | h1.w) == 0)/if (true)/@six taps of a sharp filter, horizontal
+inter_unscaled.gen.h@s/if ((v0.x | v1.w) == 0)/if (true)/@six taps of a sharp filter, vertical
+inter_unscaled.gen.h@s/(h0.x | h1.w | v0.x | v1.w) == 0/(h0.x | h1.w) == 0/@six taps in two passes with a sharp vertical filter
+inter_unscaled.gen.h@s/(h0.x | h1.w | v0.x | v1.w) == 0/(v0.x | v1.w) == 0/@six taps in two passes with a sharp horizontal filter
+inter_common.gen.h@/^int4 filter_line6(/,/^}/ s/(l.z >> 0)/(l.z >> 8)/@the last sample of the six taps, 8 bits
+inter_common.gen.h@/^int4 filter_line6_hbd(/,/^}/ s/(l1 >> 0)/(l1 >> 16)/@the last sample of the six taps, 10 bits
 inter_compound_v2.gen.h@s/inter_predict(x, y, block.w,/inter_predict(x, y, block.z,/@default compound second reference motion
 inter_compound_v2.gen.h@s/const int weight0 = (block.y >> 17) \& 15;/const int weight0 = 8;/@default compound distance weight
 inter_compound_v2.gen.h@s/(8 - InterCompoundBias)/(7 - InterCompoundBias)/@default compound final rounding'

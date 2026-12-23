@@ -1852,3 +1852,27 @@ Motion prediction takes a fifth less where blocks are filtered. The two streams 
 area: 60 and 83 % of it has motion vectors without a fraction, and what a copy takes is memory, not arithmetic. No
 stage got slower. Film grain was measured with the hints as well and did not change (0.312 and 0.311 ms on film 1), so
 its shader is as it was.
+
+### Six taps
+
+The first and the last of the eight taps are zero in every filter but the sharp one (7.11.3.4, Subpel_Filters). The
+shaders of the unscaled prediction (`inter_unscaled.h`) now leave them out where both are zero in all directions the
+block is filtered in: two rows and two samples a row less (nine instead of eleven for a block of 4x4 samples), and a
+quarter of the products. Together with the hints above, against `v0.9.0-alpha.8`, ms a frame (the hints alone in
+brackets):
+
+| 3840x2160 | motion prediction | GPU busy |
+| --- | --- | --- |
+| 10-bit, 60 fps, 40 Mbit/s | 0.897, 0.903 (0.888) | 8.80, 8.66 (8.70) |
+| film 1, 10-bit | 1.429, 1.114 (1.152) | 5.87, 5.49 (5.58) |
+| film 2, 10-bit | 3.747, 2.829 (2.972) | 12.11, 10.97 (11.25) |
+| 10-bit, 50 fps, 46 Mbit/s | 2.432, 2.327 (2.351) | 4.94, 4.82 (4.85) |
+| 8-bit, 50 fps, 6 Mbit/s | 1.050, 0.782 (0.836) | 3.33, 3.08 (3.12) |
+
+### Not kept: lists in the order of the filters
+
+A wave of 64 lanes runs every path that one of its lanes takes, so the blocks of a size were put in the order of what
+their motion vectors need: a copy, one filter pass, two, each with six or eight taps. Counted in instructions that
+takes 3 to 32 % off the stage. On the console it took longer with all five streams, by 4 to 14 %, and the block lists
+cost the CPU up to 11 % more: neighbours in the picture are no neighbours in the list any more, and what the caches and
+the stores of a wave lose by that is more than the filters gain.
