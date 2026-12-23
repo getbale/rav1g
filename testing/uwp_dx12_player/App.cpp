@@ -20,6 +20,8 @@
 #include <ppltasks.h>
 #include <Xinput.h>
 
+#include "player_common/process_time.h"
+
 using namespace uwp_dx12_player;
 
 using namespace concurrency;
@@ -127,6 +129,7 @@ void App::Load(Platform::String ^ entryPoint) {
 
 // This method is called after the window becomes active.
 void App::Run() {
+  NameThread(L"player: window");
   DWORD lastPacketNumber = 0;
   ShortWait pause;
   while (!m_windowClosed) {

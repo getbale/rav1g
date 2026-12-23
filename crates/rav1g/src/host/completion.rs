@@ -221,7 +221,7 @@ pub(crate) unsafe fn start_completion_thread(dec: *mut Av1Core) -> bool {
             return true;
         }
         let decoder = DecoderPtr(dec);
-        let thread = spawn_thread(move || {
+        let thread = spawn_thread("rav1g-completion", move || {
             let decoder = decoder;
             // The decoder joins this thread before it is released (av1_drain_gpu_decoder).
             completion_thread(decoder.0);

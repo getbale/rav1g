@@ -292,12 +292,53 @@ int main() {
     }
     // The processor time of the process: none read, then 2 s of 5 for 100 decoded frames, 80 of them output.
     CHECK(!Has(lines, "cpu of the process"));
-    const ProcessTime begin = {1000.0, 500.0, 70000.0}, end = {2800.0, 700.0, 75000.0};
+    ProcessTime begin, end;
+    begin.user_ms = 1000.0;
+    begin.kernel_ms = 500.0;
+    begin.clock_ms = 70000.0;
+    end.user_ms = 2800.0;
+    end.kernel_ms = 700.0;
+    end.clock_ms = 75000.0;
     st.BeginProcess(begin);
     CHECK(!Has(st.Summary(waits), "cpu of the process"));
     st.EndProcess(end);
     CHECK(Has(st.Summary(waits), "cpu of the process: 20.000 ms a decoded frame (user 18.000, kernel 2.000), 25.000 ms an "
                                  "output frame; 0.40 processors busy over 5.00 s"));
+    CHECK(!Has(st.Summary(waits), "cpu of the process by cycles"));
+    // Its threads, by cycles of a clock of 2 GHz: 1.5 s in one that was there before, 0.3 s in one that started since
+    // with the number of another that ended, 0.4 ms in a third, and what is missing was used by threads that ended.
+    begin.clock_cycles = 1000000000;
+    end.clock_cycles = begin.clock_cycles + 10000000000;
+    begin.cycles = 6000000000;
+    end.cycles = begin.cycles + 4000000000;
+    begin.threads.resize(2);
+    begin.threads[0].id = 8;
+    begin.threads[0].name = "worker";
+    begin.threads[0].cycles = 500000000;
+    begin.threads[0].user_ms = 250.0;
+    begin.threads[1].id = 12;
+    begin.threads[1].name = "ended";
+    begin.threads[1].cycles = 7;
+    end.threads.resize(3);
+    end.threads[0].id = 16;
+    end.threads[0].name = "(ntdll.dll)";
+    end.threads[0].cycles = 800000;
+    end.threads[1].id = 12;
+    end.threads[1].name = "new";
+    end.threads[1].cycles = 600000000;
+    end.threads[2].id = 8;
+    end.threads[2].name = "worker";
+    end.threads[2].cycles = 3500000000;
+    end.threads[2].user_ms = 1650.0;
+    end.threads[2].kernel_ms = 100.0;
+    st.BeginProcess(begin);
+    st.EndProcess(end);
+    const std::vector<std::string> threads = st.Summary(waits);
+    CHECK(Has(threads, "cpu of the process by cycles: 20.000 ms a decoded frame, 18.004 of it in the 3 threads there are"));
+    CHECK(Has(threads, "cpu of the thread worker                            8:  15.000 ms a decoded frame (by the clock: "
+                       "user 14.000, kernel 1.000)"));
+    CHECK(Has(threads, "cpu of the thread new                              12:   3.000 ms a decoded frame"));
+    CHECK(Has(threads, "cpu of 1 other threads: 0.004 ms a decoded frame"));
     st.Reset();
     CHECK(st.Frames() == 0 && st.Outputs() == 0);
   }
