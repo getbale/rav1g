@@ -64,7 +64,7 @@ uint4 pack_taps(int4 lo, int4 hi) {
 // One lane owns two adjacent samples of a 4x2 unit, and therefore one
 // frame word. A lane visits successive unit rows in the same column.
 void predict(uint3 thread, uint3 gid) {
-  if (cb_flags.y == 1 || cb_flags.y == 9) return;
+  if (cb_flags.y == 1 || cb_flags.y == 9 || cb_flags.y >= 40) return;
   if (gid.x * 8 >= cb_wi_count) return;
 
   const uint3 block = pred_blocks.Load3((cb_pass_offset + gid.x) << 4);
@@ -194,7 +194,7 @@ void predict(uint3 thread, uint3 gid) {
 }
 
 [numthreads(4, 8, 1)] void main(uint3 thread : SV_GroupThreadID, uint3 gid : SV_GroupID) {
-  const int repeats = cb_flags.y > 10 ? cb_flags.y - 9 : 1;
+  const int repeats = cb_flags.y > 10 && cb_flags.y < 40 ? cb_flags.y - 9 : 1;
   [loop] for (int repeat = 0; repeat < repeats; ++repeat) {
     if (repeat != 0) AllMemoryBarrierWithGroupSync();
     predict(thread, gid);

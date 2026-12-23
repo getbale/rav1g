@@ -894,7 +894,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             (*data).flags[0] = c_int::from((*cm).seq_params.enable_intra_edge_filter);
             let knock = super::step_time::KNOCK.load(std::sync::atomic::Ordering::Relaxed);
-            (*data).flags[1] = if knock >= 20 { 0 } else { knock };
+            (*data).flags[1] = if (20..40).contains(&knock) { 0 } else { knock };
             (*data).flags[2] = 0;
             (*data).flags[3] = 0;
             (*data).planes = plane_words(&*td.frame_buffer);

@@ -971,8 +971,91 @@ void predict(uint3 thread) {
 #endif
 }
 
+#ifdef INTRA_PREFETCH
+// Experiment: what one kind of instruction costs a step, in place of the prediction (parts 40 to 57). cb_flags.z and .w are 0,
+// which the compiler does not know: with "& zero" an address depends on the load before.
+void measure(uint thread, int part) {
+  const uint lane = thread & (WG_SIZE - 1);
+  const uint group = thread / WG_SIZE;
+  const uint zero = (uint)cb_flags.z;
+  const float a = 0.5 + (float)cb_flags.w;
+  const float b = 0.25 + (float)cb_flags.z;
+  const uint stride = (uint)cb_planes[0].x;
+  const uint base = (uint)cb_planes[0].y;
+  uint keep = lane;
+  [branch] if (part == 41 || part == 42) {  // 512 or 1024 multiply-adds, each of which waits for the one before
+    float f = (float)lane;
+    const uint rounds = part == 41 ? 16 : 32;
+    [loop] for (uint i = 0; i < rounds; ++i) {
+      [unroll] for (uint k = 0; k < 32; ++k) f = mad(f, a, b);
+    }
+    keep = asuint(f);
+  } else [branch] if (part == 43) {  // 1024 multiply-adds in eight chains
+    float4 f = float4(lane, lane + 1, lane + 2, lane + 3), g = f * 2.0;
+    [loop] for (uint i1 = 0; i1 < 32; ++i1) {
+      [unroll] for (uint k1 = 0; k1 < 4; ++k1) { f = mad(f, a, b); g = mad(g, a, b); }
+    }
+    keep = asuint(f.x + f.y + f.z + f.w + g.x + g.y + g.z + g.w);
+  } else [branch] if (part == 44) {  // 8 loads in a row of the same word
+    [unroll] for (uint k2 = 0; k2 < 8; ++k2) keep = pred_blocks.Load(keep & zero);
+  } else [branch] if (part == 45) {  // 8 loads in a row of the frame, the same places in every step
+    [unroll] for (uint k3 = 0; k3 < 8; ++k3) keep = dst_frame.Load(base + 4 * lane + 16 * k3 * stride + (keep & zero));
+  } else [branch] if (part == 46) {  // 8 loads in a row of the frame, new places in every step
+    const uint place = ((uint)cb_pass_offset + group) * 8;
+    [unroll] for (uint k4 = 0; k4 < 8; ++k4) keep = dst_frame.Load(base + (((place + k4) << 10) & 0x7ffc00) + 4 * lane + (keep & zero));
+  } else [branch] if (part == 47) {  // the 8 loads of part 45 at the same time
+    uint sum = 0;
+    [unroll] for (uint k5 = 0; k5 < 8; ++k5) sum += dst_frame.Load(base + 4 * lane + 16 * k5 * stride + zero);
+    keep = sum;
+  } else [branch] if (part == 48) {  // 8 loads in a row, each lane in a row of its own
+    [unroll] for (uint k6 = 0; k6 < 8; ++k6) keep = dst_frame.Load(base + (lane + 256 * k6) * stride + (keep & zero));
+  } else [branch] if (part == 49) {  // the 8 loads of part 48 at the same time
+    uint sum1 = 0;
+    [unroll] for (uint k7 = 0; k7 < 8; ++k7) sum1 += dst_frame.Load(base + (lane + 256 * k7) * stride + zero);
+    keep = sum1;
+  } else [branch] if (part == 50) {  // 32 reads in a row of the group memory
+    [unroll] for (uint k8 = 0; k8 < 32; ++k8) keep = (uint)edges[(keep & zero) + lane * 8 + k8 * 3];
+  } else [branch] if (part == 51) {  // 32 reads of it at the same time
+    uint sum2 = 0;
+    [unroll] for (uint k9 = 0; k9 < 32; ++k9) sum2 += (uint)edges[lane * 8 + k9 * 3];
+    keep = sum2;
+  } else [branch] if (part == 52) {  // 8 group syncs, each behind a write of the group memory
+    [unroll] for (uint k10 = 0; k10 < 8; ++k10) {
+      edges[lane] = (int)(keep + k10);
+      GroupMemoryBarrierWithGroupSync();
+      keep = (uint)edges[lane ^ 1];
+    }
+  } else [branch] if (part == 53) {  // 8 reads in a row of the constants, all lanes the same
+    uint at = zero;
+    [unroll] for (uint k11 = 0; k11 < 8; ++k11) at = (uint)cb_sm_weight_arrays[(at & zero) + 8 * k11].x;
+    keep = at;
+  } else [branch] if (part == 54) {  // 8 reads in a row of the constants, each lane its own
+    [unroll] for (uint k12 = 0; k12 < 8; ++k12) keep = (uint)cb_sm_weight_arrays[(keep & zero) + (lane & 63) + k12].x;
+  } else [branch] if (part == 55) {  // a loop that adds up 16 words of the group memory
+    uint sum3 = 0;
+    const uint count = 16 + zero;
+    [loop] for (uint i2 = 0; i2 < count; ++i2) sum3 += (uint)edges[lane * 8 + i2];
+    keep = sum3;
+  } else [branch] if (part == 56) {  // 128 products of 32 bits, each of which waits for the one before
+    const uint factor = 0x01000193 + zero;
+    [unroll] for (uint k13 = 0; k13 < 128; ++k13) keep = (keep * factor) ^ (keep >> 1);
+  } else [branch] if (part == 57) {  // 32 branches in a row
+    [unroll] for (uint k14 = 0; k14 < 32; ++k14) {
+      [branch] if (keep != k14 + zero * 7) keep = (keep ^ k14) + zero;
+    }
+  }
+  if (keep == 0x9e3779b9) dst_frame.Store(0, keep);
+}
+#endif
+
 // Experiment: the whole work of the group several times in a row, each behind a barrier for the frame's memory.
 [numthreads(WG_SIZE, 1, 1)] void main(uint3 thread : SV_DispatchThreadID) {
+#ifdef INTRA_PREFETCH
+  [branch] if (cb_flags.y >= 40) {
+    measure(thread.x, cb_flags.y);
+    return;
+  }
+#endif
   const int repeats = cb_flags.y > 10 ? cb_flags.y - 9 : 1;
   [loop] for (int repeat = 0; repeat < repeats; ++repeat) {
     if (repeat != 0) AllMemoryBarrierWithGroupSync();
