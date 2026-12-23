@@ -66,7 +66,7 @@ int blend(int src0, int src1, int coef) {
   int ref = (block.y >> 2) & 7;
   int refplane = ref * 3 + plane;
   int ref_offset = cb_refplanes[refplane].y;
-  int ref_stride = cb_refplanes[refplane].x;
+  int ref_stride = i24(cb_refplanes[refplane].x);
   int ref_w = cb_refplanes[refplane].z;
   int ref_h = cb_refplanes[refplane].w;
   int4 info0 = cb_gm_warp[ref].info0;
@@ -111,7 +111,7 @@ int blend(int src0, int src1, int coef) {
 
     ref_offset += ix4 + wi;
     for (i = 0; i < 11; ++i) {
-      const int offset = ref_offset + ref_stride * clamp(iy4 + i, 0, ref_h);
+      const int offset = ref_offset + ref_stride * i24(clamp(iy4 + i, 0, ref_h));
       uint3 l = dst_frame.Load3(offset & (~3));
       uint shift = (offset & 3) * 8;
       l.x = (l.x >> shift) | ((l.y << (24 - shift)) << 8);
@@ -119,8 +119,8 @@ int blend(int src0, int src1, int coef) {
       int sum = WarpHorizSumAdd;
       const int sx = sx4 + info2.y * i + wi * info2.x;
       int filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      uint4 f0 = warp_filter.Load4(filter_offset);
-      uint4 f1 = warp_filter.Load4(filter_offset + 16);
+      int4 f0 = i24((int4)warp_filter.Load4(filter_offset));
+      int4 f1 = i24((int4)warp_filter.Load4(filter_offset + 16));
       sum += f0.x * (int)((l.x >> 0) & 0xff);
       sum += f0.y * (int)((l.x >> 8) & 0xff);
       sum += f0.z * (int)((l.x >> 16) & 0xff);
@@ -144,11 +144,11 @@ int blend(int src0, int src1, int coef) {
     mvy &= SCALE_SUBPEL_MASK;
     int filter_h = (((block.y >> 5) & 15) << 4) + (mvx >> SCALE_EXTRA_BITS);
     int lines = 8 + ((3 * scale.w + mvy) >> SCALE_SUBPEL_BITS);
-    int4 kernel_h0 = cb_kernels[filter_h][0];
-    int4 kernel_h1 = cb_kernels[filter_h][1];
+    int4 kernel_h0 = filter_taps(filter_h, 0);
+    int4 kernel_h1 = filter_taps(filter_h, 1);
 
     for (i = 0; i < lines; ++i) {
-      int ref_addr = ref_offset + ref_stride * clamp(y0 + i, 0, ref_h) + x0;
+      int ref_addr = ref_offset + ref_stride * i24(clamp(y0 + i, 0, ref_h)) + x0;
       uint3 l = dst_frame.Load3(ref_addr & (~3));
       const uint shift = (ref_addr & 3) * 8;
       l.x = (l.x >> shift) | ((l.y << (24 - shift)) << 8);
@@ -171,31 +171,35 @@ int blend(int src0, int src1, int coef) {
     for (i = 0; i < 4; ++i) {
       int filter_addr =
           WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      int4 filter0 = warp_filter.Load4(filter_addr);
-      int4 filter1 = warp_filter.Load4(filter_addr + 16);
+      int4 filter0 = i24((int4)warp_filter.Load4(filter_addr));
+      int4 filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
       int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
-      output0[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
-                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
-                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
-                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
+      output0[i] = i24(intermediate_buffer[local_grp + 0]) * filter0.x +
+                   i24(intermediate_buffer[local_grp + 1]) * filter0.y +
+                   i24(intermediate_buffer[local_grp + 2]) * filter0.z +
+                   i24(intermediate_buffer[local_grp + 3]) * filter0.w +
+                   i24(intermediate_buffer[local_grp + 4]) * filter1.x +
+                   i24(intermediate_buffer[local_grp + 5]) * filter1.y +
+                   i24(intermediate_buffer[local_grp + 6]) * filter1.z +
+                   i24(intermediate_buffer[local_grp + 7]) * filter1.w;
     }
   } else if (active) {
     mvy += wi * scale.w;
     const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
-    const int4 kernel_v0 = cb_kernels[filter_v][0];
-    const int4 kernel_v1 = cb_kernels[filter_v][1];
+    const int4 kernel_v0 = filter_taps(filter_v, 0);
+    const int4 kernel_v1 = filter_taps(filter_v, 1);
     const int local_base = (mvy >> SCALE_SUBPEL_BITS) + (thread.x & 60) * LocalStride;
     for (i = 0; i < 4; ++i) {
       int sum = 0;
       int loc_addr = local_base + i * LocalStride;
-      sum += kernel_v0.x * intermediate_buffer[loc_addr + 0];
-      sum += kernel_v0.y * intermediate_buffer[loc_addr + 1];
-      sum += kernel_v0.z * intermediate_buffer[loc_addr + 2];
-      sum += kernel_v0.w * intermediate_buffer[loc_addr + 3];
-      sum += kernel_v1.x * intermediate_buffer[loc_addr + 4];
-      sum += kernel_v1.y * intermediate_buffer[loc_addr + 5];
-      sum += kernel_v1.z * intermediate_buffer[loc_addr + 6];
-      sum += kernel_v1.w * intermediate_buffer[loc_addr + 7];
+      sum += kernel_v0.x * i24(intermediate_buffer[loc_addr + 0]);
+      sum += kernel_v0.y * i24(intermediate_buffer[loc_addr + 1]);
+      sum += kernel_v0.z * i24(intermediate_buffer[loc_addr + 2]);
+      sum += kernel_v0.w * i24(intermediate_buffer[loc_addr + 3]);
+      sum += kernel_v1.x * i24(intermediate_buffer[loc_addr + 4]);
+      sum += kernel_v1.y * i24(intermediate_buffer[loc_addr + 5]);
+      sum += kernel_v1.z * i24(intermediate_buffer[loc_addr + 6]);
+      sum += kernel_v1.w * i24(intermediate_buffer[loc_addr + 7]);
       output0[i] = sum;
     }
   }
@@ -205,7 +209,7 @@ int blend(int src0, int src1, int coef) {
   ref = (block.y >> 14) & 7;
   refplane = ref * 3 + plane;
   ref_offset = cb_refplanes[refplane].y;
-  ref_stride = cb_refplanes[refplane].x;
+  ref_stride = i24(cb_refplanes[refplane].x);
   ref_w = cb_refplanes[refplane].z;
   ref_h = cb_refplanes[refplane].w;
   info0 = cb_gm_warp[ref].info0;
@@ -238,7 +242,7 @@ int blend(int src0, int src1, int coef) {
 
     ref_offset += ix4 + wi;
     for (i = 0; i < 11; ++i) {
-      const int offset = ref_offset + ref_stride * clamp(iy4 + i, 0, ref_h);
+      const int offset = ref_offset + ref_stride * i24(clamp(iy4 + i, 0, ref_h));
       uint3 l = dst_frame.Load3(offset & (~3));
       uint shift = (offset & 3) * 8;
       l.x = (l.x >> shift) | ((l.y << (24 - shift)) << 8);
@@ -246,8 +250,8 @@ int blend(int src0, int src1, int coef) {
       int sum = WarpHorizSumAdd;
       const int sx = sx4 + info2.y * i + wi * info2.x;
       int filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      uint4 f0 = warp_filter.Load4(filter_offset);
-      uint4 f1 = warp_filter.Load4(filter_offset + 16);
+      int4 f0 = i24((int4)warp_filter.Load4(filter_offset));
+      int4 f1 = i24((int4)warp_filter.Load4(filter_offset + 16));
       sum += f0.x * (int)((l.x >> 0) & 0xff);
       sum += f0.y * (int)((l.x >> 8) & 0xff);
       sum += f0.z * (int)((l.x >> 16) & 0xff);
@@ -271,11 +275,11 @@ int blend(int src0, int src1, int coef) {
     mvy &= SCALE_SUBPEL_MASK;
     int filter_h = (((block.y >> 5) & 15) << 4) + (mvx >> SCALE_EXTRA_BITS);
     int lines = 8 + ((3 * scale.w + mvy) >> SCALE_SUBPEL_BITS);
-    int4 kernel_h0 = cb_kernels[filter_h][0];
-    int4 kernel_h1 = cb_kernels[filter_h][1];
+    int4 kernel_h0 = filter_taps(filter_h, 0);
+    int4 kernel_h1 = filter_taps(filter_h, 1);
 
     for (i = 0; i < lines; ++i) {
-      int ref_addr = ref_offset + ref_stride * clamp(y0 + i, 0, ref_h) + x0;
+      int ref_addr = ref_offset + ref_stride * i24(clamp(y0 + i, 0, ref_h)) + x0;
       uint3 l = dst_frame.Load3(ref_addr & (~3));
       const uint shift = (ref_addr & 3) * 8;
       l.x = (l.x >> shift) | ((l.y << (24 - shift)) << 8);
@@ -298,31 +302,35 @@ int blend(int src0, int src1, int coef) {
     for (i = 0; i < 4; ++i) {
       int filter_addr =
           WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      int4 filter0 = warp_filter.Load4(filter_addr);
-      int4 filter1 = warp_filter.Load4(filter_addr + 16);
+      int4 filter0 = i24((int4)warp_filter.Load4(filter_addr));
+      int4 filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
       int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
-      output1[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
-                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
-                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
-                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
+      output1[i] = i24(intermediate_buffer[local_grp + 0]) * filter0.x +
+                   i24(intermediate_buffer[local_grp + 1]) * filter0.y +
+                   i24(intermediate_buffer[local_grp + 2]) * filter0.z +
+                   i24(intermediate_buffer[local_grp + 3]) * filter0.w +
+                   i24(intermediate_buffer[local_grp + 4]) * filter1.x +
+                   i24(intermediate_buffer[local_grp + 5]) * filter1.y +
+                   i24(intermediate_buffer[local_grp + 6]) * filter1.z +
+                   i24(intermediate_buffer[local_grp + 7]) * filter1.w;
     }
   } else if (active) {
     mvy += wi * scale.w;
     const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
-    const int4 kernel_v0 = cb_kernels[filter_v][0];
-    const int4 kernel_v1 = cb_kernels[filter_v][1];
+    const int4 kernel_v0 = filter_taps(filter_v, 0);
+    const int4 kernel_v1 = filter_taps(filter_v, 1);
     const int local_base = (mvy >> SCALE_SUBPEL_BITS) + (thread.x & 60) * LocalStride;
     for (i = 0; i < 4; ++i) {
       int sum = 0;
       int loc_addr = local_base + i * LocalStride;
-      sum += kernel_v0.x * intermediate_buffer[loc_addr + 0];
-      sum += kernel_v0.y * intermediate_buffer[loc_addr + 1];
-      sum += kernel_v0.z * intermediate_buffer[loc_addr + 2];
-      sum += kernel_v0.w * intermediate_buffer[loc_addr + 3];
-      sum += kernel_v1.x * intermediate_buffer[loc_addr + 4];
-      sum += kernel_v1.y * intermediate_buffer[loc_addr + 5];
-      sum += kernel_v1.z * intermediate_buffer[loc_addr + 6];
-      sum += kernel_v1.w * intermediate_buffer[loc_addr + 7];
+      sum += kernel_v0.x * i24(intermediate_buffer[loc_addr + 0]);
+      sum += kernel_v0.y * i24(intermediate_buffer[loc_addr + 1]);
+      sum += kernel_v0.z * i24(intermediate_buffer[loc_addr + 2]);
+      sum += kernel_v0.w * i24(intermediate_buffer[loc_addr + 3]);
+      sum += kernel_v1.x * i24(intermediate_buffer[loc_addr + 4]);
+      sum += kernel_v1.y * i24(intermediate_buffer[loc_addr + 5]);
+      sum += kernel_v1.z * i24(intermediate_buffer[loc_addr + 6]);
+      sum += kernel_v1.w * i24(intermediate_buffer[loc_addr + 7]);
       output1[i] = sum;
     }
   }

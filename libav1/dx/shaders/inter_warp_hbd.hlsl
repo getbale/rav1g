@@ -83,7 +83,7 @@ groupshared int4 mem[11 * 64];
   sy4 += info2.z * (y & 7) + info2.w * (x & 7);
 
   int ref_offset = cb_refplanes[refplane].y + ix4;
-  int ref_stride = cb_refplanes[refplane].x;
+  int ref_stride = i24(cb_refplanes[refplane].x);
 
   // The addresses of the eleven reference rows, ref_offset + ref_stride * clamp(iy4 + k, 0, dims.y), as
   // three vectors of rows 0..3, 4..6 and 7..10. Written row by row in the calls below, FXC put rows 9
@@ -91,9 +91,9 @@ groupshared int4 mem[11 * 64];
   // end there (imad r1.yz, cb0[r1.y + 3].xxxx, r4.yyzy, r1.zzzz), after the earlier rows had read both:
   // the pair that testing/dxbc_scan/scan.py refuses (docs/gpu-av1-decoder.md, "A paired read before an
   // overlapping in-place write"). A last vector of four does not fit over them. The values are the same.
-  const int4 rows_a = ref_offset + ref_stride * clamp(iy4 + int4(0, 1, 2, 3), 0, dims.y);
-  const int3 rows_b = ref_offset + ref_stride * clamp(iy4 + int3(4, 5, 6), 0, dims.y);
-  const int4 rows_c = ref_offset + ref_stride * clamp(iy4 + int4(7, 8, 9, 10), 0, dims.y);
+  const int4 rows_a = ref_offset + ref_stride * i24(clamp(iy4 + int4(0, 1, 2, 3), 0, dims.y));
+  const int3 rows_b = ref_offset + ref_stride * i24(clamp(iy4 + int3(4, 5, 6), 0, dims.y));
+  const int4 rows_c = ref_offset + ref_stride * i24(clamp(iy4 + int4(7, 8, 9, 10), 0, dims.y));
 
   int local_ofs = (thread.x & 63) * 11;
   mem[local_ofs + 0] = filter_line_warp_hbd(dst_frame, rows_a.x, warp_filter,
@@ -132,36 +132,36 @@ groupshared int4 mem[11 * 64];
     int4 filter0, filter1;
 
     filter_addr = WarpFilterSize * (((sy + 0 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-    filter0 = warp_filter.Load4(filter_addr);
-    filter1 = warp_filter.Load4(filter_addr + 16);
-    output.x = mem[local_ofs + l + 0].x * filter0.x + mem[local_ofs + l + 1].x * filter0.y +
-               mem[local_ofs + l + 2].x * filter0.z + mem[local_ofs + l + 3].x * filter0.w +
-               mem[local_ofs + l + 4].x * filter1.x + mem[local_ofs + l + 5].x * filter1.y +
-               mem[local_ofs + l + 6].x * filter1.z + mem[local_ofs + l + 7].x * filter1.w;
+    filter0 = i24((int4)warp_filter.Load4(filter_addr));
+    filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
+    output.x = i24(mem[local_ofs + l + 0].x) * filter0.x + i24(mem[local_ofs + l + 1].x) * filter0.y +
+               i24(mem[local_ofs + l + 2].x) * filter0.z + i24(mem[local_ofs + l + 3].x) * filter0.w +
+               i24(mem[local_ofs + l + 4].x) * filter1.x + i24(mem[local_ofs + l + 5].x) * filter1.y +
+               i24(mem[local_ofs + l + 6].x) * filter1.z + i24(mem[local_ofs + l + 7].x) * filter1.w;
 
     filter_addr = WarpFilterSize * (((sy + 1 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-    filter0 = warp_filter.Load4(filter_addr);
-    filter1 = warp_filter.Load4(filter_addr + 16);
-    output.y = mem[local_ofs + l + 0].y * filter0.x + mem[local_ofs + l + 1].y * filter0.y +
-               mem[local_ofs + l + 2].y * filter0.z + mem[local_ofs + l + 3].y * filter0.w +
-               mem[local_ofs + l + 4].y * filter1.x + mem[local_ofs + l + 5].y * filter1.y +
-               mem[local_ofs + l + 6].y * filter1.z + mem[local_ofs + l + 7].y * filter1.w;
+    filter0 = i24((int4)warp_filter.Load4(filter_addr));
+    filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
+    output.y = i24(mem[local_ofs + l + 0].y) * filter0.x + i24(mem[local_ofs + l + 1].y) * filter0.y +
+               i24(mem[local_ofs + l + 2].y) * filter0.z + i24(mem[local_ofs + l + 3].y) * filter0.w +
+               i24(mem[local_ofs + l + 4].y) * filter1.x + i24(mem[local_ofs + l + 5].y) * filter1.y +
+               i24(mem[local_ofs + l + 6].y) * filter1.z + i24(mem[local_ofs + l + 7].y) * filter1.w;
 
     filter_addr = WarpFilterSize * (((sy + 2 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-    filter0 = warp_filter.Load4(filter_addr);
-    filter1 = warp_filter.Load4(filter_addr + 16);
-    output.z = mem[local_ofs + l + 0].z * filter0.x + mem[local_ofs + l + 1].z * filter0.y +
-               mem[local_ofs + l + 2].z * filter0.z + mem[local_ofs + l + 3].z * filter0.w +
-               mem[local_ofs + l + 4].z * filter1.x + mem[local_ofs + l + 5].z * filter1.y +
-               mem[local_ofs + l + 6].z * filter1.z + mem[local_ofs + l + 7].z * filter1.w;
+    filter0 = i24((int4)warp_filter.Load4(filter_addr));
+    filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
+    output.z = i24(mem[local_ofs + l + 0].z) * filter0.x + i24(mem[local_ofs + l + 1].z) * filter0.y +
+               i24(mem[local_ofs + l + 2].z) * filter0.z + i24(mem[local_ofs + l + 3].z) * filter0.w +
+               i24(mem[local_ofs + l + 4].z) * filter1.x + i24(mem[local_ofs + l + 5].z) * filter1.y +
+               i24(mem[local_ofs + l + 6].z) * filter1.z + i24(mem[local_ofs + l + 7].z) * filter1.w;
 
     filter_addr = WarpFilterSize * (((sy + 3 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-    filter0 = warp_filter.Load4(filter_addr);
-    filter1 = warp_filter.Load4(filter_addr + 16);
-    output.w = mem[local_ofs + l + 0].w * filter0.x + mem[local_ofs + l + 1].w * filter0.y +
-               mem[local_ofs + l + 2].w * filter0.z + mem[local_ofs + l + 3].w * filter0.w +
-               mem[local_ofs + l + 4].w * filter1.x + mem[local_ofs + l + 5].w * filter1.y +
-               mem[local_ofs + l + 6].w * filter1.z + mem[local_ofs + l + 7].w * filter1.w;
+    filter0 = i24((int4)warp_filter.Load4(filter_addr));
+    filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
+    output.w = i24(mem[local_ofs + l + 0].w) * filter0.x + i24(mem[local_ofs + l + 1].w) * filter0.y +
+               i24(mem[local_ofs + l + 2].w) * filter0.z + i24(mem[local_ofs + l + 3].w) * filter0.w +
+               i24(mem[local_ofs + l + 4].w) * filter1.x + i24(mem[local_ofs + l + 5].w) * filter1.y +
+               i24(mem[local_ofs + l + 6].w) * filter1.z + i24(mem[local_ofs + l + 7].w) * filter1.w;
 
     output.x = clamp((int)(((output.x + VertSumAdd) >> VertBits) - VertSub), 0, PixelMax);
     output.y = clamp((int)(((output.y + VertSumAdd) >> VertBits) - VertSub), 0, PixelMax);

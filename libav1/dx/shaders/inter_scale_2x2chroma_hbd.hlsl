@@ -42,7 +42,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
   const int ref_frm = (block.y >> 2) & 7;
   const int refplane = ref_frm * 3 + plane;
   const int ref_offset = cb_refplanes[refplane].y;
-  const int ref_stride = cb_refplanes[refplane].x;
+  const int ref_stride = i24(cb_refplanes[refplane].x);
   const int ref_w = cb_refplanes[refplane].z;
   const int ref_h = cb_refplanes[refplane].w;
 
@@ -67,12 +67,12 @@ groupshared int intermediate_buffer[64 * LocalStride];
   const int filter_h = (((block.y >> 5) & 15) << 4) + (mvx >> SCALE_EXTRA_BITS);
   const int lines = 8 + (((SubblockH - 1) * scale.w + mvy) >> SCALE_SUBPEL_BITS);
 
-  int4 kernel_h0 = cb_kernels[filter_h][0];
-  int4 kernel_h1 = cb_kernels[filter_h][1];
+  int4 kernel_h0 = filter_taps(filter_h, 0);
+  int4 kernel_h1 = filter_taps(filter_h, 1);
   int local_base = (thread.x & 63) * LocalStride;
   int i;
   if (active) for (i = 0; i < lines; ++i) {
-    int ref_addr = ref_offset + ref_stride * clamp(y0 + i, 0, ref_h) + x0;
+    int ref_addr = ref_offset + ref_stride * i24(clamp(y0 + i, 0, ref_h)) + x0;
     const uint shift = (ref_addr & 2) * 8;
     ref_addr &= ~3;
     uint4 l = dst_frame.Load4(ref_addr);
@@ -103,21 +103,21 @@ groupshared int intermediate_buffer[64 * LocalStride];
 
   mvy += wi * scale.w;
   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
-  const int4 kernel_v0 = cb_kernels[filter_v][0];
-  const int4 kernel_v1 = cb_kernels[filter_v][1];
+  const int4 kernel_v0 = filter_taps(filter_v, 0);
+  const int4 kernel_v1 = filter_taps(filter_v, 1);
   local_base = (mvy >> SCALE_SUBPEL_BITS) + (thread.x & 62) * LocalStride;
   int output[2];
   for (i = 0; i < 2; ++i) {
     int sum = 0;
     int loc_addr = local_base + i * LocalStride;
-    sum += kernel_v0.x * intermediate_buffer[loc_addr + 0];
-    sum += kernel_v0.y * intermediate_buffer[loc_addr + 1];
-    sum += kernel_v0.z * intermediate_buffer[loc_addr + 2];
-    sum += kernel_v0.w * intermediate_buffer[loc_addr + 3];
-    sum += kernel_v1.x * intermediate_buffer[loc_addr + 4];
-    sum += kernel_v1.y * intermediate_buffer[loc_addr + 5];
-    sum += kernel_v1.z * intermediate_buffer[loc_addr + 6];
-    sum += kernel_v1.w * intermediate_buffer[loc_addr + 7];
+    sum += kernel_v0.x * i24(intermediate_buffer[loc_addr + 0]);
+    sum += kernel_v0.y * i24(intermediate_buffer[loc_addr + 1]);
+    sum += kernel_v0.z * i24(intermediate_buffer[loc_addr + 2]);
+    sum += kernel_v0.w * i24(intermediate_buffer[loc_addr + 3]);
+    sum += kernel_v1.x * i24(intermediate_buffer[loc_addr + 4]);
+    sum += kernel_v1.y * i24(intermediate_buffer[loc_addr + 5]);
+    sum += kernel_v1.z * i24(intermediate_buffer[loc_addr + 6]);
+    sum += kernel_v1.w * i24(intermediate_buffer[loc_addr + 7]);
     output[i] = clamp((int)(((sum + OutputRoundAdd) >> OutputShift) - OutputSub), 0, PixelMax);
   }
 

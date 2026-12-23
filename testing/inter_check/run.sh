@@ -49,6 +49,7 @@ for name in inter_common.h inter_unscaled.h \
   inter_ext_borders.hlsl inter_ext_borders_hbd.hlsl; do
   to_cpp "$shaders/$name" > "$work/${name%.*}.gen.h"
 done
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 if grep -q '^groupshared' "$work"/*.gen.h; then
   echo "inter_check: a shader with group memory; this check runs the threads of a group one after the other" >&2
   exit 1
