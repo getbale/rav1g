@@ -388,7 +388,9 @@ alone and must fail the same way; otherwise its result is `unstable`, which fail
 cannot be listed in `expected.txt` (with one exception, see [Results](#results): a run that lost
 the D3D12 device is repeated). Every task has a
 timeout (300 s for a vector, 2400 s for the larger streams), so a hang ends that stream, not
-the job.
+the job. The exit code of a process has to be the one its results have: a crash or a hang behind the
+last result, while the decoder and its device are released, and an end in the middle of the list are
+failures of the last stream, whatever its result was.
 
 Behind the build the `rust` job runs `cargo test` and `rav1g-dec -sm6test`, and shows the `CAPS` and
 `SM6TEST` lines of WARP in its summary

@@ -56,7 +56,8 @@ fn narrow(wide: &[u16]) -> String {
     wide.iter().take_while(|&&c| c != 0).map(|&c| if (32..127).contains(&c) { c as u8 as char } else { '?' }).collect()
 }
 
-/// -debuglayer: what the debug layer has stored since the last call, at most 60 messages.
+/// -debuglayer: what the debug layer has stored since the last call. Every message is printed:
+/// testing/conformance/debug_layer_check.py goes through them.
 pub fn print_debug_messages(device: &ID3D12Device) {
     let Ok(queue) = device.cast::<ID3D12InfoQueue>() else {
         return;
@@ -66,7 +67,7 @@ pub fn print_debug_messages(device: &ID3D12Device) {
         let count = queue.GetNumStoredMessages();
         let dropped = queue.GetNumMessagesDiscardedByMessageCountLimit();
         say!("DEBUGLAYER {} messages stored, {} discarded by the limit", count, dropped);
-        for i in 0..count.min(60) {
+        for i in 0..count {
             let mut size = 0usize;
             let _ = queue.GetMessage(i, None, &mut size);
             if size == 0 {

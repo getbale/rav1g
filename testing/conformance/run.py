@@ -8,7 +8,9 @@ with testing/conformance/expected.txt.
 <dir> of --streams is what testing/conformance/prepare_streams.sh wrote: the streams, their md5 references
 and manifest.txt, one task of the program per line. The tasks run in one decoder process, in the order of the
 manifest; a task that ends in a decode error, a timeout or a crash ends its process, and the run goes on
-with the next task in a new one. A stream that fails after other streams in the same process is decoded
+with the next task in a new one. So does a crash behind the last result, while the decoder and its device are
+released, and an end in the middle of the list: both are a failure of the last task ("crash"), whatever its
+result was. A stream that fails after other streams in the same process is decoded
 again alone, in a process of its own, and must fail the same way. A stream that fails behind others and
 passes alone is "unstable": the output of the decoder depends on what the process decoded before, which is a
 defect of the decoder and cannot be listed in expected.txt, so it fails the run (testing/conformance/
@@ -41,6 +43,9 @@ import time
 # The ways a stream fails that expected.txt can list. 'unstable' (wrong behind other streams, right alone, or
 # the other way round) is a result too, and never an expected one.
 FAIL_KINDS = ('mismatch', 'error', 'timeout', 'crash')
+# The exit code of the program for the status of a RESULT line; of a process with several tasks that of the
+# worst (docs/warp-decoder.md, "Exit codes"). A process that ends with another one crashed behind its results.
+EXIT_CODES = {'pass': 0, 'nocheck': 0, 'mismatch': 1, 'error': 2}
 # What a task says when the D3D12 device is gone: the removal itself, or a call that fails with
 # DXGI_ERROR_DEVICE_REMOVED.
 DEVICE_REMOVED = ('the D3D12 device was removed', 'hr 0x887A0005')
@@ -85,6 +90,7 @@ class Result:
         self.detail = ''
         self.first_in_process = False
         self.done = False
+        self.exit_code = None
         self.note = ''
         self.before_device_loss = False
 
@@ -117,6 +123,7 @@ def parse_result(line, result):
     head = line[:detail.start()] if detail else line
     fields = dict(part.split('=', 1) for part in head.split()[1:] if '=' in part)
     result.status = fields.get('status', 'error')
+    result.exit_code = EXIT_CODES.get(result.status, EXIT_CODES['error'])
     result.frames = int(fields.get('frames', 0))
     result.matched = int(fields.get('matched', 0))
     result.first_bad = int(fields.get('first_bad', -1))
@@ -129,6 +136,25 @@ def parse_result(line, result):
     if result.status == 'nocheck':
         result.status = 'error'
         result.detail = 'decoded without a reference; ' + result.detail
+
+
+def judge_end(results, task_count, code, killed, elapsed):
+    """The end of a decoder process behind its last result: a crash, a hang or an early end there is a failure
+    of the last task, whose decoder and device were being released (a removed device is reported on its own)."""
+    last = results[-1] if results else None
+    if last is None or not last.done or device_removed(last):
+        return
+    said = max(result.exit_code for result in results)
+    behind = 'behind the result "%s" of this task' % last.status
+    if killed:
+        last.status = 'timeout'
+        last.detail = 'no end %s after %d s, process ended by the run' % (behind, int(elapsed))
+    elif code != said:
+        last.status = 'crash'
+        last.detail = 'process ended with exit code %s %s, %d was expected' % (exit_code_text(code), behind, said)
+    elif len(results) < task_count and last.exit_code != EXIT_CODES['error']:
+        last.status = 'crash'
+        last.detail = 'process ended %s, %d tasks of its list were not run' % (behind, task_count - len(results))
 
 
 def run_process(args, tasks, tag):
@@ -195,6 +221,7 @@ def run_process(args, tasks, tag):
         suffix = '.alone.log' if tag.startswith('alone') else '.log'
         with open(os.path.join(args.out, 'logs', result.name + suffix), 'w', encoding='utf-8', newline='\n') as f:
             f.write('\n'.join(header + sections[result.name]) + '\n')
+    judge_end(results, len(tasks), code, killed, elapsed)
     fatal = None
     if not results:
         fatal = 'the decoder ran no task (exit code %s):\n%s' % (exit_code_text(code), '\n'.join(lines[-30:]))

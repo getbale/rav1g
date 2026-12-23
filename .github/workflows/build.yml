@@ -1440,8 +1440,8 @@ jobs:
 
       # Textures that shaders may write: the direct path, where the device has it. The log says for every
       # decoder what the device does with the two formats and which path its frames took; the summary
-      # has the count of each, and a run in which no frame took the direct path says so in a warning
-      # (the direct path is then not checked by this job).
+      # has the count of each. A run in which no frame took the direct path fails: this job is there to
+      # check that path.
       - name: Every stream into NV12 and P010 textures the output pass writes (-output p010)
         if: ${{ !cancelled() && matrix.case == 'direct' }}
         shell: pwsh
@@ -1454,8 +1454,8 @@ jobs:
           $direct = @(Select-String -Path $log -Pattern 'OUTPUT (NV12|P010) direct').Count
           $staged = @(Select-String -Path $log -Pattern 'OUTPUT (NV12|P010) staged').Count
           "- The device: ``$support``", "- Decoders whose frames took the direct path: $direct; the staged path: $staged" >> $env:GITHUB_STEP_SUMMARY
-          if ($direct -eq 0) { Write-Output "::warning::rust-output: no frame took the direct path on this device ($support)" }
           if ($code -ne 0) { throw "conformance run with -output p010: exit code $code (1: not as expected.txt says, 2: the run could not be done)" }
+          if ($direct -eq 0) { throw "no frame took the direct path on this device ($support)" }
 
       # Textures that shaders may not write, which the decoder fills by one copy a plane, through the
       # interface for C; the output fence is created shareable and opened through a shared handle, and
@@ -1537,7 +1537,8 @@ jobs:
 
       # The direct path under the debug layer with GPU-based validation, which holds the states of the
       # texture, the views of its planes and what the shaders store through them: three small streams.
-      # The messages are printed and kept; the run has to decode the streams as the references say.
+      # The run has to decode the streams as the references say, and the layer may say nothing but what is
+      # known to be harmless (debug_layer_check.py); the log keeps every message.
       - name: The direct path under GPU-based validation (-gpuvalidation -output p010)
         if: ${{ !cancelled() && matrix.case == 'direct' }}
         shell: pwsh
@@ -1546,10 +1547,10 @@ jobs:
             --out out/output-validation --threads 4 --no-repeat --only "size-66x66|b10-23-film_grain-50|b8-23-film_grain-50" `
             "--tool-args=-v -debuglayer -gpuvalidation -output p010" "--title=rav1g-dec -output p010 under GPU-based validation"
           $code = $LASTEXITCODE
-          $messages = @(Select-String -Path out/output-validation/lists/run001.log -Pattern '^DEBUGLAYER ')
-          "- Lines of the debug layer: $($messages.Count)" >> $env:GITHUB_STEP_SUMMARY
-          $messages | Select-Object -First 40 | ForEach-Object { $_.Line }
+          python testing/conformance/debug_layer_check.py out/output-validation/lists/run001.log --gpu-validation
+          $layer = $LASTEXITCODE
           if ($code -ne 0) { throw "conformance run with -gpuvalidation -output p010: exit code $code" }
+          if ($layer -ne 0) { throw "messages of the debug layer: exit code $layer" }
 
       - name: Preserve the results and the logs of the semi-planar output
         if: always()

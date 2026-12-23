@@ -3214,9 +3214,8 @@ its result line and is counted as one with wrong frames. A frame that cannot be 
 same.
 
 In CI the player's decoder code runs its smoke tasks with `-output p010` and with `-interop` on WARP
-(`player_smoke.py --semi-planar`, job `rust-output`); where WARP cannot share between D3D11 and D3D12
-the check reports the step and does not fail, because that is a finding about WARP. The console has
-to show it for its own driver.
+(`player_smoke.py --semi-planar`, job `rust-output`). WARP can share between D3D11 and D3D12, so a step
+that fails there fails the check. The console has to show it for its own driver.
 
 ### Console: the task lines
 

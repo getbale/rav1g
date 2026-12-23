@@ -11,7 +11,8 @@ and what the parse of two frames at a time takes.
 <dir> of --streams is what testing/conformance/prepare_streams.sh wrote. --large is a stream above
 2560x1440 (where the library's defaults are four threads and four frames in parse), --small one at or below.
 --key-frames is a stream of key frames only, whose frames wait for nothing of each other in their parse.
-Every run decodes its stream with the reference check.
+Every run decodes its stream with the reference check, and ends with the exit code its result has (a crash
+while the decoder is released is a failure).
 
 What is checked:
 
@@ -51,6 +52,9 @@ import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import run as conformance  # noqa: E402  (run.py of this directory: the exit codes of the program)
 
 # The margin the budget guard keeps at a creation (AV1_MEMORY_GUARD_MARGIN), MiB, and the headroom it
 # wants behind a decoder (AV1_MEMORY_GUARD_HEADROOM).
@@ -135,9 +139,11 @@ def main():
         runs[0] += 1
         command = [tool] + args.tool_args.split() + manifest[name] + flags.split() + limit
         log = os.path.join(out, 'run%02d.log' % runs[0])
+        code = None
         try:
             done = subprocess.run(command, cwd=args.streams, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   timeout=timeout)
+            code = done.returncode
             text = done.stdout.decode('utf-8', 'replace').replace('\r', '')
         except subprocess.TimeoutExpired as hung:
             text = (hung.stdout or b'').decode('utf-8', 'replace').replace('\r', '') + \
@@ -145,8 +151,13 @@ def main():
         with open(log, 'w', encoding='utf-8') as f:
             f.write('# %s: %s %s\n%s' % (label, name, flags, text))
         result = re.search(r'^RESULT\s.*?\bstatus=(\S+)', text, re.M)
+        status = result.group(1) if result else 'none'
+        # A crash behind the result, while the decoder is released, shows only here.
+        if code is not None and code != conformance.EXIT_CODES.get(status):
+            problems.append('%s, %s (%s): the process ended with exit code %s behind the result "%s"' % (
+                name, label, flags, conformance.exit_code_text(code), status))
         created = CONFIGURATION.search(text)
-        return (text, result.group(1) if result else 'none',
+        return (text, status,
                 (int(created.group(1)), int(created.group(2)), int(created.group(3)), float(created.group(4)))
                 if created else None)
 

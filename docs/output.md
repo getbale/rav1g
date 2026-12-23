@@ -327,7 +327,8 @@ fence and read from the D3D11 texture. So the interop works in a UWP app on the 
   the order and the pairing of the values are held on every stream of every run.
 - CI, job `rust-output`: the whole conformance set with `-output p010`, with `-capi -output p010-copy
   -sharedfence` and with `-output p010-buffer`, against the references and `expected.txt`; three streams
-  with `-output p010` under GPU-based validation; the player's decoder code with `-output p010` and with
+  with `-output p010` under GPU-based validation, which may say nothing but the harmless messages named in
+  `testing/conformance/debug_layer_check.py`; the player's decoder code with `-output p010` and with
   `-interop` (`rav1g-dec -playersmoke`); the cost table.
 - The test player: `-output p010`, `-output p010-copy` and `-interop`
   ([test-player.md](test-player.md#semi-planar-output-and-d3d11-interop--output--interop)).
