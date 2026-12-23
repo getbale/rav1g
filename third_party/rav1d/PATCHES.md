@@ -41,7 +41,7 @@ panic and the way the data is read are on a path that is taken.
 `upstream_diff.sh <checkout of rav1d at the commit>` holds the directory against upstream: every file
 is upstream's byte for byte, or one of the sixteen changed files below, or one of the five files of
 rav1g (`PATCHES.md`, `UPSTREAM`, `upstream_diff.sh`, `src/parse.rs`, `src/parse_stats.rs`). It writes the diff of the changed
-files (+1620 −5352 lines at this commit) for a review. CI runs it (job `rav1d`).
+files (+1624 −5352 lines at this commit) for a review. CI runs it (job `rav1d`).
 
 Size: 68 files, 1.5 MB, 40,000 lines here; upstream has 1,364 files (296 under `src`, 329,000 lines
 there).
@@ -79,8 +79,9 @@ its state. Only a frame whose parse fails empties the reference slots it was to 
 another way leaves them with the frames it was to replace, and the frames behind it are predicted from those.
 Here every error of `parse_obus` (`obu.rs`) says what is lost with it (`Loss`): the reason (`ParseLoss` of
 `parse.rs`), the slots, and the header of the lost frame when it was read. `lose` empties these slots, all
-eight when there is no header, keeps the header in them for the frames whose references follow from the order
-hints of the slots (7.8), drops the rest of the frame, and tells the sink (`ParseSink::lost`). Three frames
+eight when the header was not read as far as to say which, keeps the header in them for the frames whose
+references follow from the order hints of the slots (7.8), drops the rest of the frame, and tells the sink
+(`ParseSink::lost`). RefValid is set for the slots the frame was to refresh for certain. Three frames
 are lost that upstream decodes or passes over: one that has not got all its tile groups when the next frame
 header, temporal delimiter or new sequence header comes, or the end of the data (`lose_unfinished_frame`,
 `rav1d_end_data`); one whose header ends early (upstream reads zeros behind the end of the data, and tells it

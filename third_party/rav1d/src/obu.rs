@@ -2282,10 +2282,11 @@ impl Loss {
 /// rav1g: a frame is lost, or may be: an OBU cannot be used, the frame cannot be decoded, or a part of it
 /// is missing. The reference slots it was to refresh are empty from here on, as after a frame whose parse
 /// fails. Left as they were, they would hold frames that are no longer the ones the stream means, and the
-/// frames that refer to them would be decoded from those without an error. They stay valid (RefValid is
-/// about frames that were never there, [`skip_unreferenced`]): a frame that names one of them is lost as
-/// well. The header of the lost frame stays with them when it is known, for the frames whose references
-/// follow from the order hints of all slots (7.8). The sink is told, for its own slots.
+/// frames that refer to them would be decoded from those without an error. They stay valid, and those the
+/// lost frame was to refresh for certain are from here on (RefValid is about frames that were never there,
+/// [`skip_unreferenced`]): a frame that names one of them is lost as well. The header of the lost frame
+/// stays with them when it is known, for the frames whose references follow from the order hints of all
+/// slots (7.8). The sink is told, for its own slots.
 fn lose(c: &Rav1dContext, state: &mut Rav1dState, loss: Loss) {
     let Loss {
         error,
@@ -2294,8 +2295,11 @@ fn lose(c: &Rav1dContext, state: &mut Rav1dState, loss: Loss) {
         frame_hdr,
     } = loss;
     empty_slots(state, slots);
-    if let Some(frame_hdr) = frame_hdr {
+    // The slots are known when the header was read, and so they are when it was read up to its references.
+    if frame_hdr.is_some() || why == ParseLoss::Reference {
         state.ref_valid |= slots;
+    }
+    if let Some(frame_hdr) = frame_hdr {
         for i in (0..8).filter(|i| slots & 1 << i != 0) {
             state.refs[i].p.p.frame_hdr = Some(frame_hdr.clone());
             state.refs[i].p.p.seq_hdr = state.seq_hdr.clone();

@@ -635,7 +635,9 @@ fn expect(stream: &Stream, refidx: &HashMap<u8, [u8; 7]>, keys: &[u8]) -> Outcom
                 continue;
             }
             if read.contains(&Slot::Lost(None)) {
-                lose(&mut slots, frame.refresh, None);
+                // Its header is read as far as the slots it was to refresh: all of them held it, also one that
+                // had no frame yet.
+                slots_of(frame.refresh).for_each(|slot| slots[slot] = Slot::Lost(None));
                 out.lost.push((frame.refresh, ParseLoss::Reference));
                 continue;
             }
@@ -809,4 +811,34 @@ fn no_picture_is_predicted_from_a_frame_that_was_to_be_replaced() {
             });
         }
     });
+}
+
+/// A stream from its middle on, with a frame in the first slot alone. That one is lost before its header is
+/// read, and so is the frame predicted from it. The slot this frame was to refresh had no frame yet, and it
+/// holds a lost one from there on: the next frame, which names it, is lost and not skipped.
+#[test]
+fn a_slot_that_had_no_frame_holds_the_lost_frame_that_was_to_refresh_it() {
+    let frame = |id, kind, refresh, slot, damage| Frame {
+        kind,
+        id,
+        show_frame: true,
+        refresh,
+        refs: [slot; 7],
+        short: false,
+        error_resilient: false,
+        primary_ref_frame: 7,
+        split: false,
+        sequence: (id == 1).then_some(0),
+        repeated: false,
+        damage,
+    };
+    let frames = [
+        frame(1, Kind::IntraOnly, 0b0001, 0, Damage::No),
+        frame(2, Kind::IntraOnly, 0b0001, 0, Damage::Header),
+        frame(3, Kind::Inter, 0b0010, 0, Damage::No),
+        frame(4, Kind::Inter, 0b0100, 1, Damage::No),
+        frame(5, Kind::Key, 0xff, 0, Damage::No),
+    ];
+    let units = frames.map(|frame| vec![frame]).to_vec();
+    check(&Stream { order_hints: false, tiles: 1, delimiters: true, units }, "a start in the middle");
 }
