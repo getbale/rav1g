@@ -322,10 +322,7 @@ pub(crate) unsafe extern "C" fn av1_drain_gpu_decoder(dec: *mut Av1Core) {
 /// # Safety
 /// `pbi` is the entropy decoder's state behind the header of a show_existing_frame; `fb` is valid for
 /// writing; decode thread.
-pub(crate) unsafe extern "C" fn rav1g_decode_sef_begin(
-    pbi: *mut AV1Decoder,
-    fb: *mut av1_decoded_frame_buffer_t,
-) -> c_int {
+pub(crate) unsafe fn rav1g_decode_sef_begin(pbi: *mut AV1Decoder, fb: *mut av1_decoded_frame_buffer_t) -> c_int {
     // SAFETY: the caller's contract.
     unsafe { decode_sef_begin(pbi, fb, None) }
 }
@@ -420,7 +417,7 @@ pub(crate) unsafe fn decode_sef_begin(
 ///
 /// # Safety
 /// As for [`rav1g_decode_sef_begin`], after it returned a state that is not -1.
-pub(crate) unsafe extern "C" fn rav1g_decode_sef_submit(
+pub(crate) unsafe fn rav1g_decode_sef_submit(
     pbi: *mut AV1Decoder,
     image_state: c_int,
     fb: *const av1_decoded_frame_buffer_t,

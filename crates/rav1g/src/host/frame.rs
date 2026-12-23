@@ -228,7 +228,7 @@ pub(crate) unsafe fn commit_command_buffer(dec: *mut Av1Core) {
 ///
 /// # Safety
 /// `dec` is a decoder; the three out pointers are null or valid for writing.
-pub(crate) unsafe extern "C" fn av1_sequence_fits_decoder(
+pub(crate) unsafe fn av1_sequence_fits_decoder(
     dec: *mut Av1Core,
     max_frame_width: c_int,
     max_frame_height: c_int,
@@ -359,7 +359,7 @@ fn layout_frame_buffer(buf: &mut HwFrameBuffer, width: c_int, height: c_int, hbd
 ///
 /// # Safety
 /// `private` is null or the decoder; `ybf` is null or the buffer description of the frame.
-pub(crate) unsafe extern "C" fn av1_reallocate_frame_buffer(
+pub(crate) unsafe fn av1_reallocate_frame_buffer(
     private: *mut c_void,
     ybf: *mut YV12_BUFFER_CONFIG,
     width: c_int,
@@ -424,7 +424,7 @@ pub(crate) unsafe fn describe_frame_without_buffer(
 ///
 /// # Safety
 /// `private` is the decoder; `ybf` is the buffer description of a frame of it.
-pub(crate) unsafe extern "C" fn av1_release_fb_callback(private: *mut c_void, ybf: *mut YV12_BUFFER_CONFIG) {
+pub(crate) unsafe fn av1_release_fb_callback(private: *mut c_void, ybf: *mut YV12_BUFFER_CONFIG) {
     // SAFETY: the caller's contract.
     unsafe {
         let dec = private.cast::<Av1Core>();
@@ -679,11 +679,7 @@ fn describe_like(buf: &mut HwFrameBuffer, fb: &HwFrameBuffer, hbd: c_int) {
 ///
 /// # Safety
 /// `pbi` is the entropy decoder's state with the header of the frame in `cm`; decode thread.
-pub(crate) unsafe extern "C" fn rav1g_setup_frame_begin(
-    pbi: *mut AV1Decoder,
-    cm: *mut AV1_COMMON,
-    perf_start: *mut i64,
-) -> c_int {
+pub(crate) unsafe fn rav1g_setup_frame_begin(pbi: *mut AV1Decoder, cm: *mut AV1_COMMON, perf_start: *mut i64) -> c_int {
     // SAFETY: the caller's contract.
     unsafe { setup_frame_begin(pbi, cm, perf_start, true).1 }
 }
@@ -1047,11 +1043,7 @@ unsafe fn take_frame_buffers(
 ///
 /// # Safety
 /// As for [`rav1g_setup_frame_begin`], after it; `perf_start` is what that part returned.
-pub(crate) unsafe extern "C" fn rav1g_setup_frame_end(
-    pbi: *mut AV1Decoder,
-    cm: *mut AV1_COMMON,
-    perf_start: i64,
-) -> c_int {
+pub(crate) unsafe fn rav1g_setup_frame_end(pbi: *mut AV1Decoder, cm: *mut AV1_COMMON, perf_start: i64) -> c_int {
     // SAFETY: the caller's contract.
     unsafe {
         let dec = (*pbi).gpu_decoder.cast::<Av1Core>();
@@ -1660,7 +1652,7 @@ pub(crate) unsafe fn write_palette(
 /// # Safety
 /// `pbi` is the entropy decoder's state with a frame whose tiles are decoded; `fb` and `perf_lap_start`
 /// are valid for writing; decode thread.
-pub(crate) unsafe extern "C" fn rav1g_decode_frame_record(
+pub(crate) unsafe fn rav1g_decode_frame_record(
     pbi: *mut AV1Decoder,
     fb: *mut av1_decoded_frame_buffer_t,
     perf_lap_start: *mut i64,
@@ -1733,7 +1725,7 @@ pub(crate) unsafe fn decode_frame_record(
 ///
 /// # Safety
 /// As for [`rav1g_decode_frame_record`], after it, with the state and the lap start it returned.
-pub(crate) unsafe extern "C" fn rav1g_decode_frame_submit(
+pub(crate) unsafe fn rav1g_decode_frame_submit(
     pbi: *mut AV1Decoder,
     image_state: c_int,
     fb: *const av1_decoded_frame_buffer_t,

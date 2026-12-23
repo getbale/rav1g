@@ -62,7 +62,7 @@ fn intra_time_stamp() -> u64 {
 /// wavefront and intra part of [`av1_mi_push_block`] took on this thread since the last call, which
 /// starts the count again; `count` says whether the calls that follow are counted.
 #[unsafe(no_mangle)]
-pub extern "C" fn rav1g_intra_list_stamps(count: bool) -> u64 {
+pub extern "C-unwind" fn rav1g_intra_list_stamps(count: bool) -> u64 {
     INTRA_STAMPS.with(|stamps| stamps.replace((count, 0)).1)
 }
 
@@ -742,7 +742,7 @@ impl IntraEdgeLimits {
 /// block's mode info and its tile's data, which names the slot of the frame
 /// (`av1_tile_data::frame_data`). The decoder is not looked at.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn av1_mi_push_block(_pbi: *mut AV1Decoder, cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD) {
+pub unsafe extern "C-unwind" fn av1_mi_push_block(_pbi: *mut AV1Decoder, cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD) {
     // The function twice, once for each way of finding the records: the one with the grid is the code it
     // was before a parse could be without one (the choice is a constant in it, not a test for every
     // neighbour).

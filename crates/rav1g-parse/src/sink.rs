@@ -77,7 +77,9 @@ const TEST_PANIC_FRAME: u64 = 3;
 
 use crate::record::{self, BLOCK_SIZE_OF, MI_SIZE_HIGH_LOG2, MI_SIZE_WIDE_LOG2, RecordFrame};
 
-unsafe extern "C" {
+// "C-unwind": a panic in them is a bug of the host that has to reach the parser's thread, which makes an error
+// of it; it would end the process at a border of the plain C ABI.
+unsafe extern "C-unwind" {
     /// `dx/av1_core.h`: counts the prediction blocks of the block `xd` is at into the lists of its tile.
     /// The host's function (`crates/rav1g/src/host/blocks.rs`).
     fn av1_mi_push_block(pbi: *mut AV1Decoder, cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD);
@@ -1527,12 +1529,12 @@ mod tests {
 
     // What the sink calls of the library: no tile of these tests has a block.
     #[unsafe(no_mangle)]
-    extern "C" fn av1_mi_push_block(_pbi: *mut AV1Decoder, _cm: *mut AV1_COMMON, _xd: *mut MACROBLOCKD) {
+    extern "C-unwind" fn av1_mi_push_block(_pbi: *mut AV1Decoder, _cm: *mut AV1_COMMON, _xd: *mut MACROBLOCKD) {
         unreachable!("the tiles have no blocks");
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn rav1g_intra_list_stamps(_count: bool) -> u64 {
+    extern "C-unwind" fn rav1g_intra_list_stamps(_count: bool) -> u64 {
         0
     }
 
