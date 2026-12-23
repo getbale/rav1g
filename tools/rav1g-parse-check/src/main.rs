@@ -47,6 +47,10 @@
 //! `-timekind`, with `-time`: `parse` makes only the runs of the parse alone, `sink` only those with the
 //! sink, `both` (the default) both; one kind alone is what `perf stat` counts the instructions of.
 //!
+//! `-pace <n>`, with `-time`: the runs with the sink get `n` temporal units a second, as playback has it: the
+//! threads of the parser sleep and are woken between the frames. The times it prints are those of the calls;
+//! what the process took of the processors is for a tool outside (`perf stat`, `getrusage`).
+//!
 //! `-bufdigest` prints for every stream a fold of every buffer of every frame the sink writes (what the
 //! check holds against the reference, `compare::fold`): `BUFDIGEST <name> frames <n> hash <hex>`. The
 //! sink's code is the reference's too, so a change to it is held against the build before it this way.
@@ -122,6 +126,8 @@ struct Options {
     buf_digest: bool,
     /// -timekind (with -time): which of the two kinds of run to make.
     time_kind: timing::Kind,
+    /// -pace (with -time): the temporal units a second the runs with the sink get, 0 for all they can take.
+    pace: f64,
     streams: Vec<(String, PathBuf)>,
 }
 
@@ -138,7 +144,8 @@ fn usage() -> ! {
          -time)\n-intralistslegacy: the previous loops of the intra block lists\n-listslegacy: the block lists on \
          the tile's thread, superblock by superblock\n-frametimes: with -time, a FRAMETIME line per frame of every \
          run\n-runs: with -time, the runs of each kind the best is taken of (default 3)\n-timekind: with -time, parse (the parse alone), sink (the parse with the sink) or both \
-         (default)\n-bufdigest: one line per stream with a fold of every buffer the sink writes"
+         (default)\n-pace: with -time, the temporal units a second the runs with the sink get\n-bufdigest: one line \
+         per stream with a fold of every buffer the sink writes"
     );
     std::process::exit(2);
 }
@@ -176,6 +183,7 @@ fn options() -> Options {
         tiles: false,
         buf_digest: false,
         time_kind: timing::Kind::Both,
+        pace: 0.0,
         streams: Vec::new(),
     };
     let mut root = PathBuf::from(".");
@@ -192,6 +200,7 @@ fn options() -> Options {
             "-time" => options.time = true,
             "-frametimes" => options.frame_times = true,
             "-runs" => options.runs = value().parse().ok().filter(|&runs| runs > 0).unwrap_or_else(|| usage()),
+            "-pace" => options.pace = value().parse().ok().filter(|&n| n > 0.0).unwrap_or_else(|| usage()),
             "-tiles" => options.tiles = true,
             "-intralistslegacy" => options.legacy.intra_lists = true,
             "-listslegacy" => options.legacy.lists = true,
@@ -396,6 +405,7 @@ fn main() -> ExitCode {
             options.frame_times,
             options.runs,
             options.time_kind,
+            options.pace,
         );
     }
     if options.digest {

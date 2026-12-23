@@ -129,7 +129,9 @@ fn milliseconds(duration: Duration, frames: u64) -> f64 {
 }
 
 /// `legacy`: the previous intra block lists. `frame_times`: a `FRAMETIME` line per frame of every run with
-/// the sink (rav1d's `parse_stats`). `runs`: the runs of each kind the best is taken of.
+/// the sink (rav1d's `parse_stats`). `runs`: the runs of each kind the best is taken of. `pace`: the temporal
+/// units a second a run with the sink gets, 0 for all it can take.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     path: &Path,
     threads: u16,
@@ -139,6 +141,7 @@ pub fn run(
     frame_times: bool,
     runs: usize,
     kind: Kind,
+    pace: f64,
 ) -> ExitCode {
     // What rav1d makes of the two numbers: at most as many frames as threads.
     let frames_in_parse = frames_in_parse.clamp(1, threads.max(1));
@@ -206,7 +209,12 @@ pub fn run(
             parse_stats::set_enabled(true);
         }
         let mut total = Duration::ZERO;
-        for unit in &units {
+        let begin = Instant::now();
+        for (number, unit) in units.iter().enumerate() {
+            if pace > 0.0 {
+                let due = begin + Duration::from_secs_f64(number as f64 / pace);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
             let start = Instant::now();
             let _ = parser.send(unit);
             total += start.elapsed();
