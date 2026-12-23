@@ -1,7 +1,7 @@
 /*
- * What the host checks have in place of libav1/dx/shaders/int24.h: i24() and u24() give their value back and end
- * the check when it does not fit 24 bits. The shader's own ones would change such a value, which a check of the
- * output sees only where it matters for the result.
+ * What the host checks have in place of libav1/dx/shaders/int24.h: i24(), u24() and i22() give their value back and
+ * end the check when it does not fit their bits. The shader's own ones would change such a value, which a check of
+ * the output sees only where it matters for the result.
  *
  * It needs the vector types of the shim of the check: include that one first.
  */
@@ -10,7 +10,7 @@
 
 [[noreturn]] static inline void int24_does_not_fit(const char *function, long long value) {
   fflush(stdout);
-  fprintf(stderr, "int24: %s() was given %lld, which does not fit 24 bits\n", function, value);
+  fprintf(stderr, "int24: %s() was given %lld, which does not fit\n", function, value);
   _Exit(1);
 }
 
@@ -28,3 +28,8 @@ static inline uint u24(uint value) {
 }
 static inline uint2 u24(uint2 value) { return u24(value.x), u24(value.y), value; }
 static inline uint3 u24(uint3 value) { return u24(value.x), u24(value.y), u24(value.z), value; }
+
+static inline int i22(int value) {
+  if (value < -(1 << 21) || value >= 1 << 21) int24_does_not_fit("i22", value);
+  return value;
+}

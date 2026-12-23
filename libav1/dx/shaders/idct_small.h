@@ -73,7 +73,7 @@ static const int DefaultScan[TX_WIDTH * TX_HEIGHT] = {
 
 int scale_coefficient(int value, int2 range) {
   value = clamp_value(value, range);
-  if (TX_WIDTH != TX_HEIGHT) value = round_shift(value * NewInvSqrt2, NewSqrt2Bits);
+  if (TX_WIDTH != TX_HEIGHT) value = round_shift(i24(value) * NewInvSqrt2, NewSqrt2Bits);
   return value;
 }
 
@@ -125,10 +125,10 @@ uint2 pack_residual4(int4 v, bool flip_x) {
   const bool flip_x = (block.x & IdctType_H_Flip) != 0;
   const bool flip_y = (block.x & IdctType_V_Flip) != 0;
   const uint plane = (block.x >> 21) & 3;
-  const uint stride = cb_planes[plane].x;
+  const uint stride = u24(cb_planes[plane].x);
   const uint origin = cb_planes[plane].y + 8 * (block.z & 0xffff) + 4 * (block.z >> 16) * stride;
   [unroll] for (uint y = 0; y < TX_HEIGHT; ++y) {
-    const uint row = origin + (flip_y ? TX_HEIGHT - 1 - y : y) * stride;
+    const uint row = origin + u24(flip_y ? TX_HEIGHT - 1 - y : y) * stride;
     const uint i = y * TX_WIDTH;
     const uint2 lo = pack_residual4(int4(samples[i], samples[i + 1], samples[i + 2], samples[i + 3]), flip_x);
 #if TX_WIDTH == 8

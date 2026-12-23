@@ -17,6 +17,8 @@
 #pragma warning(disable : 3557)
 #pragma warning(disable : 4714)
 
+#include "int24.h"
+
 #define IdctBlockSize 16
 
 ByteAddressBuffer buf_blocks : register(t0);
@@ -75,10 +77,10 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y); 
         coefs.z = clamp_value(coefs.z, row_clamp);                                                                    \
         coefs.w = clamp_value(coefs.w, row_clamp);                                                                    \
         if (SCALE_COEF) {                                                                                             \
-          coefs.x = round_shift(coefs.x * NewInvSqrt2, NewSqrt2Bits);                                                 \
-          coefs.y = round_shift(coefs.y * NewInvSqrt2, NewSqrt2Bits);                                                 \
-          coefs.z = round_shift(coefs.z * NewInvSqrt2, NewSqrt2Bits);                                                 \
-          coefs.w = round_shift(coefs.w * NewInvSqrt2, NewSqrt2Bits);                                                 \
+          coefs.x = round_shift(i24(coefs.x) * NewInvSqrt2, NewSqrt2Bits);                                            \
+          coefs.y = round_shift(i24(coefs.y) * NewInvSqrt2, NewSqrt2Bits);                                            \
+          coefs.z = round_shift(i24(coefs.z) * NewInvSqrt2, NewSqrt2Bits);                                            \
+          coefs.w = round_shift(i24(coefs.w) * NewInvSqrt2, NewSqrt2Bits);                                            \
         }                                                                                                             \
       }                                                                                                               \
       shared_mem[loc_mem_offset + cb_scans[scan_offset + i * N].x] = coefs.x;                                         \
@@ -114,9 +116,9 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y); 
     GroupMemoryBarrierWithGroupSync();                                                                                \
                                                                                                                       \
     const uint plane = (block.x >> 21) & 3;                                                                           \
-    const uint stride = cb_planes[plane].x;                                                                           \
+    const uint stride = u24(cb_planes[plane].x);                                                                      \
     const int output_offset = cb_planes[plane].y + 8 * ((wi & (N * COLS / 4 - 1)) + (block.z & 0xffff)) +             \
-                              (wi / (N * COLS / 4) + (block.z >> 16) * 4) * stride;                                   \
+                              u24(wi / (N * COLS / 4) + (block.z >> 16) * 4) * stride;                                \
     const uint col = wi & (N * COLS / 4 - 1);                                                                         \
     const int local_offset = loc_mem_offset + (wi / (N * COLS / 4)) * (N * COLS) +                                    \
                              ((block.x & IdctType_H_Flip) ? N * COLS - 4 - 4 * col : 4 * col);                        \
@@ -199,7 +201,11 @@ int round_shift(int value, int bit) {
   return (int)((value + (1 << (bit - 1))) >> bit);
 }
 
-int half_btf(int w0, int in0, int w1, int in1, int bit) { return (w0 * in0 + w1 * in1 + (1 << (bit - 1))) >> bit; }
+// What comes in is the clamped input of a stage, at most 18 bits for 10-bit video (20 for 12-bit), or a sum of two of
+// them, and the weights have 13.
+int half_btf(int w0, int in0, int w1, int in1, int bit) {
+  return (i24(w0) * i22(in0) + i24(w1) * i22(in1) + (1 << (bit - 1))) >> bit;
+}
 
 #define IDCT4(input, in_offset, in_stride, output, out_offset, out_stride, range, output_shift)                 \
   {                                                                                                             \
@@ -226,18 +232,18 @@ int half_btf(int w0, int in0, int w1, int in1, int bit) { return (w0 * in0 + w1 
     int x1 = clamp_value(input[in_offset + 1 * (in_stride)], range);                             \
     int x2 = clamp_value(input[in_offset + 2 * (in_stride)], range);                             \
     int x3 = clamp_value(input[in_offset + 3 * (in_stride)], range);                             \
-    s0 = sinpi[1] * x0;                                                                          \
-    s1 = sinpi[2] * x0;                                                                          \
-    s2 = sinpi[3] * x1;                                                                          \
-    s3 = sinpi[4] * x2;                                                                          \
-    s4 = sinpi[1] * x2;                                                                          \
-    s5 = sinpi[2] * x3;                                                                          \
-    s6 = sinpi[4] * x3;                                                                          \
+    s0 = sinpi[1] * i24(x0);                                                                     \
+    s1 = sinpi[2] * i24(x0);                                                                     \
+    s2 = sinpi[3] * i24(x1);                                                                     \
+    s3 = sinpi[4] * i24(x2);                                                                     \
+    s4 = sinpi[1] * i24(x2);                                                                     \
+    s5 = sinpi[2] * i24(x3);                                                                     \
+    s6 = sinpi[4] * i24(x3);                                                                     \
     s7 = (x0 - x2) + x3;                                                                         \
     s0 = s0 + s3;                                                                                \
     s1 = s1 - s4;                                                                                \
     s3 = s2;                                                                                     \
-    s2 = sinpi[3] * s7;                                                                          \
+    s2 = sinpi[3] * i24(s7);                                                                     \
     s0 = s0 + s5;                                                                                \
     s1 = s1 - s6;                                                                                \
     x0 = s0 + s3;                                                                                \
@@ -1704,10 +1710,9 @@ step0[63] = input[in_offset + (in_stride) * 63]; \
 
 #define IIDENTITY_N(N, mult, shift, input, in_offset, in_stride, output, out_offset, out_stride, range, output_shift) \
   {                                                                                                                   \
-    IDCT_IDENTITY_LOOP for (int i = 0; i < N; ++i) {                                                                   \
+    IDCT_IDENTITY_LOOP for (int i = 0; i < N; ++i) {                                                                  \
+      const int value = mult * i24(clamp_value(input[in_offset + i * (in_stride)], range));                           \
       output[out_offset + i * (out_stride)] =                                                                         \
-          clamp_value(round_shift(round_shift(mult * clamp_value(input[in_offset + i * (in_stride)], range), shift),  \
-                                  output_shift),                                                                      \
-                      range);                                                                                         \
+          clamp_value(round_shift(round_shift(value, shift), output_shift), range);                                   \
     }                                                                                                                 \
   }

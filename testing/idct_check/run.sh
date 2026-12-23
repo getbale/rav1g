@@ -14,6 +14,7 @@ trap 'exit 130' INT TERM HUP
 for name in idct_shader_common idct_small; do
   python3 "$sync/to_cpp.py" "$shaders/$name.h" "$work/$name.gen.h"
 done
+cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 
 build() {
   name="idct$1"
@@ -55,7 +56,7 @@ expect_rejected() {
 if [ "${1:-}" = "--mutate" ]; then
   expect_rejected 4x4 'default scan' 's/DefaultScan\[i\]/DefaultScan[i ^ 1]/' '^MISMATCH residual'
   expect_rejected 4x8 'row/column scan' 's/scan == 1/scan == 2/' '^MISMATCH residual'
-  expect_rejected 8x4 'rectangular scaling' 's/value \* NewInvSqrt2/value * NewSqrt2/' '^MISMATCH residual'
+  expect_rejected 8x4 'rectangular scaling' 's/i24(value) \* NewInvSqrt2/i24(value) * NewSqrt2/' '^MISMATCH residual'
   expect_rejected 8x8 'horizontal shift' 's/TX_HEIGHT == 8 ? 1 : 0/TX_HEIGHT == 8 ? 0 : 1/' '^MISMATCH residual'
   expect_rejected 8x8 'vertical clamp' 's/int2(ClampMinValue16, ClampMaxValue16)/int2(-256, 255)/' '^MISMATCH residual'
   expect_rejected 8x4 'horizontal flip' 's/(block.x \& IdctType_H_Flip) != 0/false/' '^MISMATCH residual'

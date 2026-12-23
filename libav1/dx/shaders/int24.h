@@ -20,6 +20,9 @@
 // i24() is for values from -2^23 to 2^23 - 1, u24() for those from 0 to 2^24 - 1: any other comes back changed.
 // Neither leaves an instruction where the value goes into a product, because the fast one reads only the low 24
 // bits of its factors. The numbers: docs/gpu-av1-decoder.md, "Products of 24 bits".
+//
+// i22() is for the values of a butterfly, a * w + b * w: the compiler makes (a + b) * w of it, and the sum has to
+// be seen to fit as well. It is for values from -2^21 to 2^21 - 1.
 
 int i24(int value) { return (value << 8) >> 8; }
 int2 i24(int2 value) { return (value << 8) >> 8; }
@@ -29,3 +32,5 @@ int4 i24(int4 value) { return (value << 8) >> 8; }
 uint u24(uint value) { return value & 0xffffffu; }
 uint2 u24(uint2 value) { return value & 0xffffffu; }
 uint3 u24(uint3 value) { return value & 0xffffffu; }
+
+int i22(int value) { return (value << 10) >> 10; }
