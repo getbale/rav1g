@@ -273,10 +273,10 @@ output fence. Nothing has to be reset between streams.
 The decoder has 96 compute pipeline states. The driver compiles each one when it is created: on the
 console all of them take 8.5 s on 4 threads (31 s of CPU, 2026-11-28) and about 80 MiB of app memory,
 the slowest being the three display passes (2.1, 1.7 and 1.4 s) and the 64-point transforms (about 1.1 s
-each). They are compiled in this order: what every stream needs, the display passes, the 10-bit states,
-the 8-bit ones, the rest, and the slowest first within each kind (`compile_rank` in `compute.rs`), so a
-decoder created while the device prepares finds more of its states ready. A pipeline cache on disk would
-avoid the work but removes the device on the console
+each). They are compiled in this order: what every stream needs, the display passes, the 10-bit states
+and film grain, the 8-bit states, the rest; the slowest first within each kind (`compile_rank` in
+`compute.rs`), so a decoder created while the device prepares finds more of its states ready. A
+pipeline cache on disk would avoid the work but removes the device on the console
 ([below](#a-pipeline-cache-on-disk-tried-and-taken-out-2026-11-18)). A stream needs far fewer than 96:
 one bit depth's states, at most one of the three display passes, film grain and super-resolution only
 when its sequence header has them, the scaled-reference inter states only when a reference has another
@@ -339,7 +339,8 @@ rav1g_decoder_create(device, &settings, &decoder);
   with up to `pipeline_threads - 1` helpers. Workers run above normal for these states, including
   work already in progress. Once a decoder starts, one worker finishes the remaining preparation at
   the lowest priority, taking the stream's scaled-reference states first. This limits contention
-  with the parser and temporary memory once the other workers finish their current states.
+  with the parser and temporary memory once the other workers finish their current states. A device
+  that is destroyed while it prepares finishes the states being compiled, up to 2 s on the console.
 - **Errors.** A state that cannot be created stays failed: the device creation with 0 threads, or
   `rav1g_device_wait_pipelines`, fails for a prepared one; a decoder creation that needs one fails; a
   frame that needs one fails with a decode error ("A compute pipeline state of the frame could not be

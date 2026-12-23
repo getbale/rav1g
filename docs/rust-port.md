@@ -456,8 +456,9 @@ Module 3, shader library and constant tables:
   pipeline states and root signatures. Rust creates it, zeroed as its constructor left it, as the first
   field of a value of its own that also holds the threads; the handle of
   `av1_create_pipeline_cache_handle` points to that value, and Rust releases its 97 pipeline fields and 16
-  layouts when the handle is destroyed. The 16 layouts and the 93 pipelines are created in the order of the
-  C++, so the number in the log line of a pipeline that fails is the same.
+  layouts when the handle is destroyed. The 16 layouts and the 93 pipelines were created in the order of the
+  C++, so the number in the log line of a pipeline that failed was the same; since 2026-12-22 the pipelines
+  have an order of their own (`compile_rank`), and the line names the shader.
 - **The bytecode** is in the FXC headers, which a C++ file has to include: the glue does and hands them
   over as a table by name. The program holds the same 93 of the 97 headers as before (CI checks the
   bytes).

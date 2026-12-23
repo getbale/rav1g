@@ -1,7 +1,7 @@
-# The shaders the decoder makes pipelines of, one name a line, in the order of `create_tasks`
-# (crates/rav1g/src/host/compute.rs). build.rs embeds the bytecode of each, <name>.dxil of the DXC
-# build in RAV1G_SHADER_DIR, as a table in this order; a shader source of libav1/dx/shaders that is
-# not named here is compiled by the shader build and is not in the library.
+# The shaders the decoder makes pipelines of (`create_tasks` in crates/rav1g/src/host/compute.rs), one
+# name a line. build.rs embeds the bytecode of each, <name>.dxil of the DXC build in RAV1G_SHADER_DIR,
+# as a table in this order, in which the library finds them by name; a shader source of
+# libav1/dx/shaders that is not named here is compiled by the shader build and is not in the library.
 idct4x4_v2
 idct4x8_v2
 idct4x16
