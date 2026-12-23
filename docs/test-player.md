@@ -577,6 +577,9 @@ GPUTIME gpu clears, end of the command list       ...                           
 GPUTIME cleared per frame, bytes: cpu decode and tile threads N, cpu completion thread N, gpu N
 GPUTIME blocked, decode thread, all waits         ...                                        NN.N % of wall
 GPUTIME cpu of the process: NN.NNN ms a decoded frame (user .., kernel ..), NN.NNN ms an output frame; N.NN processors busy over N.NN s
+GPUTIME cpu of the process by cycles: NN.NNN ms a decoded frame, NN.NNN of it in the NN threads there are
+GPUTIME cpu of the thread rav1d-worker-2                 5852:   N.NNN ms a decoded frame (by the clock: user .., kernel ..)
+GPUTIME cpu of NN other threads: N.NNN ms a decoded frame
 GPUTIME per OUTPUT frame (1.00 decoded frames each): wall .. ms, gpu busy .. ms, cpu decode thread .. ms, ...
 GPUTIME stage                    frames     mean      p50      p95      max      avg   share
 GPUTIME gpu intra                   290    ...
@@ -597,6 +600,19 @@ a thread that waits for a processor counts in them. The line covers the whole ta
 frames included, but not the creation of the decoder. A task that presents looks for a due frame
 about every millisecond. Up to `v0.9.0-alpha.8` it did so without a pause, which kept one more
 processor busy: 20 ms a frame at 50 frames a second.
+
+The lines behind it say it again **by the cycles the threads ran for** (`QueryProcessCycleTime`,
+`QueryThreadCycleTime`), and for each thread, the busiest first; those under 0.01 ms are one line.
+Compare these: `GetProcessTimes` is made of samples at the interrupts of the clock, and threads that run
+for a fraction of a millisecond at a time fall through them (one film took 25, 28, 29 and 34 ms a frame
+in four runs of two builds). The threads of rav1g are `rav1d-worker-<n>` (the parse), `rav1g-submission`
+(records and submits the frames), `rav1g-completion` (waits for the GPU and hands the frames over),
+`rav1g-pipelines` and `rav1g-pipelines-idle` (create the shaders); those of the player
+`player: decode` (the calls of the decoder), `player: window` (presents, 2.6 to 5 ms a frame on the
+console) and `player: tasks`. A thread without a name is listed under the module its code starts in:
+the reader of the file is `(ucrtbase.dll)`, and the driver and D3D11 have some. A thread that has ended
+when the summary is made, as the completion thread has, is the difference between the two numbers of
+the first line. Wine has no counts of cycles, and there these lines are missing.
 
 The `output images` line counts how the measured records put their frame into the output
 image (`av1_perf_frame::output_path`): written by the last postfilter stage (fused), by film
