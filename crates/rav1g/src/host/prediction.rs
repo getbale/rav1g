@@ -885,15 +885,20 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             // one-edge angles keep the original prefetch shader verbatim.
             let single_edge =
                 std::slice::from_raw_parts(tiles, tile_count as usize).iter().any(|tile| tile.intra_single_edge != 0);
-            let intra_main: *const ComputeShader = match (td.is_hbd != 0, single_edge) {
-                (false, false) => &raw const (*lib).shader_intra_main_prefetch,
-                (true, false) => &raw const (*lib).shader_intra_main_prefetch_hbd,
-                (false, true) => &raw const (*lib).shader_intra_main_single_edge,
-                (true, true) => &raw const (*lib).shader_intra_main_single_edge_hbd,
+            // Experiment: parts from 100 on are the same shader in groups of 64 threads, one wave each.
+            let knock = super::step_time::KNOCK.load(std::sync::atomic::Ordering::Relaxed);
+            let small_groups = knock >= 100;
+            let knock = knock % 100;
+            let group_log = if small_groups { 6 } else { 8 };
+            let _ = single_edge;
+            let intra_main: *const ComputeShader = match (td.is_hbd != 0, small_groups) {
+                (false, true) => &raw const (*lib).shader_intra_main_prefetch,
+                (true, true) => &raw const (*lib).shader_intra_main_prefetch_hbd,
+                (false, false) => &raw const (*lib).shader_intra_main_single_edge,
+                (true, false) => &raw const (*lib).shader_intra_main_single_edge_hbd,
             };
 
             (*data).flags[0] = c_int::from((*cm).seq_params.enable_intra_edge_filter);
-            let knock = super::step_time::KNOCK.load(std::sync::atomic::Ordering::Relaxed);
             (*data).flags[1] = if (20..40).contains(&knock) { 0 } else { knock };
             (*data).flags[2] = 0;
             (*data).flags[3] = 0;
@@ -993,11 +998,11 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             shader = intra_main;
                             commands.set_pipeline(pipeline(shader));
                         }
-                        let groups = ((wi_count + 255) >> 8) as u32;
+                        let groups = ((wi_count + (1 << group_log) - 1) >> group_log) as u32;
                         commands.set_inline_constants(5, &srt, 0);
                         commands.dispatch(groups, 1, 1);
                         td.intra_stats[0] += 1;
-                        td.intra_stats[2] += (wi_count + 255) >> 8;
+                        td.intra_stats[2] += (wi_count + (1 << group_log) - 1) >> group_log;
                     }
 
                     let (offset, count) = list_range(offsets, base + IntraSizes as usize);
@@ -1030,7 +1035,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     td.intra_stats[1] += 1;
                     // Behind the step's barrier: its timestamp, and what it dispatched.
                     let lists = [srt[0], srt[1], srt[2], srt[3], srt[4], srt[5], srt[6], srt[7], counts8, count];
-                    let groups = ((wi_count + 255) >> 8) + count;
+                    let groups = ((wi_count + (1 << group_log) - 1) >> group_log) + count;
                     super::step_time::step(dec, it, &lists, groups, td.intra_stats[0] - dispatched);
                 }
                 super::step_time::end(dec);

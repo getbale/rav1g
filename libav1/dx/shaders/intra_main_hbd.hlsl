@@ -60,7 +60,9 @@ RWByteAddressBuffer dst_frame : register(u0);
 #define SumAddVert ((1 << OffsetBits) + (1 << (OutputShift - 1)))
 #define OutputSub ((1 << (OffsetBits - OutputShift)) + (1 << (OffsetBits - OutputShift - 1)))
 
+#ifndef WG_SIZE
 #define WG_SIZE 256
+#endif
 #define EDGE_ABOVE 0
 #define EDGE_LEFT 1
 
