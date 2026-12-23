@@ -1634,6 +1634,11 @@ impl Rav1dHost {
         }))
     }
 
+    /// A panic has ended a thread of the decoder, or a decode call: nothing is decoded any more.
+    fn panicked(&self) -> bool {
+        self.broken || self.parser.broken() || self.sink.host().frames.as_ref().is_some_and(|frames| frames.broken())
+    }
+
     /// Waits until every frame that has begun is submitted or has failed. With one frame in parse that
     /// is so when a decode call returns.
     ///
@@ -1647,7 +1652,7 @@ impl Rav1dHost {
             return;
         };
         self.parser.wait();
-        if self.parser.broken() || frames.broken() {
+        if self.panicked() {
             self.stop();
         } else {
             frames.drain();
@@ -1811,8 +1816,8 @@ pub(crate) unsafe extern "C" fn av1_decoder_configuration(
 /// the parser's threads (the rest of a superblock each), the submission thread's frame in record, and a
 /// frame-ready callback in progress.
 ///
-/// Returns `AOM_CODEC_OK`, or `AOM_CODEC_ERROR` for a decoder whose parser stopped with a panic (it
-/// decodes nothing any more).
+/// Returns `AOM_CODEC_OK`, or `AOM_CODEC_ERROR` for a decoder that stopped with a panic, in an earlier call
+/// or in a thread this one waited for (it decodes nothing any more). The frames of before are gone then too.
 ///
 /// # Safety
 /// `dec` is a decoder; `detail` is valid for writing; the thread the decoder is used from, between two
@@ -1824,13 +1829,13 @@ pub(crate) unsafe extern "C" fn rav1g_rav1d_flush(
     // SAFETY: the caller's contract.
     unsafe {
         let mut parts = Default::default();
+        let mut panicked = false;
         if let Some(host) = (*dec).rav1d.as_mut() {
-            let submission_broken = host.sink.host().frames.as_ref().is_some_and(|frames| frames.broken());
-            if host.broken || host.parser.broken() || submission_broken {
-                *detail = c"The parser stopped with a panic in an earlier call".as_ptr();
-                return sys::AOM_CODEC_ERROR;
+            if !host.panicked() {
+                parts = host.flush();
             }
-            parts = host.flush();
+            // Asked behind it: the flush forgets what failed, also the panic of a frame it waited for.
+            panicked = host.panicked();
         }
         // The frames on the GPU: queued in the generation that ends here. The completion thread looks at
         // the generation under the lock, so from the rise on it hands nothing of before over; the lock
@@ -1839,6 +1844,10 @@ pub(crate) unsafe extern "C" fn rav1g_rav1d_flush(
         let start = std::time::Instant::now();
         let generation = (*dec).output_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         drop((*dec).output_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if panicked {
+            *detail = c"The parser stopped with a panic".as_ptr();
+            return sys::AOM_CODEC_ERROR;
+        }
         let ms = |time: std::time::Duration| time.as_secs_f64() * 1000.0;
         log(
             false,
@@ -1950,8 +1959,7 @@ pub(crate) unsafe extern "C" fn rav1g_rav1d_decode(
         state.unit_len = 0;
         // A panic on the thread of this call, on a thread of the parser (the call then came back with
         // an error, or the frame it waited for never ended), or on the submission thread.
-        let panicked = parser.broken() || frames.as_ref().is_some_and(|frames| frames.broken());
-        let sent = if panicked { Err(Box::new(()) as Box<dyn std::any::Any + Send>) } else { sent };
+        let sent = if host.panicked() { Err(Box::new(()) as Box<dyn std::any::Any + Send>) } else { sent };
         let failure = match sent {
             Err(_) => {
                 host.broken = true;

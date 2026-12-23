@@ -2090,8 +2090,8 @@ failed parse comes back is still another):
   one that do not depend on it may be out before the error is told.
 - Decoding is right again from the first frame whose references are whole, as before.
 
-*Panics.* A panic is a bug of the decoder, not a damaged stream. The decode call, or the next one or
-the drain, returns `Error` ("... stopped with a panic"), and the decoder decodes nothing more. Three
+*Panics.* A panic is a bug of the decoder, not a damaged stream. The decode call, or the next one, the
+flush or the drain, returns `Error` ("... stopped with a panic"), and the decoder decodes nothing more. Three
 places catch one: `rav1d_worker_task` (a worker thread of rav1d: the parse, the block lists and, with
 one frame in parse, the recording of the frame), `rav1g_rav1d_decode` (the thread of the call: the
 headers and the setup of a frame) and `Frames::run` (the submission thread). The frame the thread
@@ -2109,7 +2109,8 @@ is not caught: it waits for the GPU and gives back what a frame held, and little
 
 The tests (`frames_check.py`): `-parseopt testpanic` (`RAV1G_PARSER_OPTION_TEST_PANIC`) makes the sink
 panic in the third frame; `rav1g-dec -panictest` makes the setup, the parse or the recording of one
-frame panic, the recording while the frames behind it hold every pipeline slot. Up to `v0.9.0-alpha.4`
+frame panic, the recording while the frames behind it hold every pipeline slot or while a flush waits for
+the frame (the flush itself returns the error then). Up to `v0.9.0-alpha.4`
 a panic of the recording or of the setup left the decode call or the release waiting for ever with more
 than one frame in parse, and ended the process with one.
 

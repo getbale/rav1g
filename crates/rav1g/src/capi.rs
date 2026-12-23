@@ -1610,7 +1610,7 @@ pub unsafe extern "C" fn rav1g_decoder_drain(decoder: *mut Rav1gDecoder) -> Rav1
 /// harm (docs/integration.md).
 ///
 /// The result is `Rav1gStatus::Ok`: the errors of the dropped frames are not returned. An error only for
-/// a decoder that stopped with a panic in an earlier call (it decodes nothing any more). Nothing is
+/// a decoder that stopped with a panic, before the flush or in it (it decodes nothing any more). Nothing is
 /// allocated. The call waits for the parse threads (the rest of a superblock each), for the frame the
 /// decoder's submission thread records when it begins (with more than one frame in parse: its recording,
 /// which may wait for a frame buffer a frame on the GPU holds, and its `get_image`, which the application

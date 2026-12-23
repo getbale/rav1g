@@ -18,7 +18,7 @@ with the same decoder:
    has returned, no frame given to the decoder before it reaches `frame`. `end_of_frames` is not called
    (nothing was handed over; the return is the end). The result is `RAV1G_STATUS_OK`: the errors of the
    dropped frames are not returned, a flush is not a failure (an error only for a decoder that stopped
-   with a panic earlier and decodes nothing any more).
+   with a panic, before the flush or in it, and decodes nothing any more).
 3. Send the temporal units from the new place, from a key frame or another random access point. The
    reference slots are empty: no frame has been decoded into any of them (RefValid 0, 7.20), so the
    frames that name a slot no frame was decoded into since are skipped, as at a start in the middle of

@@ -642,7 +642,8 @@ impl Decoder {
     ///   states, the threads, the settings.
     ///
     /// The errors of the dropped frames are not returned: the result is `Ok`, or an error only for a
-    /// decoder that stopped with a panic (it decodes nothing any more). Nothing is allocated. It waits
+    /// decoder that stopped with a panic, before the flush or in it (it decodes nothing any more). Nothing is
+    /// allocated. It waits
     /// for the parse threads (the rest of a superblock each), for the frame the decoder's submission
     /// thread records when it begins (with more than one frame in parse: its recording, which may wait
     /// for a frame buffer a frame on the GPU holds, and its [`Output::image`] call, which the application

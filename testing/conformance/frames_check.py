@@ -38,8 +38,9 @@ What is checked:
     recorded (-panictest record:<frame>: with more than one frame in parse on the submission thread, while
     the frames behind it hold every pipeline slot, and while their tiles wait for memory as well), while a
     frame is set up with others in parse (-panictest setup:<frame>), and with --key-frames at the begin of
-    a tile while the frames behind it are parsed and hold every slot (-panictest parse:<frame>): the task
-    ends with an error that says so, and does not hang.
+    a tile while the frames behind it are parsed and hold every slot (-panictest parse:<frame>), and while a
+    flush waits for the frame in record (-flush): the task ends with an error that says so, and does not
+    hang. The flush returns the error itself.
   - **Timing**, not a check: the large stream with one and with two frames in parse, in turns
     (-gputime). On WARP the stages run on the same processors, so the wall time of a frame is the
     rasteriser's; the time of the parse is what compares.
@@ -89,9 +90,11 @@ PANICS = (
     ('in the setup of a frame, one frame in parse', '-panictest setup:3 -t 2'),
     ('in the setup of a frame, two frames in parse', '-panictest setup:3 -t 4 -parseframes 2'),
 )
-# The same with the stream of key frames.
+# The same with the stream of key frames, one a temporal unit, and what the error has to say besides.
 KEY_FRAME_PANICS = (
     ('in the parse, the frames behind it hold every slot', '-panictest parse:1 -t 8 -parseframes 4 -slots 3'),
+    ('in the recording, while a flush waits for it', '-panictest record:1 -t 2 -parseframes 2 -slots 4 -flush 4',
+     'the flush before temporal unit 4 failed'),
 )
 TIMERS = ('wall between decoded frames', 'cpu entropy/tile decode, wall', 'cpu entropy/tile decode, thread sum',
           'cpu decode thread, setup to submit', 'decode call (aom_codec_decode)')
@@ -279,14 +282,15 @@ def main():
     panics = [(small, small_limit) + case for case in PANICS]
     if args.key_frames:
         panics += [streams['key_frames'] + case for case in KEY_FRAME_PANICS]
-    for name, limit, label, flags in panics:
+    for name, limit, label, flags, *words in panics:
         text, status, _ = run(name, limit, flags, 'panic', timeout=300)
         where = '%s, a panic %s (%s)' % (name, label, flags)
-        said = 'stopped with a panic' in text
+        said = all(word in text for word in ['stopped with a panic'] + words)
         if 'HUNG:' in text:
             problems.append('%s: the task did not end' % where)
         if not said:
-            problems.append('%s: the log does not say that the decoder stopped with a panic' % where)
+            problems.append('%s: the log does not say %s' % (where, ' and '.join(
+                '"%s"' % word for word in ['stopped with a panic'] + words)))
         if status == 'pass':
             problems.append('%s: the task passed, so the panic was not reached' % where)
         summary.append('| %s | `%s` | %s |' % (label, flags, 'hung' if 'HUNG:' in text else (
