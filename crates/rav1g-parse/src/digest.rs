@@ -245,7 +245,14 @@ impl ParseSink for DigestSink {
             {
                 state.hash.word(value);
             }
-            for value in unit.filter_v.iter().chain(&unit.filter_h).chain(&unit.sgr_weights) {
+            // The values that are read for its type (AV1 5.11.58); what a unit has in the other fields means
+            // nothing.
+            let values: &[&[i8]] = match unit.r#type {
+                2 => &[&unit.filter_v, &unit.filter_h],
+                3 => &[&unit.sgr_weights],
+                _ => &[],
+            };
+            for value in values.iter().copied().flatten() {
                 state.hash.word(*value as u8 as u64);
             }
         }
