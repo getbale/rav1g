@@ -1,11 +1,10 @@
 use std::ffi::{c_int, c_uint};
 use std::mem;
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize};
 use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
 
-use atomig::{Atom, Atomic};
+use atomig::Atom;
 use libc::ptrdiff_t;
 use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use strum::FromRepr;
@@ -31,6 +30,7 @@ use crate::levels::{Av1Block, Filter2d, SegmentId, TxfmType, WHT_WHT};
 use crate::lf_mask::{Av1Filter, Av1FilterLUT, Av1Restoration, Av1RestorationUnit};
 use crate::log::Rav1dLogger;
 use crate::msac::{MsacContext, Rav1dMsacDSPContext};
+use crate::parse_tasks::{EntropyReferences, Workers};
 use crate::picture::{PictureFlags, Rav1dThreadPicture};
 use crate::pool::MemPool;
 use crate::recon::{
@@ -39,7 +39,6 @@ use crate::recon::{
 };
 use crate::refmvs::{Rav1dRefmvsDSPContext, RefMvsFrame, RefMvsTemporalBlock, RefmvsTile};
 use crate::relaxed_atomic::RelaxedAtomic;
-use crate::thread_task::{EntropyReferences, Rav1dTaskIndex, Rav1dTasks};
 
 #[derive(Default)]
 pub struct Rav1dDSPContext {
@@ -90,49 +89,11 @@ pub(crate) struct Rav1dTileGroup {
     pub hdr: Rav1dTileGroupHeader,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TaskType {
-    Init = 0,
-    InitCdf = 1,
-    TileEntropy = 2,
-    EntropyProgress = 3,
-    TileReconstruction = 4,
-    DeblockCols = 5,
-    DeblockRows = 6,
-    Cdef = 7,
-    SuperResolution = 8,
-    LoopRestoration = 9,
-    ReconstructionProgress = 10,
-    FgPrep = 11,
-    FgApply = 12,
-}
-
-impl Default for TaskType {
-    fn default() -> Self {
-        Self::Init
-    }
-}
-
 #[derive(Default)]
 #[repr(C)]
 pub(crate) struct Rav1dContextFrameThread {
     pub out_delayed: Box<[Rav1dThreadPicture]>,
     pub next: c_uint,
-}
-
-#[derive(Default)]
-#[repr(C)]
-pub(crate) struct TaskThreadData {
-    pub lock: Mutex<()>,
-    pub cond: Condvar,
-    pub first: AtomicU32,
-    pub cur: RelaxedAtomic<u32>,
-    /// This is used for delayed reset of the task cur pointer when
-    /// such operation is needed but the thread doesn't enter a critical
-    /// section (typically when executing the next sbrow task locklessly).
-    /// See [`crate::thread_task::reset_task_cur`].
-    pub reset_task_cur: AtomicU32,
-    pub cond_signaled: AtomicI32,
 }
 
 #[derive(Default)]
@@ -144,40 +105,11 @@ pub(crate) struct Rav1dContextRefs {
     pub refpoc: [c_uint; 7],
 }
 
-pub(crate) enum Rav1dContextTaskType {
-    /// Worker thread in a multi-threaded context.
-    Worker(JoinHandle<()>),
-    /// Main thread in a single-threaded context. There are no worker threads so
-    /// we need to store a Rav1dTaskContext for work that requires it.
-    // This Rav1dTaskContext is heap-allocated because we don't want to bloat
-    // the size of Rav1dContext, especially when it isn't used when we have
-    // worker threads. This is wrapped in a mutex so we can have inner
-    // mutability in rav1d_decode_frame_main where we need a mutable reference
-    // to this task context along with an immutable reference to Rav1dContext.
-    Single(Mutex<Box<Rav1dTaskContext>>),
-}
-
-pub(crate) struct Rav1dContextTaskThread {
-    /// Type of the task thread, along with either the thread join handle for
-    /// worker threads or the single-threaded task context.
-    pub task: Rav1dContextTaskType,
-    /// Thread specific data shared between the main thread and a worker thread.
-    pub thread_data: Arc<Rav1dTaskContextTaskThread>,
-}
-
-impl Rav1dContextTaskThread {
-    pub fn flushed(&self) -> bool {
-        self.thread_data.flushed.get()
-    }
-}
-
 /// State that was formerly part of [`Rav1dContext`]
 /// that is flushed/reset in [`rav1d_flush`] and other `DAV1D_API`s.
-/// It is not accessed by other threads
-/// (not in the call tree of [`rav1d_worker_task`]).
+/// It is not accessed by other threads (the worker threads of `parse_tasks.rs`).
 ///
 /// [`rav1d_flush`]: crate::lib::rav1d_flush
-/// [`rav1d_worker_task`]: crate::thread_task::rav1d_worker_task
 #[derive(Default)]
 pub struct Rav1dState {
     /// Cache of OBUs that make up a single frame before we submit them
@@ -236,22 +168,22 @@ pub struct Rav1dContext {
     /// rav1g: the switches of `crate::parse::ParseSettings`.
     pub(crate) parse_lf_masks: bool,
     pub(crate) parse_tile_keeps_thread: bool,
-    /// rav1g: a worker thread ended with a panic (`thread_task::rav1d_worker_task`). Nothing waits
-    /// for a frame any more and no task is taken; the context is good for `rav1d_close` only.
+    /// rav1g: a worker thread ended with a panic (`parse_tasks::rav1d_context_broken`). Nothing waits
+    /// for a frame any more and no work is taken; the context is good for `rav1d_close` only.
     pub(crate) broken: AtomicBool,
 
     pub(crate) state: Mutex<Rav1dState>,
 
     pub(crate) fc: Box<[Rav1dFrameContext]>,
 
-    /// Worker thread join handles and communication, or main thread task
-    /// context if single-threaded
-    pub(crate) tc: Box<[Rav1dContextTaskThread]>,
+    /// rav1g: the threads that parse: the workers, or with 1 the thread that sends the data.
+    pub(crate) n_threads: usize,
+    pub(crate) workers: Workers,
+    /// The task context of the thread that sends the data, when there are no workers. It is in a mutex
+    /// for a mutable reference to it along with one to the [`Rav1dContext`] (`rav1d_decode_frame_main`).
+    pub(crate) single: Option<Mutex<Box<Rav1dTaskContext>>>,
 
     pub(crate) flush: AtomicBool,
-
-    // task threading (refer to tc[] for per_thread thingies)
-    pub(crate) task_thread: Arc<TaskThreadData>,
 
     pub dsp: &'static Rav1dDSPContext,
 
@@ -278,61 +210,6 @@ unsafe impl Send for Rav1dContext {}
 // SAFETY:
 // See discussion in https://github.com/memorysafety/rav1d/pull/1329
 unsafe impl Sync for Rav1dContext {}
-
-#[derive(Default)]
-#[repr(C)]
-pub struct Rav1dTask {
-    // frame thread id
-    pub frame_idx: c_uint,
-    pub tile_idx: c_uint,
-    // task work
-    pub type_0: TaskType,
-    // sbrow
-    pub sby: c_int,
-
-    // task dependencies
-    pub recon_progress: c_int,
-    pub deblock_progress: c_int,
-    pub deps_skip: RelaxedAtomic<i32>,
-    // only used in task queue
-    pub next: Atomic<Rav1dTaskIndex>,
-}
-
-impl Rav1dTask {
-    pub fn init(frame_idx: c_uint) -> Self {
-        Self {
-            type_0: TaskType::Init,
-            frame_idx,
-            sby: 0,
-            deblock_progress: 0,
-            recon_progress: 0,
-            ..Default::default()
-        }
-    }
-
-    pub fn next(&self) -> Rav1dTaskIndex {
-        self.next.load(Ordering::SeqCst)
-    }
-
-    pub fn set_next(&self, next: Rav1dTaskIndex) {
-        self.next.store(next, Ordering::SeqCst)
-    }
-}
-
-impl Rav1dTask {
-    pub fn without_next(&self) -> Self {
-        Self {
-            frame_idx: self.frame_idx,
-            tile_idx: self.tile_idx,
-            type_0: self.type_0,
-            sby: self.sby,
-            recon_progress: self.recon_progress,
-            deblock_progress: self.deblock_progress,
-            deps_skip: self.deps_skip.clone(),
-            next: Default::default(),
-        }
-    }
-}
 
 #[derive(Default)]
 #[repr(C)]
@@ -536,27 +413,16 @@ bitflags::bitflags! {
 #[derive(Default)]
 #[repr(C)]
 pub(crate) struct Rav1dFrameContextTaskThread {
-    pub lock: Mutex<()>,
+    /// The thread that sends the data waits here for the end of the frame (with one frame in parse:
+    /// of its tiles), with the lock of [`Rav1dContext::workers`].
     pub cond: Condvar,
-    pub ttd: Arc<TaskThreadData>,
-    pub tasks: Rav1dTasks,
-    pub init_done: AtomicI32,
-    pub done: [AtomicI32; 2],
     pub retval: Mutex<Option<Rav1dError>>,
     pub finished: AtomicBool, // true when FrameData.tiles is cleared
     pub update_set: RelaxedAtomic<bool>, // whether we need to update CDF reference
-    pub error: AtomicI32,
-    pub task_counter: AtomicI32,
+    /// rav1g: the parse of a tile has failed, or a reference has.
+    pub failed: AtomicBool,
     /// rav1g: the times of the frame for `rav1g-parse-check -frametimes` (`parse_stats.rs`).
     pub stats: crate::parse_stats::FrameStats,
-}
-
-#[derive(Default)]
-pub(crate) struct Rav1dFrameContextFrameThreadProgress {
-    pub entropy: AtomicI32,
-    pub deblock: AtomicI32, // in sby units
-    pub frame: RwLock<Vec<AtomicU32>>,
-    pub copy_lpf: RwLock<Vec<AtomicU32>>,
 }
 
 pub(crate) struct Rav1dFrameContext {
@@ -566,7 +432,6 @@ pub(crate) struct Rav1dFrameContext {
     pub data: RwLock<Rav1dFrameData>,
     pub in_cdf: RwLock<CdfThreadContext>,
     pub task_thread: Rav1dFrameContextTaskThread,
-    pub frame_thread_progress: Rav1dFrameContextFrameThreadProgress,
 }
 
 impl Rav1dFrameContext {
@@ -576,22 +441,11 @@ impl Rav1dFrameContext {
             data: Default::default(),
             in_cdf: Default::default(),
             task_thread: Default::default(),
-            frame_thread_progress: Default::default(),
         }
     }
 
     pub fn in_cdf<'a>(&'a self) -> RwLockReadGuard<'a, CdfThreadContext> {
         self.in_cdf.try_read().unwrap()
-    }
-
-    pub fn frame_hdr(&self) -> Arc<DRav1d<Rav1dFrameHeader, Dav1dFrameHeader>> {
-        self.data
-            .try_read()
-            .unwrap()
-            .frame_hdr
-            .as_ref()
-            .unwrap()
-            .clone()
     }
 }
 
@@ -705,8 +559,9 @@ pub struct Rav1dTileState {
 
     pub tiling: Rav1dTileStateTiling,
 
-    // in sby units, TILE_ERROR after a decoding error
-    pub progress: [AtomicI32; 2], /* 0: reconstruction, 1: entropy */
+    /// rav1g: how far the tile is parsed, in superblock rows from the top of the frame (with more than
+    /// one frame in parse).
+    pub progress: AtomicI32,
     pub frame_thread: [Rav1dTileStateFrameThread; 2], /* 0: reconstruction, 1: entropy */
 
     // in fullpel units, [0] = Y, [1] = UV, used for progress requirements
@@ -918,27 +773,6 @@ pub struct Rav1dTaskContextFrameThread {
     pub pass: c_int,
 }
 
-#[repr(C)]
-pub(crate) struct Rav1dTaskContextTaskThread {
-    pub cond: Condvar,
-    pub ttd: Arc<TaskThreadData>,
-    pub flushed: RelaxedAtomic<bool>,
-    pub die: RelaxedAtomic<bool>,
-    pub c: Mutex<Option<Arc<Rav1dContext>>>,
-}
-
-impl Rav1dTaskContextTaskThread {
-    pub(crate) fn new(ttd: Arc<TaskThreadData>) -> Self {
-        Self {
-            cond: Condvar::new(),
-            ttd,
-            flushed: Default::default(),
-            die: Default::default(),
-            c: Default::default(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct Bxy {
     pub x: c_int,
@@ -967,11 +801,10 @@ pub(crate) struct Rav1dTaskContext {
     // keeps it accessible
     pub tl_4x4_filter: Filter2d,
     pub frame_thread: Rav1dTaskContextFrameThread,
-    pub task_thread: Arc<Rav1dTaskContextTaskThread>,
 }
 
 impl Rav1dTaskContext {
-    pub(crate) fn new(task_thread: Arc<Rav1dTaskContextTaskThread>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ts: Default::default(),
             b: Default::default(),
@@ -988,7 +821,6 @@ impl Rav1dTaskContext {
             cur_sb_cdef_idx: Default::default(),
             tl_4x4_filter: Default::default(),
             frame_thread: Default::default(),
-            task_thread,
         }
     }
 }

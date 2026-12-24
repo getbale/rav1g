@@ -1,5 +1,5 @@
 use std::ffi::{c_int, c_uint};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::{array, cmp, iter, mem};
 
@@ -43,8 +43,11 @@ use crate::parse::{
     ParseBlock, ParseError, ParseFailure, ParseFrame, ParseHdrMetadata, ParseLrUnit, ParsePalette,
     ParseSlot, ParseSuperblock, ParseTile,
 };
+use crate::parse_tasks::{
+    parse_tiles, send_frame, EntropyReferences, CDFS_FAILED, CDFS_SAVED, FRAME_ERROR,
+};
 use crate::internal::{
-    Bxy, Rav1dContext, Rav1dContextTaskType, Rav1dFrameContext,
+    Bxy, Rav1dContext, Rav1dFrameContext,
     Rav1dFrameContextBdFn, Rav1dFrameContextFrameThread, Rav1dFrameContextLf, Rav1dFrameData, Rav1dState,
     Rav1dTaskContext, Rav1dTileState, Rav1dTileStateContext, ScalableMotionParams, ScratchPal,
     TileStateRef,
@@ -82,9 +85,6 @@ use crate::tables::{
     DAV1D_FILTER_2D, DAV1D_FILTER_DIR, DAV1D_INTRA_MODE_CONTEXT, DAV1D_MAX_TXFM_SIZE_FOR_BS,
     DAV1D_PARTITION_TYPE_COUNT, DAV1D_SGR_PARAMS, DAV1D_TXFM_DIMENSIONS, DAV1D_WEDGE_CTX_LUT,
     DAV1D_YMODE_SIZE_CONTEXT, INTERINTRA_ALLOWED_MASK, WEDGE_ALLOWED_MASK,
-};
-use crate::thread_task::{
-    rav1d_task_create_tile_sbrow, rav1d_task_frame_init, EntropyReferences, FRAME_ERROR, TILE_ERROR,
 };
 use crate::warpmv::{rav1d_find_affine_int, rav1d_get_shear_params, rav1d_set_affine_mv2d};
 
@@ -3364,9 +3364,7 @@ fn setup_tile(
         ts.lr_ref.get_mut()[p] = *lr;
     }
 
-    if c.tc.len() > 1 {
-        ts.progress.fill_with(|| AtomicI32::new(row_sb_start));
-    }
+    ts.progress.store(row_sb_start, Ordering::SeqCst);
 }
 
 fn read_restoration_info(
@@ -3546,10 +3544,6 @@ pub(crate) fn rav1d_decode_tile_sbrow(
         frame_hdr.frame_type.is_key_or_intra(),
         t.frame_thread.pass,
     );
-    // rav1g: there is no reconstruction pass. The scheduler still runs its task (thread_task.rs).
-    if t.frame_thread.pass == 2 {
-        return Ok(());
-    }
     if t.b.y == ts.tiling.row_start {
         let sink_tile = c.sink.tile_begin(
             f.sink_frame,
@@ -3564,7 +3558,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
         ts.sink_tile.store(sink_tile, Ordering::Relaxed);
     }
 
-    if c.tc.len() > 1 && frame_hdr.use_ref_frame_mvs != 0 {
+    if c.n_threads > 1 && frame_hdr.use_ref_frame_mvs != 0 {
         c.dsp.refmvs.load_tmvs.call(
             &f.rf,
             &f.mvs,
@@ -3700,7 +3694,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
 
     // rav1g: only a frame that goes into a reference slot is read by the projection of a later one.
     if f.seq_hdr().ref_frame_mvs != 0
-        && c.tc.len() > 1
+        && c.n_threads > 1
         && f.frame_hdr().frame_type.is_inter_or_switch()
         && f.frame_hdr().refresh_frame_flags != 0
     {
@@ -3788,7 +3782,7 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
 
     let a_sz = f.sb128w
         * frame_hdr.tiling.rows as c_int
-        * (1 + (c.fc.len() > 1 && c.tc.len() > 1) as c_int);
+        * (1 + (c.fc.len() > 1) as c_int);
     // TODO: Fallible allocation
     f.a.resize_with(a_sz as usize, Default::default);
 
@@ -3881,18 +3875,16 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
             &f.refpoc,
             &f.refrefpoc,
             &f.ref_mvs,
-            c.tc.len() as u32,
+            c.n_threads as u32,
             c.fc.len() as u32,
         )?;
     }
 
-    if c.fc.len() > 1 && frame_hdr.frame_type.is_inter_or_switch() {
-        f.entropy_refs = EntropyReferences::for_frame(
-            frame_hdr,
-            &f.rf,
-            f.prev_segmap.is_some(),
-        );
-    }
+    f.entropy_refs = if c.fc.len() > 1 && frame_hdr.frame_type.is_inter_or_switch() {
+        EntropyReferences::for_frame(frame_hdr, &f.rf, f.prev_segmap.is_some())
+    } else {
+        EntropyReferences::default()
+    };
 
     // setup dequant tables
     init_quant_tables(&seq_hdr, &frame_hdr, frame_hdr.quant.yac, &f.dq);
@@ -4031,7 +4023,7 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
         }
     }
 
-    if c.tc.len() > 1 {
+    if c.n_threads > 1 {
         for (n, ctx) in f.a[..sb128w * rows * (1 + uses_2pass as usize)]
             .iter_mut()
             .enumerate()
@@ -4052,12 +4044,11 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
 }
 
 fn rav1d_decode_frame_main(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dResult {
-    assert!(c.tc.len() == 1);
-
-    let Rav1dContextTaskType::Single(t) = &c.tc[0].task else {
-        panic!("Expected a single-threaded context");
-    };
-    let mut t = t.lock();
+    let mut t = c
+        .single
+        .as_ref()
+        .expect("Expected a single-threaded context")
+        .lock();
 
     let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
 
@@ -4127,9 +4118,6 @@ pub(crate) fn rav1d_decode_frame_exit(
     // We use a blocking lock here because we have rare contention with other
     // threads.
     let mut f = fc.data.write();
-    if f.sr_cur.p.data.is_some() {
-        task_thread.error.store(0, Ordering::Relaxed);
-    }
     // rav1g: the sink is told that the parse of the frame has ended.
     // A frame the sink could not take fails like a frame with damaged data.
     if mem::take(&mut f.sink_begun) {
@@ -4150,18 +4138,17 @@ pub(crate) fn rav1d_decode_frame_exit(
         }
         if !c.sink.frame_end(f.sink_frame, retval.is_ok()) && retval.is_ok() {
             retval = Err(Rav1dError::InvalidArgument);
-            task_thread.error.store(1, Ordering::SeqCst);
         }
     }
 
     if retval.is_ok() && c.fc.len() > 1 && c.strict_std_compliance {
         if f.refp.iter().any(|rf| {
             rf.p.frame_hdr.is_some()
-                && rf.progress.as_ref().unwrap()[1].load(Ordering::SeqCst) == FRAME_ERROR
+                && rf.progress.as_ref().unwrap().load(Ordering::SeqCst) == FRAME_ERROR
         }) {
             retval = Err(Rav1dError::InvalidArgument);
-            task_thread.error.store(1, Ordering::SeqCst);
-            f.sr_cur.progress.as_mut().unwrap()[1].store(FRAME_ERROR, Ordering::SeqCst);
+            let progress = f.sr_cur.progress.as_ref().unwrap();
+            progress.store(FRAME_ERROR, Ordering::SeqCst);
         }
     }
 
@@ -4174,7 +4161,11 @@ pub(crate) fn rav1d_decode_frame_exit(
         if frame_hdr.refresh_context != 0 {
             if let Some(progress) = f.out_cdf.progress() {
                 progress.store(
-                    if retval.is_ok() { 1 } else { TILE_ERROR as u32 },
+                    if retval.is_ok() {
+                        CDFS_SAVED
+                    } else {
+                        CDFS_FAILED
+                    },
                     Ordering::SeqCst,
                 );
             }
@@ -4196,7 +4187,7 @@ pub(crate) fn rav1d_decode_frame_exit(
 
 pub(crate) fn rav1d_decode_frame(c: &Rav1dContext, fc: &Rav1dFrameContext) -> Rav1dResult {
     assert!(c.fc.len() == 1);
-    // if.tc.len() > 1 (but n_fc == 1), we could run init/exit in the task
+    // With more than one thread (but n_fc == 1), we could run init/exit in the task
     // threads also. Not sure it makes a measurable difference.
     let mut res = rav1d_decode_frame_init(c, fc);
     {
@@ -4207,27 +4198,14 @@ pub(crate) fn rav1d_decode_frame(c: &Rav1dContext, fc: &Rav1dFrameContext) -> Ra
         }
         // wait until all threads have completed
         if res.is_ok() {
-            if c.tc.len() > 1 {
-                res = rav1d_task_create_tile_sbrow(fc, &f, 0, 1);
+            if c.n_threads > 1 {
                 drop(f); // release the frame data before waiting for the other threads
-                let mut task_thread_lock = (*fc.task_thread.ttd).lock.lock();
-                (*fc.task_thread.ttd).cond.notify_one();
-                if res.is_ok() {
-                    while (fc.task_thread.done[0].load(Ordering::SeqCst) == 0
-                        || fc.task_thread.task_counter.load(Ordering::SeqCst) > 0)
-                        // rav1g: a worker thread that ended with a panic finishes no frame.
-                        && !c.broken.load(Ordering::SeqCst)
-                    {
-                        fc.task_thread.cond.wait(&mut task_thread_lock);
-                    }
-                }
-                drop(task_thread_lock);
+                res = parse_tiles(c, fc);
                 if c.broken.load(Ordering::SeqCst) {
                     // The frame is left as it is: threads may still be in it. The context is good
                     // for `rav1d_close` only.
                     return Err(Rav1dError::InvalidArgument);
                 }
-                res = fc.task_thread.retval.try_lock().unwrap().err_or(());
             } else {
                 res = rav1d_decode_frame_main(c, &mut f);
                 let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
@@ -4279,7 +4257,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     // rav1g: when the frame asks for its frame context (`parse_stats.rs`).
     let submit = crate::parse_stats::now();
     let (fc, out) = if c.fc.len() > 1 {
-        let mut task_thread_lock = c.task_thread.lock.lock();
+        let mut queue = c.workers.lock();
         let next = state.frame_thread.next;
         state.frame_thread.next = (state.frame_thread.next + 1) % c.fc.len() as u32;
 
@@ -4289,48 +4267,28 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
             if c.broken.load(Ordering::SeqCst) {
                 return Err(Rav1dError::InvalidArgument);
             }
-            fc.task_thread.cond.wait(&mut task_thread_lock);
+            fc.task_thread.cond.wait(&mut queue);
         }
         fc.task_thread.stats.admitted(submit);
         let out_delayed = &mut state.frame_thread.out_delayed[next as usize];
-        if out_delayed.p.data.is_some() || fc.task_thread.error.load(Ordering::SeqCst) != 0 {
-            let first = c.task_thread.first.load(Ordering::SeqCst);
-            if first as usize + 1 < c.fc.len() {
-                c.task_thread.first.fetch_add(1, Ordering::SeqCst);
-            } else {
-                c.task_thread.first.store(0, Ordering::SeqCst);
-            }
-            let _ = c.task_thread.reset_task_cur.compare_exchange(
-                first,
-                u32::MAX,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            // `cur` is not actually mutated from multiple threads concurrently
-            let cur = c.task_thread.cur.get();
-            if cur != 0 && (cur as usize) < c.fc.len() {
-                c.task_thread.cur.update(|cur| cur - 1);
-            }
-        }
         let error = &mut *fc.task_thread.retval.try_lock().unwrap();
         if error.is_some() {
             state.cached_error = mem::take(&mut *error);
             state.cached_error_props = out_delayed.p.m.clone();
             let _ = mem::take(out_delayed);
         } else if out_delayed.p.data.is_some() {
-            let progress = out_delayed.progress.as_ref().unwrap()[1].load(Ordering::Relaxed);
+            let progress = out_delayed.progress.as_ref().unwrap().load(Ordering::Relaxed);
             if (out_delayed.visible || c.output_invisible_frames) && progress != FRAME_ERROR {
                 state.out = out_delayed.clone();
                 state.event_flags |= out_delayed.flags.into();
             }
             let _ = mem::take(out_delayed);
         }
-        // rav1g: upstream holds the lock of the scheduler to the end of this function. Here the
-        // function calls the sink, which sets the frame up and may wait for room that the frames in
-        // parse give back: their threads need the lock to go on. Nothing below needs it before the
-        // frame's first task is queued (the frame context has no task and no thread works on it),
-        // and it is taken again there.
-        drop(task_thread_lock);
+        // rav1g: upstream holds its scheduler's lock to the end of this function. Here the function
+        // calls the sink, which sets the frame up and may wait for room that the frames in parse give
+        // back: their threads need the lock of the queue to go on. Nothing below needs it before the
+        // frame is sent (no thread works on the frame context).
+        drop(queue);
         (fc, out_delayed)
     } else {
         c.fc[0].task_thread.stats.admitted(submit);
@@ -4351,7 +4309,6 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
         cached_error_props: &mut Rav1dDataProps,
         m: &Rav1dDataProps,
     ) {
-        fc.task_thread.error.store(1, Ordering::Relaxed);
         let _ = mem::take(&mut *fc.in_cdf.try_write().unwrap());
         if f.frame_hdr.as_ref().is_some_and(|h| h.refresh_context != 0) {
             let _ = mem::take(&mut f.out_cdf);
@@ -4554,14 +4511,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     f.b4_stride = (f.bw + 31 & !31) as ptrdiff_t;
     f.bitdepth_max = (1 << f.cur.p.bpc) - 1;
     f.bd_fn = Rav1dFrameContextBdFn::get(BPC::from_bitdepth_max(f.bitdepth_max));
-    fc.task_thread.error.store(0, Ordering::Relaxed);
-    let uses_2pass = (c.fc.len() > 1) as c_int;
-    let cols = frame_hdr.tiling.cols;
-    let rows = frame_hdr.tiling.rows;
-    fc.task_thread.task_counter.store(
-        cols as c_int * rows as c_int + f.sbh << uses_2pass,
-        Ordering::SeqCst,
-    );
+    fc.task_thread.failed.store(false, Ordering::Relaxed);
 
     // ref_mvs
     if frame_hdr.frame_type.is_inter_or_switch() || frame_hdr.allow_intrabc {
@@ -4677,7 +4627,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
                 content_light: state.content_light.as_deref(),
                 mastering_display: state.mastering_display.as_deref(),
             },
-            tile_tasks: c.tc.len() > 1,
+            tile_tasks: c.n_threads > 1,
             slots: array::from_fn(|i| {
                 let slot = &state.refs[i].p;
                 ParseSlot {
@@ -4687,7 +4637,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
                     width: slot.p.p.w.clamp(0, 0xffff) as u16,
                     height: slot.p.p.h.clamp(0, 0xffff) as u16,
                     failed: slot.progress.as_ref().is_some_and(|progress| {
-                        progress[1].load(Ordering::Relaxed) == FRAME_ERROR
+                        progress.load(Ordering::Relaxed) == FRAME_ERROR
                     }),
                 }
             }),
@@ -4736,6 +4686,11 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
 
     if c.fc.len() == 1 {
         let res = rav1d_decode_frame(c, &fc);
+        if c.broken.load(Ordering::SeqCst) {
+            // rav1g: a worker thread ended with a panic. The frame is left as it is, since other
+            // threads may still be in it: the context is good for `rav1d_close` only.
+            return res;
+        }
         if res.is_err() {
             let _ = mem::take(&mut state.out);
             for i in 0..8 {
@@ -4759,9 +4714,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
             return res;
         }
     } else {
-        // rav1g: see above; the queue of tasks is the scheduler's.
-        let _task_thread_lock = c.task_thread.lock.lock();
-        rav1d_task_frame_init(c, fc);
+        send_frame(c, fc);
     }
 
     Ok(())

@@ -53,8 +53,8 @@
 //!
 //! `-frametimes`, with `-time`: one line per frame of every run with the sink, `FRAMETIME run=<r> no=<n>`
 //! and the frame's times in milliseconds (rav1d's `parse_stats`): `admit` its wait for a frame context,
-//! `wall` from then to its end, `pre` up to its first task, `init` its `Init` and `InitCdf` tasks, `cdf` the
-//! wait between them for the CDFs it loads, `tile` its entropy tile tasks (summed over its tiles), `ref` the
+//! `wall` from then to its end, `pre` until a thread takes it up, `init` the two steps before its tiles, `cdf`
+//! the wait between them for the CDFs it loads, `tile` the parse of its tiles (summed over them), `ref` the
 //! time without a tile running after a tile waited for the rows of a reference, `idle` the rest of the time
 //! without a tile running. With one frame in parse a frame has `admit` and `wall` only.
 //!

@@ -36,7 +36,6 @@ use crate::levels::ObuMetaType;
 use crate::log::Rav1dLog as _;
 use crate::parse::{ParseColorCodes, ParseHdrMetadata, ParseLoss, ParseShowExisting, ParseSkip};
 use crate::picture::{rav1d_picture_copy_props, PictureFlags};
-use crate::thread_task::FRAME_ERROR;
 
 struct Debug {
     enabled: bool,

@@ -606,7 +606,8 @@ decoder is the decoder it was.
   every change and why; `upstream_diff.sh` holds the directory against a checkout of upstream and writes
   the diff. The changes take away, or hand what is read to the sink; none changes how a syntax element
   is read. The scheduler is upstream's: the reconstruction task of a tile returns at once, the filter
-  tasks do nothing, a picture is a handle without samples.
+  tasks do nothing, a picture is a handle without samples. (Since 2026-12-23 the threads have a queue of
+  rav1g's: [The queue of the one pass](#the-queue-of-the-one-pass-2026-12-23).)
 - `crates/rav1g-parse`: `record` (a block of rav1d as a mode info record), `sink` (the sink that writes
   records, grid, transform block records and coefficients into memory a host gives it, and counts the
   block lists with the host's `av1_mi_push_block` at the end of a tile), `digest` (what the parser reads
@@ -1115,7 +1116,7 @@ can time them against each other, all off unless asked for:
 | --- | --- | --- |
 | `stage` | `stage`, `_STAGE` | The sink collects the coefficients and the transform block records of a tile in memory of its own (32 KiB and 8 KiB a tile, so they stay in the first-level cache) and copies them to their buffers in runs: a run ends when the stage is full, when the buffer does not go on where the run ends (the tile's second share), and at the end of the tile. The parser then writes write-combined memory only through those copies: every word of a run, in order. A coefficient that is zero is then written as zero; without the switch it is left as the zero the buffer has. The bytes of the buffers are the same. |
 | `nolfmask` | `no_lf_masks`, `_NO_LF_MASKS` | rav1d leaves out the two calls of point 2 (`ParseSettings::lf_masks` off). |
-| `tilethread` | `tile_keeps_thread`, `_TILE_KEEPS_THREAD` | The progress of a superblock row is stored before `check_tile` is asked, so a tile whose next row waits for nothing goes on with it on its thread (`ParseSettings::tile_keeps_thread`). With one frame in parse no thread is woken for the row; the filter tasks, which do nothing, run when the tile is through. With more than one frame in parse (step 4) the signal stays upstream's, because other frames wait for rows. |
+| `tilethread` | `tile_keeps_thread`, `_TILE_KEEPS_THREAD` | The progress of a superblock row is stored before `check_tile` is asked, so a tile whose next row waits for nothing goes on with it on its thread (`ParseSettings::tile_keeps_thread`). With one frame in parse no thread is woken for the row; the filter tasks, which do nothing, run when the tile is through. With more than one frame in parse (step 4) the signal stays upstream's, because other frames wait for rows. (Since 2026-12-23 a tile stays on its thread with any number of frames: [The queue of the one pass](#the-queue-of-the-one-pass-2026-12-23).) |
 | `all` | | The three. |
 | `time` | `time_calls`, `_TIME_CALLS` | The calls of the sink are timed, see below. |
 
@@ -2050,7 +2051,7 @@ current frame" of the decoder any more:
 
 *The ordered queue.* The entries are a queue in the order the frames began. The parse of a frame ends
 on whichever thread parsed its last part, in any order; `frame_end` only marks the entry (rav1d calls
-it with the lock of its scheduler). A thread of the decoder, the submission thread, takes the entry
+it with the lock of its queue). A thread of the decoder, the submission thread, takes the entry
 at the head of the queue when it is marked, loads the frame's header, records the stages, submits the
 command list and hands the frame to the completion thread: the functions the decode thread calls with
 one frame in parse (`decode_frame_record`, `rav1g_decode_frame_submit`). A `show_existing_frame` is an
@@ -2135,7 +2136,7 @@ takes no frame context (upstream queues its picture behind the frame that had th
 stream like `d2`, which shows a hidden frame in every other temporal unit, would never have two
 frames in parse); `Parser::send` parses the data to its end without taking pictures; the panic of a
 thread; the operating point. `tilethread` with more than one frame in parse keeps upstream's signal,
-as the switch was written.
+as the switch was written (until 2026-12-23: [The queue of the one pass](#the-queue-of-the-one-pass-2026-12-23)).
 
 **Memory.** Device buffers of a decoder, MiB (`CONFIGURATION` lines; computed from the allocation
 code as before):
@@ -3882,3 +3883,86 @@ tokens is there anyway. An iterator over the scan instead of the length of what 
   which runs the other unit tests of the parser and the sink too; no job did before).
 - The digests of the 255 streams of the conformance set are those of the parser before, and
   `rav1g-parse-check` finds every record equal.
+
+### The queue of the one pass (2026-12-23)
+
+The worker threads of the parser take their work from a queue of rav1g's now
+(`third_party/rav1d/src/parse_tasks.rs`) and not from upstream's scheduler (`thread_task.rs`), which follows
+dav1d's.
+
+**What the scheduler cost.** It is made for two passes over a frame and the filters behind them: thirteen kinds
+of tasks, and every superblock row goes from one to the next. The parse is the first of these passes, and it
+went through all of it. Counted with a probe in the scheduler on the console, paced playback in the idle state,
+4 threads and 4 frames in parse, a frame:
+
+| Stream | Stretches of parse | Tasks that do nothing | Threads woken | Sleeps | Sleeping and waking | Looking for a task | All of the scheduler |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4K60 10-bit, 40 Mbit/s | 34 | 102 | 145 | 91 | 0.95 ms | 0.48 ms | 2.0 ms |
+| 4K50 10-bit, 46 Mbit/s | 34 | 102 | 139 | 70 | 0.75 ms | 0.43 ms | 1.7 ms |
+| 4K50 8-bit | 34 | 102 | 144 | 84 | 0.79 ms | 0.41 ms | 1.6 ms |
+| a 4K film, 24 frames a second, 8 tiles | 136 | 170 | 81 | 26 | 0.31 ms | 0.27 ms | 1.1 ms |
+| another one, 1 tile | 33 | 99 | 144 | 93 | 0.88 ms | 0.42 ms | 1.7 ms |
+| 4K25 10-bit, 8 tiles | 136 | 170 | 77 | 23 | 0.26 ms | 0.23 ms | 1.0 ms |
+
+Times are of the processor, not of the clock. A sleep with the wake that ends it costs a thread of the console
+10 to 13 us, and most of them were for nothing: after each superblock row of a tile a thread was woken, found
+no task it could start and went to sleep again.
+
+It is also fragile. Where the threads' walk through the frames stands is kept in several places that have to
+agree (`first`, `cur`, `reset_task_cur`, the `cur_prev` and the error mark of each frame), and when they do not,
+a frame that is ready is passed over and the parse stops for good. dav1d fixed two such cases, `2a0775ca` and
+`575af25`, and this copy took both over; the test below found that the second one was missing. The queue has no
+such state: what is ready is looked up when a thread asks.
+
+**The queue.** Three kinds of work are left: a frame is set up; it gets the CDFs it loads, and its tiles are set
+up; a tile is parsed. `PATCHES.md` ("The threads") says what is upstream's in it, which is all that decides when
+a row may be parsed (AV1 7.9, 7.20, 5.11.21), and the module how it works. Three rules save the time:
+
+- A tile stays on its thread until it is through or has to wait for the rows of a reference. A frame of one tile
+  is in the queue three times and not at each of its rows.
+- A thread is woken for a piece of work that is ready and that no thread is on its way to, and at no other time.
+  The rows of a frame go up without the lock; it is taken behind them only when a tile waits for rows.
+- A tile that has to wait waits for two superblock rows more than it needs. Two frames that go down side by side
+  would otherwise wait for each other at every row.
+
+It is sized for the console's processor: no thread and no buffer more than before, and fewer sleeps, which are
+what the idle state makes dear.
+
+**Result.** The first 150 frames of the 40 Mbit/s stream on a laptop, as fast as they go: how often a thread
+slept, and the same instructions (12.8 billion) to within 0.1 %.
+
+| Threads / frames in parse | Before | With the queue |
+| --- | --- | --- |
+| 4 / 4 | 4,143 | 2,078 to 2,383 |
+| 4 / 2 | 11,002 | 4,887 to 4,956 |
+| 4 / 1 | 11,394 | 5,135 to 5,200 |
+
+On the console, paced playback in the idle state with 10 output images, processor time in ms a decoded frame (the
+decoder: every thread of the test player but the one with its window):
+
+| Stream | Worker threads before | now | The decoder before | now |
+| --- | --- | --- | --- | --- |
+| 4K60 10-bit, 40 Mbit/s | 21.7 | 20.6 | 25.2 | 23.9 |
+| 4K50 10-bit, 46 Mbit/s | 22.4 | 20.8 | 25.9 | 24.1 |
+| 4K50 8-bit | 7.2 | 5.9 | 9.6 | 8.2 |
+| a 4K film, 24 frames a second, 8 tiles | 21.6 | 21.3 | 25.1 | 24.8 |
+| another one, 1 tile | 11.5 | 10.5 | 14.3 | 13.2 |
+| 4K25 10-bit, 8 tiles | 15.2 | 14.8 | 17.9 | 17.6 |
+
+No frame was late with either, and the checksums of the 17 streams of the console's list are right.
+
+**Checks.**
+
+- `parse_tasks/tests.rs`: the order of the work, what a frame and a tile wait for, how many threads are woken,
+  which of them a flush waits for, and the rows of a frame of several tiles.
+- `crates/rav1g-parse/tests/threads.rs`: 32 random streams, whose frames load each other's CDFs, project each
+  other's motion vectors and read each other's segment ids, in up to several tiles and with frames that the sink
+  fails in a tile or at their end, are parsed by one thread and in 14 other ways: 2 to 8 threads, 1 to 4 frames
+  in parse, with and without a tile that keeps its thread, some with a flush in the middle, and with threads that
+  are held up at random. Every frame has to have the same blocks, coefficients and records, and every call of the
+  sink has to come when `ParseSink` says, and on the thread it says. About 8,000 frames, of which some 400 wait for
+  the rows of a reference and some 800 for CDFs.
+- That test notices what it is for. It fails with a tile that does not wait for the rows of a reference, or only
+  for those of one tile of it, with a frame that does not wait for its CDFs, a frame that is sent without waking
+  a thread, a flush that does not wait for the threads, and a parser that is closed without the end of its
+  threads; and it hung with upstream's scheduler until `575af25` was in it.

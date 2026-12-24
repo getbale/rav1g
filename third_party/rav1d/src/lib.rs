@@ -134,6 +134,7 @@ mod obu;
 /// rav1g: the parse pass behind a sink.
 pub mod parse;
 pub mod parse_stats;
+mod parse_tasks;
 mod picture;
 mod pool;
 mod qm;
@@ -141,14 +142,13 @@ mod recon;
 mod refmvs;
 mod scan;
 mod tables;
-mod thread_task;
 mod warpmv;
 
 use std::ffi::{c_char, c_uint, c_void, CStr};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use std::{cmp, mem, ptr, slice, thread};
+use std::{cmp, mem, ptr, slice};
 
 use parking_lot::Mutex;
 use to_method::To as _;
@@ -175,16 +175,14 @@ use crate::include::dav1d::dav1d::{
 use crate::include::dav1d::headers::{Dav1dSequenceHeader, Rav1dFilmGrainData};
 use crate::include::dav1d::picture::{Dav1dPicture, Rav1dPicture};
 use crate::internal::{
-    Rav1dContext, Rav1dContextFrameThread, Rav1dContextTaskThread,
-    Rav1dContextTaskType, Rav1dFrameContext, Rav1dState, Rav1dTaskContext,
-    Rav1dTaskContextTaskThread, TaskThreadData,
+    Rav1dContext, Rav1dContextFrameThread, Rav1dFrameContext, Rav1dState, Rav1dTaskContext,
 };
 use crate::iter::wrapping_iter;
 use crate::log::{Rav1dLog as _, Rav1dLogger};
 use crate::obu::{rav1d_parse_obus, rav1d_parse_sequence_header};
+use crate::parse_tasks::Workers;
 use crate::picture::{rav1d_picture_alloc_copy, PictureFlags};
 use crate::send_sync_non_null::SendSyncNonNull;
-use crate::thread_task::{rav1d_worker_task, FRAME_ERROR};
 
 #[cold]
 fn init_internal() {
@@ -278,19 +276,10 @@ pub(crate) fn rav1d_open(
 
     let NumThreads { n_tc, n_fc } = get_num_threads(s);
 
-    let ttd = TaskThreadData {
-        cur: (n_fc as u32).into(),
-        reset_task_cur: AtomicU32::new(u32::MAX),
-        ..Default::default()
-    };
-    // TODO fallible allocation
-    let task_thread = Arc::new(ttd);
-
     let fc = (0..n_fc)
         .map(|i| {
             let mut fc = Rav1dFrameContext::default(i.into());
             fc.task_thread.finished = AtomicBool::new(true);
-            fc.task_thread.ttd = Arc::clone(&task_thread);
             let f = fc.data.get_mut();
             f.lf.last_sharpness = u8::MAX;
             fc
@@ -310,29 +299,6 @@ pub(crate) fn rav1d_open(
         ..Default::default()
     });
 
-    let tc = (0..n_tc)
-        .map(|n| {
-            let task_thread = Arc::clone(&task_thread);
-            let thread_data = Arc::new(Rav1dTaskContextTaskThread::new(task_thread));
-            let thread_data_copy = Arc::clone(&thread_data);
-            let task = if n_tc > 1 {
-                let handle = thread::Builder::new()
-                    // Don't set stack size like `dav1d` does.
-                    // See <https://github.com/memorysafety/rav1d/issues/889>.
-                    .name(format!("rav1d-worker-{n}"))
-                    .spawn(|| rav1d_worker_task(thread_data_copy))
-                    .unwrap();
-                Rav1dContextTaskType::Worker(handle)
-            } else {
-                Rav1dContextTaskType::Single(Mutex::new(Box::new(Rav1dTaskContext::new(
-                    thread_data_copy,
-                ))))
-            };
-            Rav1dContextTaskThread { task, thread_data }
-        })
-        // TODO fallible allocation
-        .collect();
-
     let c = Rav1dContext {
         allocator: s.allocator.clone(),
         logger: s.logger.clone(),
@@ -345,9 +311,10 @@ pub(crate) fn rav1d_open(
         inloop_filters: s.inloop_filters,
         decode_frame_type: s.decode_frame_type,
         fc,
-        task_thread,
+        n_threads: n_tc.into(),
+        workers: Workers::new(n_fc.into()),
+        single: (n_tc == 1).then(|| Mutex::new(Box::new(Rav1dTaskContext::new()))),
         state,
-        tc,
         sink,
         parse_lf_masks: parse.lf_masks,
         parse_tile_keeps_thread: parse.tile_keeps_thread,
@@ -369,12 +336,8 @@ pub(crate) fn rav1d_open(
     }
     let c = c;
 
-    for tc in c.tc.iter() {
-        if let Rav1dContextTaskType::Worker(handle) = &tc.task {
-            // Unpark each thread once we set its `thread_data.c`.
-            *tc.thread_data.c.lock() = Some(Arc::clone(&c));
-            handle.thread().unpark();
-        }
+    if c.n_threads > 1 {
+        Workers::start(&c)?;
     }
 
     Ok(c)
@@ -392,37 +355,15 @@ pub(crate) fn rav1d_flush(c: &Rav1dContext) {
     state.frame_flags = old_state.frame_flags;
     state.event_flags = old_state.event_flags;
 
-    if c.fc.len() == 1 && c.tc.len() == 1 {
+    if c.n_threads == 1 {
         return;
     }
     c.flush.store(true, Ordering::SeqCst);
-    if c.tc.len() > 1 {
-        let mut task_thread_lock = c.task_thread.lock.lock();
-        for tc in c.tc.iter() {
-            while !tc.flushed() {
-                tc.thread_data.cond.wait(&mut task_thread_lock);
-            }
-        }
-        for fc in c.fc.iter() {
-            fc.task_thread.tasks.clear();
-        }
-        c.task_thread.first.store(0, Ordering::SeqCst);
-        c.task_thread.cur.set(c.fc.len() as u32);
-        c.task_thread
-            .reset_task_cur
-            .store(u32::MAX, Ordering::SeqCst);
-        c.task_thread.cond_signaled.store(0, Ordering::SeqCst);
-    }
+    c.workers.drop_frames();
     if c.fc.len() > 1 {
         for fc in wrapping_iter(c.fc.iter(), state.frame_thread.next as usize) {
             let _ = rav1d_decode_frame_exit(c, fc, Err(Rav1dError::Other));
             *fc.task_thread.retval.try_lock().unwrap() = None;
-            // rav1g: dav1d 575af25. A thread that takes a task up while the parser is flushed sets
-            // the error of its frame. `rav1d_submit_frame` moves `first` on for a frame context with
-            // an error, and here that is one of before the flush: the frames behind it would be
-            // looked at in a wrong order, and one that waits for an older one could be passed over
-            // for good.
-            fc.task_thread.error.store(0, Ordering::SeqCst);
             let out_delayed = &mut state.frame_thread.out_delayed[fc.index];
             if out_delayed.p.frame_hdr.is_some() {
                 let _ = mem::take(out_delayed);
@@ -436,19 +377,5 @@ pub(crate) fn rav1d_flush(c: &Rav1dContext) {
 #[cold]
 pub(crate) fn rav1d_close(c: &Rav1dContext) {
     rav1d_flush(c);
-    c.tell_worker_threads_to_die();
-}
-
-impl Rav1dContext {
-    fn tell_worker_threads_to_die(&self) {
-        if self.tc.is_empty() {
-            return;
-        }
-        let ttd = &*self.task_thread;
-        let _task_thread_lock = ttd.lock.lock();
-        for tc in self.tc.iter() {
-            tc.thread_data.die.set(true);
-        }
-        ttd.cond.notify_all();
-    }
+    c.workers.stop();
 }

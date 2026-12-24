@@ -560,15 +560,7 @@ fn parse(stream: &Stream, way: Way) -> (Vec<(usize, Vec<u64>)>, usize) {
     errors += send(&stream.units);
     parser.wait();
     drop(parser);
-    // The threads end soon after the parser, which does not wait for them.
-    let mut shared = sink;
-    let sink = loop {
-        match Arc::try_unwrap(shared) {
-            Ok(sink) => break sink,
-            Err(still) => shared = still,
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
+    let sink = Arc::into_inner(sink).expect("the threads end with the parser");
     let frames = sink.frames.into_inner().unwrap();
     for frame in &frames {
         let end = *frame.end.get().expect("every frame has ended");
