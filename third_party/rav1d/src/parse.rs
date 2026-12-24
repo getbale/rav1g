@@ -24,7 +24,7 @@ use crate::internal::Rav1dContext;
 use crate::levels::{Av1Block, BlockSize, TxfmSize, TxfmType};
 use crate::log::Rav1dLogger;
 use crate::obu::{rav1d_end_data, rav1d_parse_obus};
-use crate::thread_task::rav1d_context_broken;
+use crate::parse_tasks::rav1d_context_broken;
 use crate::{rav1d_close, rav1d_flush, rav1d_open};
 pub use crate::error::Rav1dError;
 
@@ -86,8 +86,8 @@ pub struct ParseFrame<'a> {
     /// The HDR metadata of the frame.
     pub hdr: ParseHdrMetadata<'a>,
     /// The tiles of the frame are parsed by the worker threads (more than one thread): each tile's
-    /// [`ParseSink::tile_finish`] comes behind its [`ParseSink::tile_end`], and a worker without a task
-    /// asks the sink for work ([`ParseSink::idle_work`]).
+    /// [`ParseSink::tile_finish`] comes behind its [`ParseSink::tile_end`], and a worker with nothing to
+    /// parse asks the sink for work ([`ParseSink::idle_work`]).
     pub tile_tasks: bool,
     /// The eight reference slots as the parser has them before this frame (for a report of a frame
     /// that fails: RefValid, the frame of each slot).
@@ -450,8 +450,11 @@ pub struct ParseLrUnit {
 /// With more than one frame in parse ([`ParseSettings::frames`]) the frames begin in decode order on
 /// the thread that sends the data, and a frame ends on whichever thread parsed its last part, in any
 /// order: a frame may end before one that began before it, and the calls of the tiles of several
-/// frames come side by side. `frame_end` is then called with the lock of the parser's scheduler
-/// held: it should hand the frame on and return.
+/// frames come side by side. `frame_end` is then called with the lock of the parser's queue held, which
+/// each of its threads needs for the next piece of work: it should hand the frame on and return.
+///
+/// With one frame in parse a frame begins and ends on the thread that sends the data, whatever the number
+/// of threads that parse its tiles, and without that lock.
 pub trait ParseSink: Send + Sync {
     /// A sequence header was read (the thread that sends the data), before the parser takes it. `new`:
     /// it is the first one or differs from the one before, and the parser forgets its references.
@@ -494,8 +497,8 @@ pub trait ParseSink: Send + Sync {
         0
     }
 
-    /// A superblock row of a tile was parsed, with everything the sink was called for; `start` is what
-    /// [`Self::ticks`] returned before it.
+    /// Superblock rows of a tile were parsed, one behind the other on one thread, with everything the sink
+    /// was called for; `start` is what [`Self::ticks`] returned before the first.
     fn tile_time(&self, _frame: usize, _start: i64) {}
 
     /// The parse of a frame starts (the thread that sends the data, frames in decode order). The
@@ -532,19 +535,19 @@ pub trait ParseSink: Send + Sync {
     /// tile, after its `tile_end` (if the tile got that far) and after the frame's CDFs were saved from
     /// it (AV1 7.20) and made available to the frames that load them. Comes for every tile of the frame
     /// before the frame's `frame_end`, also for a tile whose parse failed or did not begin, without the
-    /// lock of the scheduler. Not for the tiles of a frame that [`Parser::flush`] drops before they are
+    /// lock of the queue. Not for the tiles of a frame that [`Parser::flush`] drops before they are
     /// through: that frame's `frame_end` comes without it.
     fn tile_finish(&self, _frame: usize, _tile: usize) {}
 
-    /// Whether the sink has work for a worker thread that has no task of the parser
-    /// ([`Self::idle_work`]). Asked often: it should be one load.
+    /// Whether the sink has work for a worker thread that has nothing to parse ([`Self::idle_work`]).
+    /// Asked often: it should be one load.
     fn idle_work_pending(&self) -> bool {
         false
     }
 
-    /// A worker thread has no task of the parser: the sink may give it a piece of its own work, and
-    /// returns whether it did. Without the lock of the scheduler; a piece should be short, since the
-    /// thread looks for tasks again behind it.
+    /// A worker thread has nothing to parse: the sink may give it a piece of its own work, and returns
+    /// whether it did. Without the lock of the queue; a piece should be short, since the thread looks for
+    /// a tile again behind it.
     fn idle_work(&self) -> bool {
         false
     }
@@ -558,13 +561,12 @@ pub trait ParseSink: Send + Sync {
 
     /// The parse of the frame has ended with an error: the first check that failed, and where. Comes
     /// right before the frame's `frame_end` with `ok` false, on the same thread (with the lock of the
-    /// scheduler held when more than one frame is in parse). Not for a frame whose parse was good and
-    /// that the sink failed itself at its `frame_end`.
+    /// queue held when more than one frame is in parse). Not for a frame whose parse was good and that the
+    /// sink failed itself at its `frame_end`.
     fn frame_failed(&self, _frame: usize, _failure: &ParseFailure) {}
 
     /// The parser is broken ([`Parser::broken`]): a frame in parse never ends, and nothing in the sink may
-    /// go on waiting for one, on any thread. On the thread the panic ended, with the lock of the scheduler
-    /// held.
+    /// go on waiting for one, on any thread. On the thread the panic ended, with the lock of the queue held.
     fn broken(&self) {}
 
     /// A line of the parser's own log (upstream's `logger`: "Error parsing frame header", ...),
@@ -589,9 +591,8 @@ pub struct ParseSettings {
     /// upstream does. Nothing of the parse reads them and no sink is given them: `false` leaves them out.
     pub lf_masks: bool,
     /// A tile whose next superblock row waits for nothing goes on with it on the thread it is on.
-    /// `false` is upstream: after every superblock row the tile goes back to the task queue, and the
-    /// thread that takes it next may be another one. With one frame in parse nothing waits for the
-    /// progress of a tile row by row, so the other threads are not woken for it either.
+    /// `false`: after every superblock row the tile goes back into the queue, as upstream has it, and the
+    /// thread that takes it next may be another one.
     pub tile_keeps_thread: bool,
 }
 
@@ -687,9 +688,9 @@ impl Parser {
             return;
         }
         for fc in self.c.fc.iter() {
-            let mut task_thread_lock = self.c.task_thread.lock.lock();
+            let mut queue = self.c.workers.lock();
             while !fc.task_thread.finished.load(Ordering::SeqCst) && !self.broken() {
-                fc.task_thread.cond.wait(&mut task_thread_lock);
+                fc.task_thread.cond.wait(&mut queue);
             }
         }
     }
@@ -716,14 +717,14 @@ impl Parser {
     /// threads ([`Self::broken`]). The frame the call had begun never ends, and [`Self::wait`] would wait
     /// for it.
     pub fn set_broken(&self) {
-        rav1d_context_broken(&self.c, &self.c.task_thread.lock.lock());
+        rav1d_context_broken(&self.c, &self.c.workers.lock());
     }
 
     /// Forgets the state of the stream for a seek or any other break in the data (AV1 7.5, 7.6: the
     /// decode goes on at a random access point). Between two calls of [`Self::send`].
     ///
     /// The frames in parse are dropped where they are, as upstream's `rav1d_flush` drops them: the worker
-    /// threads stop at their next superblock or task and park, and every frame that has begun ends at the
+    /// threads stop at their next superblock and wait, and every frame that has begun ends at the
     /// sink with `frame_end(.., false)`, on this thread, without the `tile_finish` of the tiles it had not
     /// parsed through ([`ParseSink::frame_end`]). Nothing waits for the parse of a dropped frame; a sink
     /// call of a worker that waits for room the frames in parse hold has to return when the sink is told

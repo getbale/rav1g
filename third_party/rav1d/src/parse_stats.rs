@@ -1,19 +1,20 @@
 //! rav1g: the times of each frame of the frame-parallel parse, for `rav1g-parse-check -time -frametimes`.
 //! Off unless [`set_enabled`] switched them on: each hook is then one relaxed load of a flag, and the
-//! parse is upstream's either way (nothing here decides anything).
+//! parse is the same either way (nothing here decides anything).
 //!
 //! A frame's times, from its frame context (`Rav1dFrameContextTaskThread::stats`):
 //!
 //! - admission: `rav1d_submit_frame` waits for the frame context the frame is given (they are taken in
 //!   turn, so with two frames in parse a frame waits for the frame two before it to end);
 //! - wall: from the context being free to the frame's end (`rav1d_decode_frame_exit`);
-//! - init: the `Init` and `InitCdf` tasks; before them the frame waits for a worker (`pre`);
-//! - CDF wait: from the end of `Init` to the start of `InitCdf`, which waits for the CDFs the frame loads
+//! - init: the two steps before its tiles (`parse_tasks::Step`); before them the frame waits for a worker
+//!   (`pre`);
+//! - CDF wait: the time between the two steps, in which the frame waits for the CDFs it loads
 //!   (`load_cdfs( ref_frame_idx[ primary_ref_frame ] )` of the uncompressed header, AV1 5.9.2: what the
 //!   frame they come from saved at its end, 7.20);
-//! - tile work: the time of the frame's entropy tile tasks, summed over its tiles;
-//! - reference-row wait: time in which none of the frame's tiles ran after `check_tile` held one of them
-//!   back for the rows of a reference it reads; the rest of the time without a tile running is `idle`.
+//! - tile work: the time in which its tiles are parsed, summed over the tiles;
+//! - reference-row wait: time in which none of the frame's tiles ran after one of them had to wait for
+//!   the rows of a reference it reads; the rest of the time without a tile running is `idle`.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -89,10 +90,10 @@ pub(crate) struct FrameStats {
     tile_ns: AtomicU64,
     ref_wait_ns: AtomicU64,
     idle_ns: AtomicU64,
-    /// Tile tasks of the frame that run now, and since when none has run.
+    /// The tiles of the frame that threads are in now, and since when no thread has been in one.
     active: AtomicI32,
     idle_since: AtomicU64,
-    /// `check_tile` held a tile back for the rows of a reference since the last tile of the frame ran.
+    /// A tile had to wait for the rows of a reference since the last tile of the frame ran.
     blocked: AtomicBool,
 }
 
@@ -123,7 +124,7 @@ impl FrameStats {
         self.blocked.store(false, Ordering::Relaxed);
     }
 
-    /// The `Init` task starts: the time since the frame was admitted is `pre`.
+    /// A thread starts to set the frame up: the time since the frame was admitted is `pre`.
     pub(crate) fn init_start(&self) -> u64 {
         let now = now();
         if now != 0 {
@@ -143,7 +144,7 @@ impl FrameStats {
         }
     }
 
-    /// The `InitCdf` task starts: the time since `Init` ended is the CDF wait.
+    /// The frame has the CDFs it loads: the time since it was set up is the CDF wait.
     pub(crate) fn cdf_start(&self) -> u64 {
         let now = now();
         let end = self.init_end.load(Ordering::Relaxed);
@@ -162,8 +163,8 @@ impl FrameStats {
         }
     }
 
-    /// A tile task of the frame starts: the time without a tile since the last one, as a reference-row
-    /// wait or as idle.
+    /// A thread goes on with a tile of the frame: the time without a tile since the last one, as a
+    /// reference-row wait or as idle.
     pub(crate) fn tile_start(&self) -> u64 {
         let now = now();
         if now == 0 {
@@ -194,7 +195,7 @@ impl FrameStats {
         }
     }
 
-    /// `check_tile` holds a tile of the frame back for the rows of a reference.
+    /// A tile of the frame has to wait for the rows of a reference.
     #[inline]
     pub(crate) fn blocked_by_refs(&self) {
         if enabled() {

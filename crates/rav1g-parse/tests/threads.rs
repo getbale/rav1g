@@ -13,15 +13,16 @@
 //! another frame saves (AV1 7.20), project the motion vectors of other frames (7.9) and read their segment
 //! ids (5.11.21), and frames of several tiles. The data of the tiles is random, too: it decodes to blocks of
 //! every kind. One thread parses a stream, then several do, with one and with several frames in parse, while
-//! some of them are held up now and then, and in some streams the sink fails a frame, with which the frames
-//! fail that refer to it. What the sink is handed has to be the same every time, and its calls have to come as
-//! [`ParseSink`] says.
+//! some of them are held up now and then, and in some streams the sink fails a frame, in a tile or at its end,
+//! with which the frames fail that refer to it. What the sink is handed has to be the same every time, and its
+//! calls have to come as [`ParseSink`] says.
 
 use std::array;
 use std::cell::UnsafeCell;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
-use std::thread;
+use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use rav1d::include::dav1d::headers::Rav1dFrameHeader;
@@ -65,8 +66,9 @@ struct Reference {
 struct Stream {
     /// The temporal units.
     units: Vec<Vec<u8>>,
-    /// By the number of a frame: the sink fails it when its parse has ended.
-    fails: Vec<bool>,
+    /// By the number of a frame: the sink fails it. It has no room for the coefficients of a transform block in
+    /// this row or below it (in units of 4 samples), and a frame without such a block fails at its end.
+    fails: Vec<Option<i32>>,
     /// By the number of a frame: [`Reference::stands`].
     stands: Vec<bool>,
 }
@@ -81,7 +83,7 @@ struct Writer<'a> {
     /// The order hints go up and down around this one.
     order: u32,
     slots: [Reference; 8],
-    fails: Vec<bool>,
+    fails: Vec<Option<i32>>,
     stands: Vec<bool>,
 }
 
@@ -125,8 +127,8 @@ impl Writer<'_> {
         b.end()
     }
 
-    /// The payload of a frame OBU. `fails`: the sink fails the frame.
-    fn frame(&mut self, fails: bool) -> Vec<u8> {
+    /// The payload of a frame OBU. `fails`: [`Stream::fails`].
+    fn frame(&mut self, fails: Option<i32>) -> Vec<u8> {
         let mut b = Bits::default();
         let first = self.fails.is_empty();
         let kind = match self.random.below(16) {
@@ -222,7 +224,7 @@ impl Writer<'_> {
             // is_global of the seven references
             b.put(0u8, 7);
         }
-        let stands = !fails && (!inter || refs.iter().all(|&slot| self.slots[slot].stands));
+        let stands = fails.is_none() && (!inter || refs.iter().all(|&slot| self.slots[slot].stands));
         self.fails.push(fails);
         self.stands.push(stands);
         for (slot, reference) in self.slots.iter_mut().enumerate() {
@@ -329,7 +331,9 @@ fn random_stream(random: &mut Random) -> Stream {
             push_obu(&mut out, SEQUENCE_HEADER, 0, &writer.sequence_header(), 0);
         }
         for _ in 0..1 + writer.random.below(2) {
-            let fails = some_fail && writer.random.one_in(8);
+            // Half of the rows are below the frame.
+            let row = writer.random.below(u64::from(height) / 2) as i32;
+            let fails = (some_fail && writer.random.one_in(8)).then_some(row);
             push_obu(&mut out, FRAME, 0, &writer.frame(fails), 0);
         }
         units.push(out);
@@ -378,7 +382,9 @@ impl Frame {
 struct TestSink {
     frames: RwLock<Vec<Arc<Frame>>>,
     /// [`Stream::fails`].
-    fails: Vec<bool>,
+    fails: Vec<Option<i32>>,
+    /// With one frame in parse: the thread that sends the data, on which every frame ends.
+    frames_end_on: Option<ThreadId>,
     /// Threads are held up at random, and there is work for those that have none (`ParseSink::idle_work`).
     /// 0: neither.
     seed: u64,
@@ -391,6 +397,13 @@ struct TestSink {
 impl TestSink {
     fn frame(&self, frame: usize) -> Arc<Frame> {
         self.frames.read().unwrap()[frame].clone()
+    }
+
+    /// A frame that ends, on the thread it has to end on.
+    fn ending(&self, frame: usize) -> Arc<Frame> {
+        let here = thread::current().id();
+        assert!(self.frames_end_on.is_none_or(|thread| thread == here), "a frame ends on the thread of the call");
+        self.frame(frame)
     }
 }
 
@@ -433,7 +446,11 @@ impl ParseSink for TestSink {
 
     fn txb(&self, frame: usize, tile: usize, txb: &ParseTxb) -> *mut i32 {
         thread_local!(static COEFFICIENTS: UnsafeCell<[i32; 1024]> = const { UnsafeCell::new([0; 1024]) });
-        self.frame(frame).tile(tile).add([txb.x4 as u64, txb.y4 as u64, txb.plane.into(), txb.eob.into()]);
+        let frame = self.frame(frame);
+        if self.fails[frame.number].is_some_and(|row| txb.y4 >= row) {
+            return ptr::null_mut();
+        }
+        frame.tile(tile).add([txb.x4 as u64, txb.y4 as u64, txb.plane.into(), txb.eob.into()]);
         COEFFICIENTS.with(|coefficients| coefficients.get().cast())
     }
 
@@ -488,16 +505,16 @@ impl ParseSink for TestSink {
     }
 
     fn frame_failed(&self, frame: usize, failure: &ParseFailure) {
-        self.frame(frame).failure.set(*failure).expect("a frame fails once");
+        self.ending(frame).failure.set(*failure).expect("a frame fails once");
     }
 
     fn frame_end(&self, frame: usize, ok: bool) -> bool {
-        let frame = self.frame(frame);
+        let frame = self.ending(frame);
         for tile in &frame.tiles {
             let tile = tile.try_lock().expect("no thread is in a tile of a frame that ends");
             assert!(!ok || tile.ended && tile.finished == frame.tile_tasks, "a frame ends behind its tiles");
         }
-        let stands = ok && !self.fails[frame.number];
+        let stands = ok && self.fails[frame.number].is_none();
         frame.end.set(stands).expect("a frame ends once");
         stands
     }
@@ -518,7 +535,8 @@ struct Way {
 /// The sums of the tiles of the frames that stand, with the numbers of the frames, and how much work of the
 /// sink threads without any did.
 fn parse(stream: &Stream, way: Way) -> (Vec<(usize, Vec<u64>)>, usize) {
-    let sink = Arc::new(TestSink { fails: stream.fails.clone(), seed: way.seed, ..Default::default() });
+    let frames_end_on = (way.frames == 1).then(|| thread::current().id());
+    let sink = Arc::new(TestSink { fails: stream.fails.clone(), frames_end_on, seed: way.seed, ..Default::default() });
     let settings = ParseSettings {
         threads: way.threads,
         frames: way.frames,
@@ -542,21 +560,13 @@ fn parse(stream: &Stream, way: Way) -> (Vec<(usize, Vec<u64>)>, usize) {
     errors += send(&stream.units);
     parser.wait();
     drop(parser);
-    // The threads end soon after the parser, which does not wait for them.
-    let mut shared = sink;
-    let sink = loop {
-        match Arc::try_unwrap(shared) {
-            Ok(sink) => break sink,
-            Err(still) => shared = still,
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
+    let sink = Arc::into_inner(sink).expect("the threads end with the parser");
     let frames = sink.frames.into_inner().unwrap();
     for frame in &frames {
         let end = *frame.end.get().expect("every frame has ended");
         assert!(end || !stream.stands[frame.number], "frame {}: {:?}", frame.number, frame.failure);
     }
-    assert!(errors == 0 || stream.fails.contains(&true), "no call fails when no frame does");
+    assert!(errors == 0 || stream.fails.iter().any(Option::is_some), "no call fails when no frame does");
     // The sink takes what is parsed of a frame that refers to a failed one for what it is, as the host does:
     // the parse of it can have ended before that of the other.
     let sums = |frame: &Arc<Frame>| (frame.number, frame.tiles.iter().map(|tile| tile.lock().unwrap().sum).collect());
