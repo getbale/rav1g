@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -548,7 +548,7 @@
+             drop(f);
+             let mut queue = c.workers.lock();
+             let work = &mut queue.frames[fc.index];
+-            work.unfinished -= 1;
++            work.unfinished -= usize::from(!fc.task_thread.failed.load(Ordering::SeqCst));
+             if work.unfinished == 0 {
+                 if c.fc.len() > 1 {
+                     end_frame(c, fc, &queue, tiles_result(fc));

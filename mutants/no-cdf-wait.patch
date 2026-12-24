@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -137,7 +137,7 @@
+             Self::SetUp => true,
+             Self::LoadCdfs(cdfs) => cdfs
+                 .progress()
+-                .is_none_or(|saved| saved.load(Ordering::SeqCst) != 0),
++                .is_none_or(|saved| saved.load(Ordering::SeqCst) != 5),
+         }
+     }
+ }

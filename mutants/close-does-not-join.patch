@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -261,7 +261,7 @@
+         drop(queue);
+         for thread in mem::take(&mut *self.threads.lock()) {
+             // Its panic, if it had one, was caught ([`run_worker`]).
+-            let _ = thread.join();
++            drop(thread);
+         }
+     }
+ 

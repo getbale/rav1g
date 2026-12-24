@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -550,7 +550,7 @@
+             let work = &mut queue.frames[fc.index];
+             work.unfinished -= 1;
+             if work.unfinished == 0 {
+-                if c.fc.len() > 1 {
++                if c.fc.len() > 0 {
+                     end_frame(c, fc, &queue, tiles_result(fc));
+                 } else {
+                     // The thread in `parse_tiles` ends it.

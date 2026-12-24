@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -633,7 +633,7 @@
+         refs &= refs - 1;
+         let progress = f.refp[n].progress.as_ref().unwrap();
+         let parsed = progress.load(Ordering::SeqCst);
+-        if parsed == FRAME_ERROR {
++        if parsed == FRAME_ERROR + 1 && parsed == 0 {
+             f.parse_failure.record(ParseError::Reference(n as u8), None);
+             return Err(());
+         }

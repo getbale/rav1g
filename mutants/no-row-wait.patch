@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -638,7 +638,7 @@
+             return Err(());
+         }
+         let luma_rows = |sb_rows: c_int| (sb_rows << (f.sb_shift + 2)) as u32;
+-        if f.entropy_refs.wait & (1 << n) != 0 && parsed < luma_rows(sby + 1) && missing.is_none() {
++        if f.entropy_refs.wait & (1 << n) != 0 && parsed < luma_rows(sby + 1) && missing.is_some() {
+             missing = Some(Rows {
+                 progress: Arc::clone(progress),
+                 rows: luma_rows(sby + 1 + ROWS_AHEAD),
