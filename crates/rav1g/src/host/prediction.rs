@@ -914,6 +914,11 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             } else {
                 &raw const (*lib).shader_intra_pred
             };
+            let intra_filter: *const ComputeShader = if td.is_hbd != 0 {
+                &raw const (*lib).shader_intra_filter_hbd
+            } else {
+                &raw const (*lib).shader_intra_filter
+            };
 
             (*data).flags[0] = c_int::from((*cm).seq_params.enable_intra_edge_filter);
             (*data).flags[1] = 0;
@@ -983,6 +988,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 // transform block (64x64 down to 4x4 by area) and each kind of prediction.
                 let offsets = block_map.add((InterCountsAll + ReconstructBlockSizes) as usize);
                 commands.set_pipeline(pipeline(intra_pred));
+                let mut bound_pred = true;
                 // Intra step timing (step_time.rs): a timestamp in front of the first step of a timed frame.
                 let frame_type = (*cm).current_frame.frame_type as c_int;
                 super::step_time::begin(
@@ -1003,6 +1009,27 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         td.intra_stats[0] += 1;
                         groups += count as c_int;
                     };
+                    // The filter intra blocks, a thread group each. They take the longest of all, so they begin first.
+                    let filtered = list_range(offsets, base + IntraFilterList as usize);
+                    if filtered.1 > 0 {
+                        if bound_pred {
+                            commands.set_pipeline(pipeline(intra_filter));
+                            bound_pred = false;
+                        }
+                        let mut filter_dispatch = IntraDispatch::new();
+                        let (mut first, mut count) = (filtered.0 as u32, filtered.1 as u32);
+                        while count != 0 {
+                            let added = filter_dispatch.add(first, count, 6);
+                            if added == 0 {
+                                run(&mut filter_dispatch);
+                            }
+                            first += added;
+                            count -= added;
+                        }
+                        if filter_dispatch.groups() != 0 {
+                            run(&mut filter_dispatch);
+                        }
+                    }
                     let mut dispatch = IntraDispatch::new();
                     let mut add = |(mut first, mut count): (c_int, c_int), threads_log2: u32| {
                         while count != 0 {
@@ -1014,16 +1041,19 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             count -= added as c_int;
                         }
                     };
-                    // The filter intra blocks, a thread group each. They take the longest of all, so they begin first.
-                    let filtered = list_range(offsets, base + IntraFilterList as usize);
-                    add(filtered, 6);
                     for (size, blocks) in sizes.iter_mut().enumerate() {
                         for kind in 0..IntraKinds {
                             let list = IntraSizeLists + size as c_int * IntraKinds + kind;
                             let list = list_range(offsets, base + list as usize);
-                            *blocks += list.1;
-                            // Threads of 4x1 samples: 1024 of them in a 64x64 block down to 4 in a 4x4.
-                            add(list, 10 - size as u32);
+                            if list.1 > 0 {
+                                if !bound_pred {
+                                    commands.set_pipeline(pipeline(intra_pred));
+                                    bound_pred = true;
+                                }
+                                *blocks += list.1;
+                                // Threads of 4x1 samples: 1024 of them in a 64x64 block down to 4 in a 4x4.
+                                add(list, 10 - size as u32);
+                            }
                         }
                     }
                     if dispatch.groups() != 0 {

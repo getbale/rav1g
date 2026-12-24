@@ -210,6 +210,7 @@ static const char *run_shader(const Geometry &g, const Frame &f, std::vector<uin
                               Coverage *cov) {
   const StepLists lists = make_step_lists(g, f);
   const ShaderApi *api = g.hbd ? &intra_pred_hbd_api : &intra_pred_api;
+  const ShaderApi *filter_api = g.hbd ? &intra_filter_hbd_api : &intra_filter_api;
   ShaderBuffers buffers = {};
   buffers.pred_blocks = (const uint8_t *)lists.records.data();
   buffers.pred_blocks_size = lists.records.size() * 4;
@@ -221,6 +222,8 @@ static const char *run_shader(const Geometry &g, const Frame &f, std::vector<uin
   buffers.frame_size = pool->size();
   api->bind(&buffers);
   api->set_common(&f.consts);
+  filter_api->bind(&buffers);
+  filter_api->set_common(&f.consts);
 
   static std::vector<uint32_t> tags[2];
   for (std::vector<uint32_t> &tag : tags) tag.assign(g.pool_size / 4 + 1, 0);
@@ -235,23 +238,33 @@ static const char *run_shader(const Geometry &g, const Frame &f, std::vector<uin
   for (int step = 0; step < lists.steps; ++step) {
     const uint32_t *counts = &lists.counts[(size_t)step * ListCount];
     Dispatch dispatch;
+    const ShaderApi *step_api = api;
     const auto run = [&] {
       dispatch.finish();
-      run_dispatch(g, api, dispatch, lists.records, &garbage);
+      run_dispatch(g, step_api, dispatch, lists.records, &garbage);
       cov->dispatches++;
       cov->groups += dispatch.groups;
       dispatch = Dispatch();
     };
     for (int list = 0; list < ListCount; ++list) {
       if (!counts[list]) continue;
-      const int at = list - SizeLists;  // by size and kind; a filter intra block has a thread group of any size
-      const int threads_log2 = list == FilterList ? 6 : 10 - at / SizedKinds;
+      if (list == FilterList) {
+        step_api = filter_api;
+        dispatch.add(first, counts[list], 6);
+        run();
+        step_api = api;
+        first += counts[list];
+        cov->kinds[KindFilter] += counts[list];
+        continue;
+      }
+      const int at = list - SizeLists;  // by size and kind
+      const int threads_log2 = 10 - at / SizedKinds;
       if (!dispatch.add(first, counts[list], threads_log2)) {
         run();
         dispatch.add(first, counts[list], threads_log2);
       }
       first += counts[list];
-      cov->kinds[list == FilterList ? KindFilter : at % SizedKinds] += counts[list];
+      cov->kinds[at % SizedKinds] += counts[list];
     }
     if (dispatch.lists) run();
     g_tracker.unit++;  // the UAV barrier

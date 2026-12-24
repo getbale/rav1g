@@ -35,7 +35,7 @@ to_cpp() {
     -e 's/: *register\([a-z0-9]+\)//g' \
     -e 's/^cbuffer +[A-Za-z_0-9]+ *\{/namespace {/' \
     -e 's/void main\(/void shader_main(/' \
-    -e 's/#include "(intra_pred_hbd|intra_record|int24)\.(hlsl|h)"/#include "\1.gen.h"/' \
+    -e 's/#include "(intra_pred_hbd|intra_filter_hbd|intra_record|int24)\.(hlsl|h)"/#include "\1.gen.h"/' \
     -e 's/\bout (int2|uint) ([a-z]+)(\[[0-9]\])/\1 \2\3/' \
     -e 's/\bout (int2|uint) ([a-z]+)/\1 \&\2/' \
     -e 's/\.(xy|zw|wwww)\b([^(])/.\1()\2/g' \
@@ -43,6 +43,8 @@ to_cpp() {
 }
 to_cpp "$shaders/intra_pred.hlsl" > "$work/intra_pred.gen.h"
 to_cpp "$shaders/intra_pred_hbd.hlsl" > "$work/intra_pred_hbd.gen.h"
+to_cpp "$shaders/intra_filter.hlsl" > "$work/intra_filter.gen.h"
+to_cpp "$shaders/intra_filter_hbd.hlsl" > "$work/intra_filter_hbd.gen.h"
 to_cpp "$shaders/intra_record.h" > "$work/intra_record.gen.h"
 cp "$here/../common/int24_checked.h" "$work/int24.gen.h"
 # All group memory has to be the kind that is watched (testing/common/group_sched.h).
@@ -94,13 +96,21 @@ build_shader() {
   # shellcheck disable=SC2086
   g++ $flags -I "$1" -DSHADER_FILE='"intra_pred.gen.h"' -DSHADER_NS=ns_8bit -DSHADER_API=intra_pred_api \
     -c -o "$1/intra_pred.o" "$here/shader_tu.cpp" &
-  first=$!
+  p1=$!
   # shellcheck disable=SC2086
   g++ $flags -I "$1" -DSHADER_FILE='"intra_pred_hbd.gen.h"' -DSHADER_NS=ns_10bit -DSHADER_API=intra_pred_hbd_api \
-    -DSHADER_RECORD -c -o "$1/intra_pred_hbd.o" "$here/shader_tu.cpp"
-  wait "$first"
-  # (Without both objects there is nothing to link, also where a caller's || has turned set -e off.)
-  g++ -o "$1/intra_check" "$1/intra_pred.o" "$1/intra_pred_hbd.o" "$work/main.o"
+    -DSHADER_RECORD -c -o "$1/intra_pred_hbd.o" "$here/shader_tu.cpp" &
+  p2=$!
+  # shellcheck disable=SC2086
+  g++ $flags -I "$1" -DSHADER_FILE='"intra_filter.gen.h"' -DSHADER_NS=ns_filter_8bit -DSHADER_API=intra_filter_api \
+    -DSHADER_NO_WEDGE -c -o "$1/intra_filter.o" "$here/shader_tu.cpp" &
+  p3=$!
+  # shellcheck disable=SC2086
+  g++ $flags -I "$1" -DSHADER_FILE='"intra_filter_hbd.gen.h"' -DSHADER_NS=ns_filter_10bit -DSHADER_API=intra_filter_hbd_api \
+    -DSHADER_NO_WEDGE -c -o "$1/intra_filter_hbd.o" "$here/shader_tu.cpp"
+  wait "$p1" "$p2" "$p3"
+  # (Without all objects there is nothing to link, also where a caller's || has turned set -e off.)
+  g++ -o "$1/intra_check" "$1/intra_pred.o" "$1/intra_pred_hbd.o" "$1/intra_filter.o" "$1/intra_filter_hbd.o" "$work/main.o"
 }
 
 # shellcheck disable=SC2086
@@ -135,17 +145,17 @@ intra_pred_hbd@s/6 \* corner + 8) >> 4/6 * corner + 7) >> 4/@corner filter round
 intra_pred_hbd@s/const bool ends = [^;]*;/const bool ends = false;/@edge filter behind the last pair@MISMATCH
 intra_pred_hbd@s/on_above >= begin ? on_above : on_left, end)/on_above >= begin ? on_above : on_left, 0x7fffffff)/@samples behind the end of an edge@MISMATCH
 intra_pred_hbd@s/on_above >= begin ?/on_above > begin ?/@corner between the two edges@MISMATCH
-intra_pred_hbd@s/(sum >> 4, 0, PIXEL_MAX)/((sum - 1) >> 4, 0, PIXEL_MAX)/@filter intra rounding@MISMATCH
-intra_pred_hbd@s/diagonal >= column ? at + (lane \& 7) : FILTER_WORDS + lane/at + (lane \& 7)/@filter intra columns that have not begun@MISMATCH
-intra_pred_hbd@s/^    corner = left1;/    corner = left0;/@corner of the next filter intra unit@MISMATCH
+intra_filter_hbd@s/(sum >> 4, 0, PIXEL_MAX)/((sum - 1) >> 4, 0, PIXEL_MAX)/@filter intra rounding@MISMATCH
+intra_filter_hbd@s/diagonal >= column ? at + (lane \& 7) : FILTER_WORDS + lane/at + (lane \& 7)/@filter intra columns that have not begun@MISMATCH
+intra_filter_hbd@s/^    corner = left1;/    corner = left0;/@corner of the next filter intra unit@MISMATCH
 intra_pred_hbd@/^uint4 predict_dc/,/^}/{0,/WithGroupSync/s/GroupMemoryBarrierWithGroupSync();/;/}@first group sync of a mean@race in the group memory
 intra_pred_hbd@/InterlockedAdd(gs_words\[sum\], /,/^}/s/GroupMemoryBarrierWithGroupSync();/;/@second group sync of a mean@race in the group memory
 intra_pred_hbd@/gs_words\[lane \* 2 + 1\] = 0;/,/InterlockedAdd/s/GroupMemoryBarrierWithGroupSync();/;/@first group sync of chroma from luma@race in the group memory
 intra_pred_hbd@/InterlockedAdd(gs_words\[sums + 1\]/,/^}/s/GroupMemoryBarrierWithGroupSync();/;/@second group sync of chroma from luma@race in the group memory
 intra_pred_hbd@/gs_words\[slot\] = pair/,/const uint shift = /s/GroupMemoryBarrierWithGroupSync();/;/@group sync before the edge filter@race in the group memory
 intra_pred_hbd@/gs_words\[edge + 1\] = pixel_pair.y;/,/const int origin_above/s/GroupMemoryBarrierWithGroupSync();/;/@group sync behind the edge filter@race in the group memory
-intra_pred_hbd@s/^    GroupMemoryBarrierWithGroupSync();$/    ;/@group sync of a filter intra diagonal@race in the group memory
-intra_pred_hbd@/at += FILTER_ROW;/,/quads > n \* THREADS/s/GroupMemoryBarrierWithGroupSync();/;/@group sync behind the last filter intra diagonal@race in the group memory
+intra_filter_hbd@s/^    GroupMemoryBarrierWithGroupSync();$/    ;/@group sync of a filter intra diagonal@race in the group memory
+intra_filter_hbd@/at += FILTER_ROW;/,/quads > n \* THREADS/s/GroupMemoryBarrierWithGroupSync();/;/@group sync behind the last filter intra diagonal@race in the group memory
 intra_record@s/min(left, uses_above ? height : width + height)/left/@samples below the block between 90 and 180 degrees@another thread group of the same step
 intra_record@s/!left || (!uses_left \&\& above)/!left/@left column of an angle that does not use it@another thread group of the same step
 intra_record@s/width + height >= 6/width + height >= 8/@size from which the corner is filtered@MISMATCH

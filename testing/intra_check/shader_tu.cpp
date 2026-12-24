@@ -17,8 +17,10 @@ static void bind(const ShaderBuffers *b) {
   pred_blocks.size = b->pred_blocks_size;
   residuals.ptr = b->residuals;
   residuals.size = b->residuals_size;
+#ifndef SHADER_NO_WEDGE
   wedge_mask.ptr = b->wedge;
   wedge_mask.size = b->wedge_size;
+#endif
   dst_frame.ptr = b->frame;
   dst_frame.size = b->frame_size;
 }

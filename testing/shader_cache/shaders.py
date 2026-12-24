@@ -52,6 +52,7 @@ UNOPTIMIZED = []
 REQUIRED_BYTECODE = [
     'cdef_filter_v3', 'cdef_filter_v3_sp_tex',
     'intra_pred', 'intra_pred_hbd',
+    'intra_filter', 'intra_filter_hbd',
     'cdef_lists', 'cdef_lists_v2',
     'gen_lf_blocks_vert', 'gen_lf_blocks_hor',
     'loopfilter_vert', 'loopfilter_hor',

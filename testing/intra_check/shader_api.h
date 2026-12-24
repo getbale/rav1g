@@ -38,6 +38,8 @@ struct ShaderApi {
 
 extern const ShaderApi intra_pred_api;
 extern const ShaderApi intra_pred_hbd_api;
+extern const ShaderApi intra_filter_api;
+extern const ShaderApi intra_filter_hbd_api;
 
 /* intra_record.h: the record of a block, from what gen_pred_blocks.hlsl has of it. */
 struct RecordInput {

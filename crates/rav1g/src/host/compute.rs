@@ -311,9 +311,9 @@ const LAYOUTS: usize =
 const _: () = {
     assert!(offset_of!(compute_shader_lib, shader_idct) == 0);
     assert!(SHADERS * size_of::<ComputeShader>() == offset_of!(compute_shader_lib, sig_idct));
-    // 20 transform pipelines, 32 shared shaders and 20 per bit depth: one slot per pipeline of
+    // 20 transform pipelines, 34 shared shaders and 20 per bit depth: one slot per pipeline of
     // `create_tasks` (the test `every_pipeline_names_its_shader_once`).
-    assert!(SHADERS == 20 + 32 + 2 * 20);
+    assert!(SHADERS == 20 + 34 + 2 * 20);
     assert!(LAYOUTS == 21);
     assert!(offset_of!(ShaderLib, lib) == 0);
 };
@@ -577,6 +577,8 @@ unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Resul
             ("inter_warp_hbd", &layouts.inter_pred, &raw mut (*lib).shaders_hbd.inter_warp),
             ("intra_pred", &layouts.intra_pred, &raw mut (*lib).shader_intra_pred),
             ("intra_pred_hbd", &layouts.intra_pred, &raw mut (*lib).shader_intra_pred_hbd),
+            ("intra_filter", &layouts.intra_pred, &raw mut (*lib).shader_intra_filter),
+            ("intra_filter_hbd", &layouts.intra_pred, &raw mut (*lib).shader_intra_filter_hbd),
             ("inter_ext_borders_hbd", &layouts.common0110, &raw mut (*lib).shaders_hbd.inter_ext_borders),
             ("reconstruct_block_hbd", &layouts.intra_pred, &raw mut (*lib).shaders_hbd.reconstruct_block),
             ("loopfilter_vert_hbd", &layouts.lf, &raw mut (*lib).shaders_hbd.loopfilter_v),
@@ -1103,7 +1105,7 @@ mod tests {
         let names = listed_names();
         let count = |class: u32| names.iter().filter(|name| class_of(name) == class).count();
         assert_eq!(count(class::CORE), 38);
-        assert_eq!((count(class::DEPTH_8), count(class::DEPTH_10)), (15, 15));
+        assert_eq!((count(class::DEPTH_8), count(class::DEPTH_10)), (16, 16));
         assert_eq!((count(class::SCALED_8), count(class::SCALED_10)), (8, 8));
         assert_eq!((count(class::FILM_GRAIN), count(class::SUPERRES)), (3, 2));
         assert_eq!((count(class::DISPLAY_PQ), count(class::DISPLAY_SDR), count(class::DISPLAY_HLG)), (1, 1, 1));
@@ -1162,18 +1164,18 @@ mod tests {
             assert_eq!(SLOWEST_FIRST.iter().filter(|&&name| name == slow).count(), 1, "{slow} is listed once");
         }
         let kinds =
-            [(class::CORE, 38), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 18), (class::DEPTH_8, 15)];
+            [(class::CORE, 38), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 19), (class::DEPTH_8, 16)];
         assert_eq!(check_order(&compile_order(class::CORE), &kinds), 18);
     }
 
     #[test]
     fn the_kinds_the_application_names_are_compiled_first() {
         let first = class::CORE | class::DEPTH_8;
-        let kinds = [(first, 53), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 18)];
+        let kinds = [(first, 54), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 19)];
         assert_eq!(check_order(&compile_order(first), &kinds), 18);
         let first = class::CORE | class::DEPTH_10 | class::DISPLAY_PQ;
         let others = class::DISPLAY_SDR | class::DISPLAY_HLG;
-        let kinds = [(first, 54), (others, 2), (class::FILM_GRAIN, 3), (class::DEPTH_8, 15)];
+        let kinds = [(first, 55), (others, 2), (class::FILM_GRAIN, 3), (class::DEPTH_8, 16)];
         assert_eq!(check_order(&compile_order(first), &kinds), 18);
         assert_eq!(compile_order(first)[0], "display_pass", "the slowest state of all is named");
     }

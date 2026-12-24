@@ -64,6 +64,8 @@ inter_scale_warp_compound_hbd
 inter_warp_hbd
 intra_pred
 intra_pred_hbd
+intra_filter
+intra_filter_hbd
 inter_ext_borders_hbd
 reconstruct_block_hbd
 loopfilter_vert_hbd
