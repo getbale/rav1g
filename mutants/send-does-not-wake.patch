@@ -1,0 +1,10 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -357,7 +357,6 @@
+     let mut queue = c.workers.lock();
+     queue.last = fc.index;
+     queue.frames[fc.index].step = Some(Step::SetUp);
+-    c.workers.wake(&mut queue, 0);
+ }
+ 
+ /// One frame in parse, which is set up: the threads parse its tiles, and the call returns when they

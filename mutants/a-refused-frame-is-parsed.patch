@@ -1,0 +1,56 @@
+diff --git a/third_party/rav1d/src/decode.rs b/third_party/rav1d/src/decode.rs
+index 61d5bc1..43836c8 100644
+--- a/third_party/rav1d/src/decode.rs
++++ b/third_party/rav1d/src/decode.rs
+@@ -44,7 +44,7 @@ use crate::parse::{
+     ParseSlot, ParseSuperblock, ParseTile,
+ };
+ use crate::parse_tasks::{
+-    parse_tiles, send_frame, EntropyReferences, CDFS_FAILED, CDFS_SAVED, FRAME_ERROR, FRAME_PARSED,
++    parse_tiles, send_frame, EntropyReferences, CDFS_FAILED, CDFS_SAVED, FRAME_ERROR,
+ };
+ use crate::internal::{
+     Bxy, Rav1dContext, Rav1dFrameContext, Rav1dFrameContextBdFn, Rav1dFrameData, Rav1dState,
+@@ -3910,19 +3910,10 @@ pub(crate) fn rav1d_decode_frame_exit(
+                 && rf.progress.as_ref().unwrap().load(Ordering::SeqCst) == FRAME_ERROR
+         }) {
+             retval = Err(Rav1dError::InvalidArgument);
++            let progress = f.sr_cur.progress.as_ref().unwrap();
++            progress.store(FRAME_ERROR, Ordering::SeqCst);
+         }
+     }
+-    // rav1g: how the frame has ended, for those that refer to it.
+-    if let Some(progress) = &f.sr_cur.progress {
+-        progress.store(
+-            if retval.is_ok() {
+-                FRAME_PARSED
+-            } else {
+-                FRAME_ERROR
+-            },
+-            Ordering::SeqCst,
+-        );
+-    }
+ 
+     let _ = mem::take(&mut f.refp);
+     let _ = mem::take(&mut f.ref_mvs);
+diff --git a/third_party/rav1d/src/parse_tasks.rs b/third_party/rav1d/src/parse_tasks.rs
+index 442775e..6a69654 100644
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -746,6 +746,16 @@ fn fail_frame(c: &Rav1dContext, fc: &Rav1dFrameContext, f: &Rav1dFrameData) {
+ /// of the queue, which its thread goes on with: it takes and wakes the threads for what waited for
+ /// this frame.
+ fn end_frame(c: &Rav1dContext, fc: &Rav1dFrameContext, _queue: &Queue, res: Rav1dResult) {
++    if let Some(progress) = &fc.data.try_read().unwrap().sr_cur.progress {
++        progress.store(
++            if res.is_ok() {
++                FRAME_PARSED
++            } else {
++                FRAME_ERROR
++            },
++            Ordering::SeqCst,
++        );
++    }
+     let _ = rav1d_decode_frame_exit(c, fc, res);
+     fc.task_thread.cond.notify_all();
+ }

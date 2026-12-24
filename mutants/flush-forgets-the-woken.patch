@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -270,7 +270,7 @@
+     pub(crate) fn drop_frames(&self) {
+         let threads = self.threads.lock().len();
+         let mut queue = self.queue.lock();
+-        while queue.free() + queue.ended < threads {
++        while queue.waiting + queue.ended < threads {
+             self.all_wait.wait(&mut queue);
+         }
+         queue.frames.fill_with(FrameWork::default);

@@ -1,0 +1,11 @@
+--- a/third_party/rav1d/src/parse_tasks.rs
++++ b/third_party/rav1d/src/parse_tasks.rs
+@@ -667,7 +667,7 @@
+         &tiling.row_start_sb[1..=tiling.rows as usize],
+         tiling.cols as usize,
+         rows_before,
+-        |tile| f.ts[tile].progress.load(Ordering::SeqCst),
++        |_| tile.sby,
+     );
+     let rows = if rows >= f.sbh {
+         FRAME_PARSED
