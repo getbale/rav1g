@@ -140,6 +140,7 @@ mod pool;
 mod qm;
 mod recon;
 mod refmvs;
+mod refmvs_find;
 mod scan;
 mod tables;
 mod warpmv;
