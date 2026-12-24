@@ -64,8 +64,8 @@ struct Reference {
 }
 
 struct Stream {
-    /// The temporal units.
-    units: Vec<Vec<u8>>,
+    /// What is sent for each frame: its OBU and those in front of it.
+    frames: Vec<Vec<u8>>,
     /// By the number of a frame: the sink fails it. It has no room for the coefficients of a transform block in
     /// this row or below it (in units of 4 samples), and a frame without such a block fails at its end.
     fails: Vec<Option<i32>>,
@@ -323,22 +323,20 @@ fn random_stream(random: &mut Random) -> Stream {
     let some_fail = random.one_in(3);
     let slots = Default::default();
     let mut writer = Writer { random, width, height, sb_size, order: 0, slots, fails: Vec::new(), stands: Vec::new() };
-    let mut units = Vec::new();
-    for unit in 0..8 + writer.random.below(6) {
+    let mut frames = Vec::new();
+    for number in 0..12 + writer.random.below(9) {
         let mut out = Vec::new();
         push_obu(&mut out, TEMPORAL_DELIMITER, 0, &[], 0);
-        if unit == 0 {
+        if number == 0 {
             push_obu(&mut out, SEQUENCE_HEADER, 0, &writer.sequence_header(), 0);
         }
-        for _ in 0..1 + writer.random.below(2) {
-            // Half of the rows are below the frame.
-            let row = writer.random.below(u64::from(height) / 2) as i32;
-            let fails = (some_fail && writer.random.one_in(8)).then_some(row);
-            push_obu(&mut out, FRAME, 0, &writer.frame(fails), 0);
-        }
-        units.push(out);
+        // Half of the rows are below the frame.
+        let row = writer.random.below(u64::from(height) / 2) as i32;
+        let fails = (some_fail && writer.random.one_in(8)).then_some(row);
+        push_obu(&mut out, FRAME, 0, &writer.frame(fails), 0);
+        frames.push(out);
     }
-    Stream { units, fails: writer.fails, stands: writer.stands }
+    Stream { frames, fails: writer.fails, stands: writer.stands }
 }
 
 /// What the parser has handed over for a tile, summed up (FNV-1a over 64-bit words), and which of its calls
@@ -528,7 +526,9 @@ struct Way {
     tile_keeps_thread: bool,
     /// [`TestSink::seed`].
     seed: u64,
-    /// The parser is flushed behind this many units, and starts again with the first.
+    /// A frame is sent when the one before it has ended. Without it two are sent with each call.
+    one_by_one: bool,
+    /// The parser is flushed behind this many frames, and starts again with the first.
     flush_behind: Option<usize>,
 }
 
@@ -545,11 +545,20 @@ fn parse(stream: &Stream, way: Way) -> (Vec<(usize, Vec<u64>)>, usize) {
         ..Default::default()
     };
     let parser = Parser::new(&settings, sink.clone()).unwrap();
-    // Returns the calls that say that a frame has failed.
-    let send = |units: &[Vec<u8>]| units.iter().filter(|unit| parser.send(unit).is_err()).count();
-    let mut errors = 0;
-    if let Some(units_before) = way.flush_behind {
-        errors += send(&stream.units[..units_before]);
+    // Returns whether a call said that a frame has failed.
+    let send = |frames: &[Vec<u8>]| {
+        let mut failed = false;
+        for call in frames.chunks(if way.one_by_one { 1 } else { 2 }) {
+            failed |= parser.send(&call.concat()).is_err();
+            if way.one_by_one {
+                parser.wait();
+            }
+        }
+        failed
+    };
+    let mut failed = false;
+    if let Some(frames_before) = way.flush_behind {
+        failed |= send(&stream.frames[..frames_before]);
         parser.flush();
         sink.flushed.store(true, Ordering::SeqCst);
         let dropped = std::mem::take(&mut *sink.frames.write().unwrap());
@@ -557,18 +566,19 @@ fn parse(stream: &Stream, way: Way) -> (Vec<(usize, Vec<u64>)>, usize) {
         sink.idle_work.store(0, Ordering::SeqCst);
         sink.flushed.store(false, Ordering::SeqCst);
     }
-    errors += send(&stream.units);
+    failed |= send(&stream.frames);
     parser.wait();
     drop(parser);
     let sink = Arc::into_inner(sink).expect("the threads end with the parser");
     let frames = sink.frames.into_inner().unwrap();
     for frame in &frames {
-        let end = *frame.end.get().expect("every frame has ended");
-        assert!(end || !stream.stands[frame.number], "frame {}: {:?}", frame.number, frame.failure);
+        let (end, stands) = (*frame.end.get().expect("every frame has ended"), stream.stands[frame.number]);
+        // The parse of a frame that refers to a failed one can have ended before that of the other. The sink takes
+        // it for what it is then, as the host does.
+        let right = if way.one_by_one { end == stands } else { end || !stands };
+        assert!(right, "frame {} has ended with {end}: {:?}", frame.number, frame.failure);
     }
-    assert!(errors == 0 || stream.fails.iter().any(Option::is_some), "no call fails when no frame does");
-    // The sink takes what is parsed of a frame that refers to a failed one for what it is, as the host does:
-    // the parse of it can have ended before that of the other.
+    assert!(!failed || stream.fails.iter().any(Option::is_some), "no call fails when no frame does");
     let sums = |frame: &Arc<Frame>| (frame.number, frame.tiles.iter().map(|tile| tile.lock().unwrap().sum).collect());
     let stand = frames.iter().filter(|frame| frame.end.get() == Some(&true) && stream.stands[frame.number]);
     (stand.map(sums).collect(), sink.idle_work_done.into_inner())
@@ -585,17 +595,24 @@ fn a_stream_is_read_the_same_by_every_number_of_threads() {
                 let mut random = Random(0x2545_f491_4f6c_dd1d * part);
                 for number in 0..8 {
                     let stream = random_stream(&mut random);
-                    let one_thread =
-                        Way { threads: 1, frames: 1, tile_keeps_thread: true, seed: 0, flush_behind: None };
+                    let one_thread = Way {
+                        threads: 1,
+                        frames: 1,
+                        tile_keeps_thread: true,
+                        seed: 0,
+                        one_by_one: true,
+                        flush_behind: None,
+                    };
                     let (expected, _) = parse(&stream, one_thread);
                     let stand = (0..stream.stands.len()).filter(|&number| stream.stands[number]);
                     assert!(stand.eq(expected.iter().map(|frame| frame.0)), "part {part}, stream {number}");
                     for (threads, frames) in [(2, 1), (4, 1), (2, 2), (4, 2), (3, 3), (4, 4), (8, 4)] {
                         for tile_keeps_thread in [true, false] {
-                            let units = stream.units.len() as u64;
-                            let flush_behind = random.one_in(3).then(|| random.below(units) as usize);
+                            let sent = stream.frames.len() as u64;
+                            let flush_behind = random.one_in(3).then(|| random.below(sent) as usize);
                             let seed = random.below(1 << 40) + 1;
-                            let way = Way { threads, frames, tile_keeps_thread, seed, flush_behind };
+                            let one_by_one = random.one_in(4);
+                            let way = Way { threads, frames, tile_keeps_thread, seed, one_by_one, flush_behind };
                             let what = format!("part {part}, stream {number}, {way:?}");
                             let (sums, done) = unless_it_hangs(&what, || parse(&stream, way));
                             idle_work_done.fetch_add(done, Ordering::Relaxed);

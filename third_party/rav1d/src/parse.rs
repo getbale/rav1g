@@ -138,7 +138,7 @@ pub struct ParseSlot {
     /// The slot has a frame (a picture handle of the parser).
     pub picture: bool,
     /// The frame of the slot: its order hint, its size (the upscaled width and the height) and, with
-    /// more than one frame in parse, whether its parse has failed (its rows carry the error mark).
+    /// more than one frame in parse, whether it has failed (its rows carry the error mark).
     pub order_hint: u8,
     pub width: u16,
     pub height: u16,

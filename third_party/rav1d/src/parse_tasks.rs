@@ -746,16 +746,6 @@ fn fail_frame(c: &Rav1dContext, fc: &Rav1dFrameContext, f: &Rav1dFrameData) {
 /// of the queue, which its thread goes on with: it takes and wakes the threads for what waited for
 /// this frame.
 fn end_frame(c: &Rav1dContext, fc: &Rav1dFrameContext, _queue: &Queue, res: Rav1dResult) {
-    if let Some(progress) = &fc.data.try_read().unwrap().sr_cur.progress {
-        progress.store(
-            if res.is_ok() {
-                FRAME_PARSED
-            } else {
-                FRAME_ERROR
-            },
-            Ordering::SeqCst,
-        );
-    }
     let _ = rav1d_decode_frame_exit(c, fc, res);
     fc.task_thread.cond.notify_all();
 }
