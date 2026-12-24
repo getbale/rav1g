@@ -60,8 +60,9 @@ api-ms-win-core-console-l1-1-0.dll
 api-ms-win-core-libraryloader-l1-2-1.dll
 api-ms-win-core-string-l1-1-0.dll
 api-ms-win-core-string-obsolete-l1-1-0.dll
-# The standard library of Rust writes the message of a panic to the standard error handle with these
-# two, whatever else the program does (std::sys::pal::windows::handle, synchronous_write). ntdll.dll is
-# in every process; whether the console's app container lets a program import from it by name is what
-# the console test of the packages answers. Nothing else of ntdll.dll is allowed.
-ntdll.dll: NtWriteFile, RtlNtStatusToDosError
+# The standard library of Rust writes the message of a panic to the standard error handle with these,
+# whatever else the program does (std::sys::pal::windows::handle, synchronous_write; Rust 1.100 added
+# NtQueryVolumeInformationFile alongside NtWriteFile and RtlNtStatusToDosError). ntdll.dll is in every
+# process; whether the console's app container lets a program import from it by name is what the console
+# test of the packages answers. Nothing else of ntdll.dll is allowed.
+ntdll.dll: NtQueryVolumeInformationFile, NtWriteFile, RtlNtStatusToDosError
