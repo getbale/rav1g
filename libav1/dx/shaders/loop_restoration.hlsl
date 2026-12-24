@@ -164,7 +164,7 @@ int wiener_filter(uint lx, uint ly, int unit_id, int bit_depth) {
   return Round2(s, InterRound1);
 }
 
-#ifdef __spirv__
+#ifdef RAV1G_WGSL
 #define LR_SPIRV_WIENER
 #include "loop_restoration_spirv.h"
 #undef LR_SPIRV_WIENER
@@ -337,7 +337,7 @@ int sgr_filter(uint lx, uint ly, uint id, int4 rType, int bit_depth) {
   return Round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
 }
 
-#ifdef __spirv__
+#ifdef RAV1G_WGSL
 #define LR_SPIRV_SGR
 #include "loop_restoration_spirv.h"
 #undef LR_SPIRV_SGR
@@ -459,7 +459,7 @@ int restore_chroma_plane(int pid, bool do_rst, int gx, int gy, int lx, int ly, u
   const int bit_depth = pl[pid].bit_depth;
   const int sample_max = (1 << bit_depth) - 1;
 #ifdef LR_WIENER_ONLY
-#ifndef __spirv__
+#ifndef RAV1G_WGSL
   (void)id;
 #endif
   const int filtered = wiener_filter(lx, ly, unitId, bit_depth);
@@ -566,7 +566,7 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
 #endif
   }
 
-#ifdef __spirv__
+#ifdef RAV1G_WGSL
 #define LR_SPIRV_MAIN
 #include "loop_restoration_spirv.h"
 #undef LR_SPIRV_MAIN
@@ -652,7 +652,7 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
   GroupMemoryBarrierWithGroupSync();
 
 #ifdef LR_WIENER_ONLY
-#ifndef __spirv__
+#ifndef RAV1G_WGSL
   (void)id;
 #endif
   const int filtered = wiener_filter(lx, ly, unitId, bit_depth);

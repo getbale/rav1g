@@ -165,7 +165,7 @@ cbuffer GenBlockData : register(b0) {
   // The last entry of blocks_index_base a load may read, as cb_mi_grid_last for mi_grid: the iteration of an intra
   // block in blocks_indexes says where to load, and a thread that has no such block reads another word there.
   uint cb_block_map_last;
-#ifndef __spirv__
+#ifndef RAV1G_WGSL
   uint2 cb_reserved0;
 #else
   uint cb_reserved0;
@@ -193,7 +193,7 @@ cbuffer GenBlockData : register(b0) {
   int4 cb_angle_steps[8 * 7];
   struct {
     WarpedMotionParams params;
-#ifndef __spirv__
+#ifndef RAV1G_WGSL
     // WGSL rounds WarpedMotionParams (align 16, 44 bytes) up to 48 bytes already; an outer pad
     // field would land at offset 48 and inflate the array stride to 64 bytes instead of 48.
     int pad;

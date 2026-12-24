@@ -27,6 +27,7 @@ SHADERS = os.path.join(REPO, 'libav1', 'dx', 'shaders')
 #   s0.. (samplers)        -> @group(0) @binding(96..127)
 DXC_SPIRV_ARGS = [
     '-T', 'cs_6_0', '-E', 'main', '-HV', '2018',
+    '-DRAV1G_WGSL',
     '-Wno-ambig-lit-shift',
     '-spirv', '-fspv-target-env=vulkan1.2',
     '-fvk-t-shift', '0', '0',

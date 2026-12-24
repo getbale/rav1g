@@ -465,7 +465,7 @@ int cost_slot(int block_id) {
   const uint active_mask = cdef_masks.Load((i24(group.y) * i24(data.index_stride) + group.x) * 4);
   const int extent_x = ((data.pl.z + 31) >> 5) << 5;
 
-#ifdef __spirv__
+#ifdef RAV1G_WGSL
 #include "cdef_filter_v3_spirv.h"
 #else
   // Uniform early exit when CDEF is disabled or every 8x8 block in this 64x32 region is skipped.
