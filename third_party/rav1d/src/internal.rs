@@ -33,8 +33,8 @@ use crate::parse_tasks::{EntropyReferences, Workers};
 use crate::picture::{PictureFlags, Rav1dThreadPicture};
 use crate::pool::MemPool;
 use crate::recon::{
-    rav1d_copy_pal_block_uv, rav1d_copy_pal_block_y, rav1d_read_coef_blocks, rav1d_read_pal_plane,
-    rav1d_read_pal_uv, CopyPalBlockFn, ReadCoefBlocksFn, ReadPalPlaneFn, ReadPalUVFn,
+    rav1d_copy_pal_block_uv, rav1d_copy_pal_block_y, rav1d_read_pal_plane,
+    rav1d_read_pal_uv, CopyPalBlockFn, ReadPalPlaneFn, ReadPalUVFn,
 };
 use crate::refmvs::{Rav1dRefmvsDSPContext, RefMvsFrame, RefMvsTemporalBlock, RefmvsTile};
 use crate::relaxed_atomic::RelaxedAtomic;
@@ -218,7 +218,6 @@ pub struct ScalableMotionParams {
 }
 
 pub(crate) struct Rav1dFrameContextBdFn {
-    pub read_coef_blocks: ReadCoefBlocksFn,
     pub copy_pal_block_y: CopyPalBlockFn,
     pub copy_pal_block_uv: CopyPalBlockFn,
     pub read_pal_plane: ReadPalPlaneFn,
@@ -228,7 +227,6 @@ pub(crate) struct Rav1dFrameContextBdFn {
 impl Rav1dFrameContextBdFn {
     const fn new<BD: BitDepth>() -> Self {
         Self {
-            read_coef_blocks: rav1d_read_coef_blocks::<BD>,
             copy_pal_block_y: rav1d_copy_pal_block_y::<BD>,
             copy_pal_block_uv: rav1d_copy_pal_block_uv::<BD>,
             read_pal_plane: rav1d_read_pal_plane::<BD>,

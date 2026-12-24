@@ -73,7 +73,7 @@ use crate::msac::{
 };
 use crate::picture::{rav1d_picture_alloc_copy, rav1d_thread_picture_alloc, Rav1dThreadPicture};
 use crate::qm::DAV1D_QM_TBL;
-use crate::recon::debug_block_info;
+use crate::recon::{debug_block_info, rav1d_read_coef_blocks};
 use crate::refmvs::{
     rav1d_refmvs_find, rav1d_refmvs_init_frame, rav1d_refmvs_tile_sbrow_init, RefMvsBlock,
     RefMvsFrame, RefMvsMvPair, RefMvsRefPair, RefMvsTemporalBlock,
@@ -1514,7 +1514,7 @@ fn decode_b(
 
         // reconstruction
         parse_block(c, f, t, bs, b, false, seg_pred);
-        (bd_fn.read_coef_blocks)(c, f, t, ts_c, bs, b)?;
+        rav1d_read_coef_blocks(c, f, t, ts_c, bs, b)?;
 
         // rav1g: the masks of upstream's loop filter, which a sink can do without.
         if c.parse_lf_masks && f.frame_hdr().loopfilter.level_y != [0, 0] {
@@ -1751,7 +1751,7 @@ fn decode_b(
 
         // reconstruction
         parse_block(c, f, t, bs, b, true, seg_pred);
-        (bd_fn.read_coef_blocks)(c, f, t, ts_c, bs, b)?;
+        rav1d_read_coef_blocks(c, f, t, ts_c, bs, b)?;
 
         splat_intrabc_mv(c, t, &f.rf, bs, r#ref, bw4 as usize, bh4 as usize);
 
@@ -2626,7 +2626,7 @@ fn decode_b(
 
         // reconstruction
         parse_block(c, f, t, bs, b, false, seg_pred);
-        (bd_fn.read_coef_blocks)(c, f, t, ts_c, bs, b)?;
+        rav1d_read_coef_blocks(c, f, t, ts_c, bs, b)?;
 
         let frame_hdr = f.frame_hdr();
         // rav1g: as for an intra block.
