@@ -909,50 +909,25 @@ pub(crate) fn rav1d_refmvs_find(
     let w4 = cmp::min(cmp::min(bw4, 16), rt.tile_col.end - bx4);
     let bh4 = b_dim[1] as i32;
     let h4 = cmp::min(cmp::min(bh4, 16), rt.tile_row.end - by4);
-    let mut gmv = [Mv::default(); 2];
-    let mut tgmv = [Mv::default(); 2];
+    // rav1g: dav1d 5f67765. The global motion vector of a reference with the identity is zero: no projection.
+    let mut tgmv = [Mv::ZERO; 2];
+    let mut gmv = [Mv::INVALID; 2];
 
     *cnt = 0;
     assert!(
         r#ref.r#ref[0] >= 0 && r#ref.r#ref[0] <= 8 && r#ref.r#ref[1] >= -1 && r#ref.r#ref[1] <= 8
     );
-    if r#ref.r#ref[0] > 0 {
-        tgmv[0] = get_gmv_2d(
-            &frame_hdr.gmv[r#ref.r#ref[0] as usize - 1],
-            bx4,
-            by4,
-            bw4,
-            bh4,
-            frame_hdr,
-        );
-
-        gmv[0] = if frame_hdr.gmv[r#ref.r#ref[0] as usize - 1].r#type
-            > Rav1dWarpedMotionType::Translation
-        {
-            tgmv[0]
-        } else {
-            Mv::INVALID
-        };
-    } else {
-        tgmv[0] = Mv::ZERO;
-        gmv[0] = Mv::INVALID;
-    }
-    if r#ref.r#ref[1] > 0 {
-        tgmv[1] = get_gmv_2d(
-            &frame_hdr.gmv[r#ref.r#ref[1] as usize - 1],
-            bx4,
-            by4,
-            bw4,
-            bh4,
-            frame_hdr,
-        );
-        gmv[1] = if frame_hdr.gmv[r#ref.r#ref[1] as usize - 1].r#type
-            > Rav1dWarpedMotionType::Translation
-        {
-            tgmv[1]
-        } else {
-            Mv::INVALID
-        };
+    for n in 0..2 {
+        if r#ref.r#ref[n] <= 0 {
+            continue;
+        }
+        let params = &frame_hdr.gmv[r#ref.r#ref[n] as usize - 1];
+        if params.r#type != Rav1dWarpedMotionType::Identity {
+            tgmv[n] = get_gmv_2d(params, bx4, by4, bw4, bh4, frame_hdr);
+            if params.r#type > Rav1dWarpedMotionType::Translation {
+                gmv[n] = tgmv[n];
+            }
+        }
     }
 
     // top
