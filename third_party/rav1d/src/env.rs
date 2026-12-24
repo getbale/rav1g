@@ -13,7 +13,7 @@ use crate::levels::{
     BlockLevel, BlockPartition, CompInterType, Mv, SegmentId, TxfmSize, TxfmType, DCT_DCT, H_ADST,
     H_FLIPADST, IDTX, V_ADST, V_FLIPADST,
 };
-use crate::refmvs::RefMvsCandidate;
+use crate::refmvs_find::MvStack;
 use crate::tables::TxfmInfo;
 
 #[derive(Default)]
@@ -595,10 +595,11 @@ pub fn av1_get_uni_p1_ctx(
 }
 
 #[inline]
-pub fn get_drl_context(ref_mv_stack: &[RefMvsCandidate; 8], ref_idx: usize) -> c_int {
-    if ref_mv_stack[ref_idx].weight >= 640 {
-        (ref_mv_stack[ref_idx + 1].weight < 640) as c_int
-    } else if ref_mv_stack[ref_idx + 1].weight < 640 {
+pub fn get_drl_context(ref_mv_stack: &MvStack, ref_idx: usize) -> c_int {
+    let weight = &ref_mv_stack.weight;
+    if weight[ref_idx] >= 640 {
+        (weight[ref_idx + 1] < 640) as c_int
+    } else if weight[ref_idx + 1] < 640 {
         2
     } else {
         0
