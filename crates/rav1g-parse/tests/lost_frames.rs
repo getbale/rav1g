@@ -27,50 +27,20 @@ use rav1d::parse::{
     ParseSkip, ParseSuperblock, ParseTile, ParseTxb, Parser,
 };
 
-/// The OBU types (AV1 6.2.2).
-const SEQUENCE_HEADER: u8 = 1;
-const TEMPORAL_DELIMITER: u8 = 2;
+mod common;
+
+use common::{Bits, FRAME, Random, SEQUENCE_HEADER, TEMPORAL_DELIMITER, push_obu, unless_it_hangs};
+
+/// More OBU types (AV1 6.2.2).
 const FRAME_HEADER: u8 = 3;
 const TILE_GROUP: u8 = 4;
 const METADATA: u8 = 5;
-const FRAME: u8 = 6;
 
 /// `OrderHintBits` of the streams with order hints.
 const ORDER_HINT_BITS: u32 = 7;
 
 /// The data of a tile: every symbol decodes, and the rest of it is left.
 const TILE_DATA: [u8; 100] = [0; 100];
-
-/// Bits, the first one the highest of the first byte (`f(n)`, AV1 4.10.2).
-#[derive(Default)]
-struct Bits {
-    bytes: Vec<u8>,
-    used: u32,
-}
-
-impl Bits {
-    fn put(&mut self, value: impl Into<u32>, count: u32) {
-        let value = value.into();
-        for bit in (0..count).rev() {
-            if self.used % 8 == 0 {
-                self.bytes.push(0);
-            }
-            *self.bytes.last_mut().unwrap() |= ((value >> bit & 1) as u8) << (7 - self.used % 8);
-            self.used += 1;
-        }
-    }
-
-    /// `trailing_bits` (5.3.4): the end of an OBU without tile data.
-    fn end(mut self) -> Vec<u8> {
-        self.put(1u32, 1);
-        self.bytes
-    }
-
-    /// `byte_alignment` (5.3.5).
-    fn align(&mut self) {
-        self.used = self.used.next_multiple_of(8);
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -339,22 +309,6 @@ impl Stream {
         }
         obus
     }
-}
-
-/// An OBU with its header and its size field, which says `more` bytes than there are.
-fn push_obu(out: &mut Vec<u8>, kind: u8, temporal_id: u8, payload: &[u8], more: usize) {
-    let extension = temporal_id != 0;
-    out.push(kind << 3 | u8::from(extension) << 2 | 2);
-    if extension {
-        out.push(temporal_id << 5);
-    }
-    let mut size = payload.len() + more;
-    while size >= 0x80 {
-        out.push(size as u8 | 0x80);
-        size >>= 7;
-    }
-    out.push(size as u8);
-    out.extend(payload);
 }
 
 fn slots_of(flags: u8) -> impl Iterator<Item = usize> {
@@ -663,23 +617,6 @@ fn expect(stream: &Stream, refidx: &HashMap<u8, [u8; 7]>, keys: &[u8]) -> Outcom
     out
 }
 
-/// Numbers that look random (xorshift).
-struct Random(u64);
-
-impl Random {
-    /// A number below `end`.
-    fn below(&mut self, end: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 20) % end
-    }
-
-    fn one_in(&mut self, count: u64) -> bool {
-        self.below(count) == 0
-    }
-}
-
 /// A valid stream of random frames, some of them damaged.
 fn random_stream(random: &mut Random) -> Stream {
     let mut stream = Stream {
@@ -786,8 +723,8 @@ fn check(stream: &Stream, what: &str) {
     let expected = expect(stream, &refidx, &keys);
     let damaged = stream.bytes(false);
     for (threads, frames) in [(1, 1), (3, 1), (2, 2), (4, 4)] {
-        let (outcome, _) = parse(&damaged, sink_of(stream), threads, frames);
         let how = format!("{what}, {threads} threads, {frames} frames in parse");
+        let (outcome, _) = unless_it_hangs(&how, || parse(&damaged, sink_of(stream), threads, frames));
         for (id, refs) in &outcome.decoded {
             assert_eq!(refs, &truth[id], "{how}: frame {id} is predicted from other frames: {stream:#?}");
         }
