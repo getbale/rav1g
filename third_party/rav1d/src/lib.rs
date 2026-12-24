@@ -417,6 +417,12 @@ pub(crate) fn rav1d_flush(c: &Rav1dContext) {
         for fc in wrapping_iter(c.fc.iter(), state.frame_thread.next as usize) {
             let _ = rav1d_decode_frame_exit(c, fc, Err(Rav1dError::Other));
             *fc.task_thread.retval.try_lock().unwrap() = None;
+            // rav1g: dav1d 575af25. A thread that takes a task up while the parser is flushed sets
+            // the error of its frame. `rav1d_submit_frame` moves `first` on for a frame context with
+            // an error, and here that is one of before the flush: the frames behind it would be
+            // looked at in a wrong order, and one that waits for an older one could be passed over
+            // for good.
+            fc.task_thread.error.store(0, Ordering::SeqCst);
             let out_delayed = &mut state.frame_thread.out_delayed[fc.index];
             if out_delayed.p.frame_hdr.is_some() {
                 let _ = mem::take(out_delayed);

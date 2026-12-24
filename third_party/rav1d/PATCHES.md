@@ -43,7 +43,7 @@ panic and the way the data is read are on a path that is taken.
 `upstream_diff.sh <checkout of rav1d at the commit>` holds the directory against upstream: every file
 is upstream's byte for byte, or one of the eighteen changed files below, or one of the eight files of
 rav1g (`PATCHES.md`, `UPSTREAM`, `upstream_diff.sh` and those of "Added" below). It writes the diff of the
-changed files (+2301 −5866 lines) for a review. CI runs it (job `rav1d`), and so does `testing/precheck.sh`.
+changed files (+2313 −5866 lines) for a review. CI runs it (job `rav1d`), and so does `testing/precheck.sh`.
 
 Size: 71 files, 1.6 MB, 42,000 lines here; upstream has 1,364 files (296 under `src`, 329,000 lines
 there).
@@ -177,6 +177,7 @@ changes.
 
 | dav1d commit | File | What |
 | --- | --- | --- |
+| `575af25` (1.5.1, which rav1d follows without it) | `src/lib.rs` | `rav1d_flush` clears the error marks of the frame contexts. A thread that takes a task up while the parser is flushed sets the one of its frame, and `rav1d_submit_frame` moves the first frame of the scan order on for a context with an error: behind the flush the order was wrong, and a frame that waited for the rows of an older one could be passed over for good, with every thread asleep and the sender waiting. `crates/rav1g-parse/tests/threads.rs` hung at it. |
 | `2a0775ca` (master) | `src/thread_task.rs` | `rav1d_task_frame_init` clears the scan position of the frame context's task queue (`tasks.cur_prev`). A frame aborted in its `InitCdf` task (its CDFs come from a frame that failed) after a scan passed over that task keeps one; when its frame context is taken again, `reset_task_cur` takes a frame after `cur` to have none, and the scans of the new frame start behind its tasks: every worker asleep, the sender waiting. Only after a decoding error, with more than one frame in parse. |
 | `f8ab763d` (master) | `src/obu.rs` | A frame wider or higher than the sequence header's `max_frame_width_minus_1 + 1` or `max_frame_height_minus_1 + 1` is an error of its frame header, both for a coded size (`frame_size_override_flag`, AV1 5.9.5) and for a size taken from a reference (`found_ref`, 5.9.7): a requirement of conformance (6.8.4). |
 | `028ea64c` (1.5.5) | `src/refmvs.rs` | The temporal candidates of `rav1d_refmvs_find` (AV1 7.10.2.5, 7.10.2.6): a run of identical records of the projected motion field is one call of `add_temporal_candidate` with the weight of the run (2 per record) instead of one call per record. The stack, its order, its count and the contexts are the same; the comment at the loop has the argument. |
