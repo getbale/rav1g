@@ -173,8 +173,9 @@ were made and what they cost: `docs/phase2-rav1d.md`, "The coefficient loops in 
 
 - Everything outside `src` except `Cargo.toml`, `build.rs`, `rustfmt.toml` and the notices: the tests
   and their data, the tools (`dav1d` command line), the examples, the C headers, CI, meson files.
-- `src/arm`, `src/riscv`, `src/loongarch`, `src/ppc` and all of `src/x86` except `msac.asm` and
-  `refmvs.asm` (and `src/ext/x86/x86inc.asm`, which both include): the assembly of the pixel code.
+- `src/riscv`, `src/loongarch`, `src/ppc`, `src/arm/32` and all of `src/x86` and `src/arm/64` except
+  `msac` and `refmvs` (and their shared headers `src/ext/x86/x86inc.asm`, `src/arm/asm.S`,
+  `src/arm/asm-offsets.h`, `src/arm/64/util.S`): the assembly of the pixel code.
   `src/x86/cpuid.asm` is not needed either: the CPU features come from the `raw-cpuid` crate.
 - The pixel code: `cdef.rs`, `cdef_apply.rs`, `fg_apply.rs`, `filmgrain.rs`, `ipred.rs`,
   `ipred_prepare.rs`, `itx.rs`, `itx_1d.rs`, `lf_apply.rs`, `loopfilter.rs`, `looprestoration.rs`,
@@ -190,7 +191,7 @@ were made and what they cost: `docs/phase2-rav1d.md`, "The coefficient loops in 
 | File | Change |
 | --- | --- |
 | `Cargo.toml` | The package as a library of this workspace: `rlib` only, not published, no profiles and no workspace of its own; the features are `asm`, `bitdepth_8`, `bitdepth_16`. The dependencies are upstream's. Rust 1.88 for `std::hint::select_unpredictable` (upstream 1.85). |
-| `build.rs` | Assembles the two files above for x86-64 and nothing else. The symbols get the prefix `rav1g_dav1d` instead of `dav1d` (`private_prefix` of `config.asm`), so that an application can link dav1d or rav1d next to this copy. |
+| `build.rs` | Assembles `msac` and `refmvs` for x86-64 (NASM) and aarch64 (cc) and falls back to pure Rust on other targets. The symbols get the prefix `rav1g_dav1d` instead of `dav1d` (`private_prefix` of `config.asm` / `PRIVATE_PREFIX` of `config.h`), so that an application can link dav1d or rav1d next to this copy. |
 | `src/msac.rs`, `src/refmvs.rs` | The names of the assembly functions with that prefix. `msac.rs`: the state of the symbol decoder as three values for a loop that keeps them in registers (`MsacWindow`, `MsacContext::window`, `set_window`, `refill`), and whether the processor has AVX2 ("Coefficients" above). In `refmvs.rs` the candidate list search (`rav1d_refmvs_find`) is replaced by the branchless register-held search in `refmvs_find.rs` (AVX2 and scalar, dispatched via `Rav1dRefmvsDSPContext::find`), and the rows of motion vectors a frame keeps are there once: with more than one frame in parse upstream has them a second time for its second pass (400 KB a frame at 4K). |
 | `src/ctx.rs` | `CaseSet` matches the length of a context update once and calls the closure with that length as a constant (dav1d's `case_set` switches once); upstream matched it again for every array. The closures that write the contexts (`decode.rs`, `recon.rs`) are `#[inline(always)]`, so each array is one store of its size. |
 | `src/env.rs` | `BlockContext` without `uvmode`, the chroma mode of the edges: upstream's reconstruction read it, the parse does not (`decode.rs` no longer writes it). |
