@@ -513,12 +513,14 @@ const fn longest_chain(cols: c_int, rows: c_int) -> c_int {
 }
 
 /// Load at `8 - n`: 0 for the first `n` entries, all ones for the others.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static ENTRY_MASK: [u16; 16] = [0, 0, 0, 0, 0, 0, 0, 0, !0, !0, !0, !0, !0, !0, !0, !0];
 
 /// Eight entries whose lowest is the lowest of the `count` entries from `first` on.
 ///
 /// # Safety
 /// `first` is valid for reading `count` entries rounded up to eight, and eight at least.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn lowest(first: *const u16, count: c_int) -> std::arch::x86_64::__m128i {
     use std::arch::x86_64::*;
@@ -536,6 +538,80 @@ unsafe fn lowest(first: *const u16, count: c_int) -> std::arch::x86_64::__m128i 
         }
         all
     }
+}
+
+/// Eight entries whose lowest is the lowest of the `count` entries from `first` on.
+///
+/// # Safety
+/// `first` is valid for reading `count` entries rounded up to eight, and eight at least.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn lowest(first: *const u16, count: c_int) -> std::arch::aarch64::uint16x8_t {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller's contract; NEON is baseline on AArch64.
+    unsafe {
+        let count = count as usize;
+        let load = |at: usize, n: usize| {
+            vorrq_u16(vld1q_u16(first.add(at)), vld1q_u16(ENTRY_MASK.as_ptr().add(8 - n)))
+        };
+        let mut all = load(0, count.min(8));
+        let mut at = 8;
+        while at < count {
+            all = vminq_u16(all, load(at, (count - at).min(8)));
+            at += 8;
+        }
+        all
+    }
+}
+
+/// Lowest entry among `wait_above` entries at `above` and `wait_left` entries at `left`.
+///
+/// # Safety
+/// `above` and `left` are valid for reading `wait_above` and `wait_left` entries, rounded up to eight on SIMD targets.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn lowest_around(above: *const u16, wait_above: c_int, left: *const u16, wait_left: c_int) -> u16 {
+    use std::arch::x86_64::{_mm_cvtsi128_si32, _mm_min_epu16, _mm_minpos_epu16};
+    // SAFETY: the caller's contract; SSE4.1.
+    unsafe {
+        let around = _mm_min_epu16(lowest(above, wait_above), lowest(left, wait_left));
+        _mm_cvtsi128_si32(_mm_minpos_epu16(around)) as u16
+    }
+}
+
+/// Lowest entry among `wait_above` entries at `above` and `wait_left` entries at `left`.
+///
+/// # Safety
+/// `above` and `left` are valid for reading `wait_above` and `wait_left` entries, rounded up to eight on SIMD targets.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn lowest_around(above: *const u16, wait_above: c_int, left: *const u16, wait_left: c_int) -> u16 {
+    use std::arch::aarch64::{vminq_u16, vminvq_u16};
+    // SAFETY: the caller's contract; NEON is baseline on AArch64.
+    unsafe {
+        let around = vminq_u16(lowest(above, wait_above), lowest(left, wait_left));
+        vminvq_u16(around)
+    }
+}
+
+/// Lowest entry among `wait_above` entries at `above` and `wait_left` entries at `left`.
+///
+/// # Safety
+/// `above` and `left` are valid for reading `wait_above` and `wait_left` entries.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline(always)]
+unsafe fn lowest_around(above: *const u16, wait_above: c_int, left: *const u16, wait_left: c_int) -> u16 {
+    let mut min_val = u16::MAX;
+    for i in 0..wait_above as usize {
+        // SAFETY: the caller's contract.
+        min_val = min_val.min(unsafe { *above.add(i) });
+    }
+    for i in 0..wait_left as usize {
+        // SAFETY: the caller's contract.
+        min_val = min_val.min(unsafe { *left.add(i) });
+    }
+    min_val
 }
 
 /// `count` entries from `first` on become `value`.
@@ -760,7 +836,11 @@ impl WaveEdges {
     /// A tile starts: idle. `first_col` and `cols` are its columns in 4x4 units of luma, `rows` its rows.
     pub fn start(&mut self, first_col: c_int, cols: c_int, rows: c_int) {
         let fits = longest_chain(cols, rows) < c_int::from(NO_ENTRY - 1);
-        self.entries_fit = c_int::from(fits && std::arch::is_x86_feature_detected!("sse4.1"));
+        #[cfg(target_arch = "x86_64")]
+        let simd_ok = std::arch::is_x86_feature_detected!("sse4.1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd_ok = true;
+        self.entries_fit = c_int::from(fits && simd_ok);
         self.idle = 1;
         self.sb_row = -1;
         self.last_wave_sb_row = -2;
@@ -1863,7 +1943,7 @@ struct IntraBlock {
 /// As the loops of [`push_block`]: `edges` are the edges of the block's tile, and its index list has room for the
 /// entry of each transform block ([`push_intra`]).
 #[inline(never)]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1"))]
 unsafe fn intra_block_edges(
     cm: *mut AV1_COMMON,
     xd: &MACROBLOCKD,
@@ -1966,7 +2046,7 @@ const fn intra_rules() -> [u16; 15 * 8] {
 /// # Safety
 /// As for [`intra_block_edges`].
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1"))]
 unsafe fn intra_plane<const CHROMA: bool>(
     cm: *mut AV1_COMMON,
     xd: &MACROBLOCKD,
@@ -1976,7 +2056,6 @@ unsafe fn intra_plane<const CHROMA: bool>(
     b: &IntraBlock,
     luma_under: u16,
 ) -> u16 {
-    use std::arch::x86_64::{_mm_cvtsi128_si32, _mm_min_epu16, _mm_minpos_epu16};
     // SAFETY: the caller's contract.
     unsafe {
         let tx_size = b.tx_sizes[usize::from(CHROMA)];
@@ -2037,8 +2116,7 @@ unsafe fn intra_plane<const CHROMA: bool>(
         let (col, row) = (mi_col >> ss, mi_row >> ss);
         let first = row as usize & WAVE_ROW_MASK;
         let columns = edges.columns.offset(col as isize);
-        let around = _mm_min_epu16(lowest(columns, wait_above), lowest(edges.left.as_ptr().add(first), wait_left));
-        let mut entry = _mm_cvtsi128_si32(_mm_minpos_epu16(around)) as u16;
+        let mut entry = lowest_around(columns, wait_above, edges.left.as_ptr().add(first), wait_left);
         if CHROMA && mode == UV_CFL_PRED as usize {
             entry = entry.min(luma_under);
         }
@@ -2071,7 +2149,7 @@ unsafe fn intra_plane<const CHROMA: bool>(
 /// # Safety
 /// As for [`intra_block_edges`].
 #[inline(never)]
-#[target_feature(enable = "sse4.1")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1"))]
 unsafe fn intra_plane_edges<const CHROMA: bool>(
     cm: *mut AV1_COMMON,
     xd: &MACROBLOCKD,
@@ -2081,7 +2159,6 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
     b: &IntraBlock,
     luma_under: u16,
 ) -> u16 {
-    use std::arch::x86_64::{_mm_cvtsi128_si32, _mm_min_epu16, _mm_minpos_epu16};
     let mi_row = i32::from(mi.mi_row);
     let mi_col = i32::from(mi.mi_col);
     let ss = c_int::from(CHROMA);
@@ -2228,11 +2305,13 @@ unsafe fn intra_plane_edges<const CHROMA: bool>(
                         let wait_left = left.min(left_limit.max(c_int::from(above == 0)));
                         let (col, row) = (plane_col + col_off, plane_row + row_off);
                         let first = row as usize & WAVE_ROW_MASK;
-                        let around = _mm_min_epu16(
-                            lowest(edges.columns.offset(col as isize), wait_above),
-                            lowest(edges.left.as_ptr().add(first), wait_left),
-                        );
-                        let mut entry = (_mm_cvtsi128_si32(_mm_minpos_epu16(around)) as u16).min(other);
+                        let mut entry = lowest_around(
+                            edges.columns.offset(col as isize),
+                            wait_above,
+                            edges.left.as_ptr().add(first),
+                            wait_left,
+                        )
+                        .min(other);
                         if have_top && have_left && rule & RULE_CORNER != 0 {
                             entry = entry.min(*edges.corner.as_ptr().add(first));
                         }
