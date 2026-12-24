@@ -6,7 +6,7 @@ use std::array;
 use zerocopy::FromZeroes;
 
 use super::*;
-use crate::refmvs::{RefMvsMvPair, RefmvsTileRange};
+use crate::refmvs::{RefMvsMvPair, RefMvsTemporalBlock, RefmvsTileRange};
 
 /// xorshift64*: the same numbers on every machine.
 struct Random(u64);
@@ -116,8 +116,13 @@ fn surroundings(random: &mut Random, refs: [i8; 2]) -> (RefmvsTile, RefMvsFrame)
         pocdiff: array::from_fn(|_| random.between(-31, 31) as i8),
         ..Default::default()
     };
+    // The rows are not in the order of their places in the decoder either.
+    let mut rows: [usize; 37] = array::from_fn(|row| row);
+    for i in 0..37 {
+        rows.swap(i, random.below(37) as usize);
+    }
     let rt = RefmvsTile {
-        r: array::from_fn(|row| row * 2 * rp_stride),
+        r: rows.map(|row| row * 2 * rp_stride),
         rp_proj: 0,
         tile_col: tile(random, iw4),
         tile_row: tile(random, ih4),
