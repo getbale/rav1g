@@ -19,6 +19,7 @@ use crate::include::dav1d::headers::{
 use crate::internal::Bxy;
 use crate::intra_edge::EdgeFlags;
 use crate::levels::{BlockSize, Mv, UnalignedMv};
+use crate::refmvs_find::Find;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -179,13 +180,6 @@ impl Default for RefmvsTile {
             tile_row: Default::default(),
         }
     }
-}
-
-#[derive(Copy, Clone, Default)]
-#[repr(C)]
-pub struct RefMvsCandidate {
-    pub mv: RefMvsMvPair,
-    pub weight: i32,
 }
 
 wrap_fn_ptr!(pub(crate) unsafe extern "C" fn load_tmvs(
@@ -457,6 +451,7 @@ pub struct Rav1dRefmvsDSPContext {
     pub load_tmvs: load_tmvs::Fn,
     pub save_tmvs: save_tmvs::Fn,
     pub splat_mv: splat_mv::Fn,
+    pub find: Find,
 }
 
 #[inline]
@@ -901,6 +896,7 @@ impl Rav1dRefmvsDSPContext {
             load_tmvs: load_tmvs::Fn::new(load_tmvs_c),
             save_tmvs: save_tmvs::Fn::new(save_tmvs_c),
             splat_mv: splat_mv::Fn::new(splat_mv_c),
+            find: Find::new(CpuFlags::empty()),
         }
     }
 
@@ -934,6 +930,7 @@ impl Rav1dRefmvsDSPContext {
             self.load_tmvs = load_tmvs::decl_fn!(fn rav1g_dav1d_load_tmvs_avx2);
             self.save_tmvs = save_tmvs::decl_fn!(fn rav1g_dav1d_save_tmvs_avx2);
             self.splat_mv = splat_mv::decl_fn!(fn rav1g_dav1d_splat_mv_avx2);
+            self.find = Find::new(flags);
 
             if !flags.contains(CpuFlags::AVX512ICL) {
                 return self;

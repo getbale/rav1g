@@ -78,7 +78,6 @@ use crate::refmvs::{
     rav1d_refmvs_init_frame, rav1d_refmvs_tile_sbrow_init, RefMvsBlock, RefMvsFrame, RefMvsMvPair,
     RefMvsRefPair, RefMvsTemporalBlock,
 };
-use crate::refmvs_find::rav1d_refmvs_find;
 use crate::relaxed_atomic::RelaxedAtomic;
 use crate::tables::{
     CFL_ALLOWED_MASK, DAV1D_AL_PART_CTX, DAV1D_BLOCK_SIZES, DAV1D_COMP_INTER_PRED_MODES,
@@ -1608,27 +1607,23 @@ fn decode_b(
         }
     } else if frame_hdr.frame_type.is_key_or_intra() {
         // intra block copy
-        let mut mvstack = [Default::default(); 8];
-        let mut n_mvs = 0;
-        let mut ctx = 0;
-        rav1d_refmvs_find(
+        let mvstack = c.dsp.refmvs.find.call(
             &t.rt,
             &f.rf,
-            &mut mvstack,
-            &mut n_mvs,
-            &mut ctx,
+            frame_hdr,
             [0, -1].into(),
             bs,
             intra_edge_flags,
             t.b.y,
             t.b.x,
-            frame_hdr,
         );
+        let n_mvs = mvstack.len;
+        let ctx = mvstack.ctx;
 
-        let mut r#ref = if mvstack[0].mv.mv[0] != Mv::ZERO {
-            mvstack[0].mv.mv[0]
-        } else if mvstack[1].mv.mv[0] != Mv::ZERO {
-            mvstack[1].mv.mv[0]
+        let mut r#ref = if mvstack.mv[0][0] != Mv::ZERO {
+            mvstack.mv[0][0]
+        } else if mvstack.mv[0][1] != Mv::ZERO {
+            mvstack.mv[0][1]
         } else if t.b.y - (16 << seq_hdr.sb128) < ts.tiling.row_start {
             Mv {
                 y: 0,
@@ -1715,8 +1710,8 @@ fn decode_b(
                 r#ref.x,
                 prev_ref.y,
                 prev_ref.x,
-                mvstack[0].mv.mv[0].y,
-                mvstack[0].mv.mv[0].x,
+                mvstack.mv[0][0].y,
+                mvstack.mv[0][0].x,
                 ts_c.msac.rng,
             );
         }
@@ -1825,24 +1820,20 @@ fn decode_b(
             let drl_idx = DrlProximity::Nearest;
             has_subpel_filter = false;
 
-            let mut mvstack = [Default::default(); 8];
-            let mut n_mvs = 0;
-            let mut ctx = 0;
-            rav1d_refmvs_find(
+            let mvstack = c.dsp.refmvs.find.call(
                 &t.rt,
                 &f.rf,
-                &mut mvstack,
-                &mut n_mvs,
-                &mut ctx,
+                frame_hdr,
                 [r#ref[0] + 1, r#ref[1] + 1].into(),
                 bs,
                 intra_edge_flags,
                 t.b.y,
                 t.b.x,
-                frame_hdr,
             );
+            let n_mvs = mvstack.len;
+            let ctx = mvstack.ctx;
 
-            let mut mv1d = mvstack[0].mv.mv;
+            let mut mv1d = [mvstack.mv[0][0], mvstack.mv[1][0]];
             fix_mv_precision(frame_hdr, &mut mv1d[0]);
             fix_mv_precision(frame_hdr, &mut mv1d[1]);
             let mv1d = mv1d;
@@ -1941,22 +1932,18 @@ fn decode_b(
                 println!("Post-refs[{}/{}]: r={}", r#ref[0], r#ref[1], ts_c.msac.rng,);
             }
 
-            let mut mvstack = [Default::default(); 8];
-            let mut n_mvs = 0;
-            let mut ctx = 0;
-            rav1d_refmvs_find(
+            let mvstack = c.dsp.refmvs.find.call(
                 &t.rt,
                 &f.rf,
-                &mut mvstack,
-                &mut n_mvs,
-                &mut ctx,
+                frame_hdr,
                 [r#ref[0] + 1, r#ref[1] + 1].into(),
                 bs,
                 intra_edge_flags,
                 t.b.y,
                 t.b.x,
-                frame_hdr,
             );
+            let n_mvs = mvstack.len;
+            let ctx = mvstack.ctx;
 
             let inter_mode = rav1d_msac_decode_symbol_adapt8(
                 &mut ts_c.msac,
@@ -2033,7 +2020,7 @@ fn decode_b(
             has_subpel_filter = cmp::min(bw4, bh4) == 1 || inter_mode != GLOBALMV_GLOBALMV;
             let mv1d = array::from_fn(|i| match im[i] {
                 NEARMV | NEARESTMV => {
-                    let mut mv1d = mvstack[drl_idx as usize].mv.mv[i];
+                    let mut mv1d = mvstack.mv[i][drl_idx as usize];
                     fix_mv_precision(frame_hdr, &mut mv1d);
                     mv1d
                 }
@@ -2050,7 +2037,7 @@ fn decode_b(
                     )
                 }
                 NEWMV => {
-                    let mut mv1d = mvstack[drl_idx as usize].mv.mv[i];
+                    let mut mv1d = mvstack.mv[i][drl_idx as usize];
                     read_mv_residual(ts_c, &mut mv1d, mv_prec());
                     mv1d
                 }
@@ -2232,15 +2219,10 @@ fn decode_b(
             };
             let r#ref = [ref0, -1];
 
-            let mut mvstack = [Default::default(); 8];
-            let mut n_mvs = 0;
-            let mut ctx = 0;
-            rav1d_refmvs_find(
+            let mvstack = c.dsp.refmvs.find.call(
                 &t.rt,
                 &f.rf,
-                &mut mvstack,
-                &mut n_mvs,
-                &mut ctx,
+                frame_hdr,
                 RefMvsRefPair {
                     r#ref: [r#ref[0] + 1, -1],
                 },
@@ -2248,8 +2230,9 @@ fn decode_b(
                 intra_edge_flags,
                 t.b.y,
                 t.b.x,
-                frame_hdr,
             );
+            let n_mvs = mvstack.len;
+            let ctx = mvstack.ctx;
 
             // mode parsing and mv derivation from ref_mvs
             let inter_mode;
@@ -2319,7 +2302,7 @@ fn decode_b(
                         inter_mode = NEARESTMV;
                         drl_idx = DrlProximity::Nearest;
                     }
-                    mv1d0 = mvstack[drl_idx as usize].mv.mv[0];
+                    mv1d0 = mvstack.mv[0][drl_idx as usize];
                     if drl_idx < DrlProximity::Near {
                         fix_mv_precision(frame_hdr, &mut mv1d0);
                     }
@@ -2357,10 +2340,10 @@ fn decode_b(
                     }
                 }
                 if n_mvs > 1 {
-                    mv1d0 = mvstack[drl_idx as usize].mv.mv[0];
+                    mv1d0 = mvstack.mv[0][drl_idx as usize];
                 } else {
                     assert_eq!(drl_idx, DrlProximity::Nearest);
-                    mv1d0 = mvstack[0].mv.mv[0];
+                    mv1d0 = mvstack.mv[0][0];
                     fix_mv_precision(frame_hdr, &mut mv1d0);
                 }
                 if debug_block_info!(f, t.b) {
