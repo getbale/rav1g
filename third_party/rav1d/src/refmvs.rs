@@ -117,7 +117,8 @@ pub(crate) struct AsmRefMvsFrame<'a> {
     pub rp_stride: isize,
     pub r: *mut RefMvsBlock,
     pub n_tile_threads: i32,
-    pub n_frame_threads: i32,
+    /// Read by no function.
+    pub _n_frame_threads: i32,
 }
 
 const R_PAD: usize = 1; // number of elements added to RefMvsFrame.r to avoid overread
@@ -144,7 +145,6 @@ pub struct RefMvsFrame {
     pub rp_stride: u32,
     pub r: DisjointMut<AlignedVec64<RefMvsBlock>>,
     pub n_tile_threads: u32,
-    pub n_frame_threads: u32,
 }
 
 #[derive(Default)]
@@ -230,7 +230,6 @@ impl load_tmvs::Fn {
             rp_stride,
             ref r,
             n_tile_threads,
-            n_frame_threads,
         } = *rf;
         fn mvs_to_dav1d(
             mvs: &Option<DisjointMutArcSlice<RefMvsTemporalBlock>>,
@@ -263,7 +262,7 @@ impl load_tmvs::Fn {
             rp_stride: rp_stride as _,
             r: r.as_mut_ptr(),
             n_tile_threads: n_tile_threads as _,
-            n_frame_threads: n_frame_threads as _,
+            _n_frame_threads: 1,
         };
 
         let rp_proj = FFISafe::new(&rf.rp_proj);
@@ -1397,7 +1396,6 @@ pub(crate) fn rav1d_refmvs_tile_sbrow_init(
     tile_row_end4: i32,
     sby: i32,
     mut tile_row_idx: i32,
-    pass: i32,
 ) -> RefmvsTile {
     if rf.n_tile_threads == 1 {
         tile_row_idx = 0;
@@ -1405,12 +1403,7 @@ pub(crate) fn rav1d_refmvs_tile_sbrow_init(
     let rp_stride = rf.rp_stride as usize;
     let r_stride = rp_stride * 2;
     let rp_proj = 16 * rp_stride * tile_row_idx as usize;
-    let pass_off = if rf.n_frame_threads > 1 && pass == 2 {
-        35 * 2 * rf.n_blocks as usize
-    } else {
-        0
-    };
-    let mut r = 35 * r_stride * tile_row_idx as usize + pass_off;
+    let mut r = 35 * r_stride * tile_row_idx as usize;
     let sbsz = rf.sbsz;
     let off = sbsz * sby & 16;
     let invalid_r = usize::MAX;
@@ -1657,7 +1650,6 @@ pub(crate) fn rav1d_refmvs_init_frame(
     ref_ref_poc: &[[u32; 7]; 7],
     rp_ref: &[Option<DisjointMutArcSlice<RefMvsTemporalBlock>>; 7],
     n_tile_threads: u32,
-    n_frame_threads: u32,
 ) -> Rav1dResult {
     let rp_stride = ((frm_hdr.size.width[0] + 127 & !127) >> 3) as u32;
     let n_tile_rows = if n_tile_threads > 1 {
@@ -1674,13 +1666,12 @@ pub(crate) fn rav1d_refmvs_init_frame(
     rf.ih4 = rf.ih8 << 1;
     rf.rp_stride = rp_stride;
     rf.n_tile_threads = n_tile_threads;
-    rf.n_frame_threads = n_frame_threads;
 
     if n_blocks != rf.n_blocks {
         // `mem::size_of::<RefMvsBlock>() == 12`,
         // but it's accessed using 16-byte unaligned loads in save_tmvs() asm,
         // so add `R_PAD` elements to avoid buffer overreads.
-        let r_sz = 35 * 2 * n_blocks as usize * (1 + (n_frame_threads > 1) as usize) + R_PAD;
+        let r_sz = 35 * 2 * n_blocks as usize + R_PAD;
         let rp_proj_sz = 16 * n_blocks as usize;
         // TODO fallible allocation
         rf.r.resize(r_sz, FromZeroes::new_zeroed());

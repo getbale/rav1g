@@ -15,7 +15,7 @@ use crate::cdf::{
 use crate::ctx::CaseSet;
 use crate::dequant_tables::DAV1D_DQ_TBL;
 use crate::disjoint_mut::{DisjointMut, DisjointMutArcSlice, DisjointMutSlice};
-use crate::enum_map::{enum_map, enum_map_ty, DefaultValue};
+use crate::enum_map::DefaultValue;
 use crate::env::{
     av1_get_bwd_ref_1_ctx, av1_get_bwd_ref_ctx, av1_get_fwd_ref_1_ctx, av1_get_fwd_ref_2_ctx,
     av1_get_fwd_ref_ctx, av1_get_ref_ctx, av1_get_uni_p1_ctx, fix_mv_precision,
@@ -47,8 +47,7 @@ use crate::parse_tasks::{
     parse_tiles, send_frame, EntropyReferences, CDFS_FAILED, CDFS_SAVED, FRAME_ERROR,
 };
 use crate::internal::{
-    Bxy, Rav1dContext, Rav1dFrameContext,
-    Rav1dFrameContextBdFn, Rav1dFrameContextFrameThread, Rav1dFrameContextLf, Rav1dFrameData, Rav1dState,
+    Bxy, Rav1dContext, Rav1dFrameContext, Rav1dFrameContextBdFn, Rav1dFrameData, Rav1dState,
     Rav1dTaskContext, Rav1dTileState, Rav1dTileStateContext, ScalableMotionParams, ScratchPal,
     TileStateRef,
 };
@@ -62,7 +61,7 @@ use crate::levels::{
     VERT_LEFT_PRED, VERT_PRED,
 };
 use crate::lf_mask::{
-    rav1d_calc_eih, rav1d_calc_lf_values, rav1d_create_lf_mask_inter, rav1d_create_lf_mask_intra,
+    rav1d_calc_lf_values, rav1d_create_lf_mask_inter, rav1d_create_lf_mask_intra,
     Av1RestorationUnit,
 };
 use crate::log::Rav1dLog as _;
@@ -901,7 +900,7 @@ fn decode_b(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &Rav1dFrameData,
-    pass: &mut FrameThreadPassState,
+    ts_c: &mut Rav1dTileStateContext,
     bl: BlockLevel,
     bs: BlockSize,
     bp: BlockPartition,
@@ -946,10 +945,6 @@ fn decode_b(
         && (bw4 > ss_hor || t.b.x & 1 != 0)
         && (bh4 > ss_ver || t.b.y & 1 != 0);
     let frame_type = f.frame_hdr.as_ref().unwrap().frame_type;
-
-    let FrameThreadPassState::First(ts_c) = pass;
-
-    let ts_c = &mut **ts_c;
 
     let cw4 = w4 + ss_hor >> ss_hor;
     let ch4 = h4 + ss_ver >> ss_ver;
@@ -1443,11 +1438,11 @@ fn decode_b(
         let y_angle = y_angle;
 
         if pal_sz[0] != 0 {
-            let scratch = t.scratch.inter_intra_mut();
+            let scratch = &mut t.scratch;
             read_pal_indices(
                 ts_c,
                 &mut scratch.pal,
-                &mut scratch.pal_idx_uv,
+                &mut scratch.pal_idx,
                 pal_sz[0],
                 false,
                 w4,
@@ -1461,11 +1456,11 @@ fn decode_b(
         }
 
         if has_chroma && pal_sz[1] != 0 {
-            let scratch = t.scratch.inter_intra_mut();
+            let scratch = &mut t.scratch;
             read_pal_indices(
                 ts_c,
                 &mut scratch.pal,
-                &mut scratch.pal_idx_uv,
+                &mut scratch.pal_idx,
                 pal_sz[1],
                 true,
                 cw4,
@@ -2752,7 +2747,7 @@ fn decode_b(
 
 /// rav1g: the palette colours of the task's block, widened to 16 bits.
 fn task_palette(f: &Rav1dFrameData, t: &Rav1dTaskContext) -> [[u16; 8]; 3] {
-    let pal = &t.scratch.inter_intra().interintra_edge_pal.pal;
+    let pal = &t.scratch.pal_colors;
     match f.cur.p.bpc {
         #[cfg(feature = "bitdepth_8")]
         8 => pal.buf::<BitDepth8>().map(|plane| plane.map(u16::from)),
@@ -2817,7 +2812,7 @@ fn parse_palette(
             plane,
             pal: &pal,
             pal_sz,
-            map: &t.scratch.inter_intra().pal_idx_uv[..],
+            map: &t.scratch.pal_idx[..],
             stride: bw4 * 4,
             w: w4 * 4,
             h: h4 * 4,
@@ -2875,15 +2870,11 @@ fn parse_superblock(
     );
 }
 
-enum FrameThreadPassState<'a> {
-    First(&'a mut Rav1dTileStateContext),
-}
-
 fn decode_sb(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &Rav1dFrameData,
-    pass: &mut FrameThreadPassState,
+    ts_c: &mut Rav1dTileStateContext,
     bl: BlockLevel,
     edge_index: EdgeIndex,
 ) -> Result<(), ()> {
@@ -2904,7 +2895,7 @@ fn decode_sb(
             c,
             t,
             f,
-            pass,
+            ts_c,
             next_bl,
             intra_edge.branch(sb128, edge_index).split[0],
         );
@@ -2913,78 +2904,64 @@ fn decode_sb(
     let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
 
     let bp;
-    let mut bx8 = 0;
-    let mut by8 = 0;
-    let ctx = match pass {
-        FrameThreadPassState::First(ts_c) => {
-            #[expect(clippy::overly_complex_bool_expr, reason = "used for debugging")]
-            if false && bl == BlockLevel::Bl64x64 {
-                println!(
-                    "poc={},y={},x={},bl={:?},r={}",
-                    frame_hdr.frame_offset, t.b.y, t.b.x, bl, ts_c.msac.rng,
-                );
-            }
-            bx8 = (t.b.x & 31) >> 1;
-            by8 = (t.b.y & 31) >> 1;
-            Some((
-                get_partition_ctx(&f.a[t.a], &t.l, bl, by8, bx8),
-                &mut **ts_c,
-            ))
-        }
-    };
+    #[expect(clippy::overly_complex_bool_expr, reason = "used for debugging")]
+    if false && bl == BlockLevel::Bl64x64 {
+        println!(
+            "poc={},y={},x={},bl={:?},r={}",
+            frame_hdr.frame_offset, t.b.y, t.b.x, bl, ts_c.msac.rng,
+        );
+    }
+    let bx8 = (t.b.x & 31) >> 1;
+    let by8 = (t.b.y & 31) >> 1;
+    let ctx = get_partition_ctx(&f.a[t.a], &t.l, bl, by8, bx8);
+    let pc = &mut ts_c.cdf.m.partition[bl as usize][ctx as usize];
 
     if have_h_split && have_v_split {
-        if let Some((ctx, ts_c)) = ctx {
-            let pc = &mut ts_c.cdf.m.partition[bl as usize][ctx as usize];
-            bp = BlockPartition::from_repr(rav1d_msac_decode_symbol_adapt16(
-                &mut ts_c.msac,
-                pc,
-                DAV1D_PARTITION_TYPE_COUNT[bl as usize].into(),
-            ) as usize)
-            .expect("valid variant");
-            if f.cur.p.layout == Rav1dPixelLayout::I422
-                && matches!(
-                    bp,
-                    BlockPartition::V
-                        | BlockPartition::V4
-                        | BlockPartition::LeftSplit
-                        | BlockPartition::RightSplit
-                )
-            {
-                // rav1g: the reason, for the sink.
-                f.parse_failure
-                    .record(ParseError::Partition422, Some((t.ts, t.b.x, t.b.y)));
-                return Err(());
-            }
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
-                    frame_hdr.frame_offset, t.b.y, t.b.x, bl, ctx, bp, ts_c.msac.rng,
-                );
-            }
-        } else {
-            // rav1g: only the reconstruction pass of upstream comes here.
-            unreachable!();
+        bp = BlockPartition::from_repr(rav1d_msac_decode_symbol_adapt16(
+            &mut ts_c.msac,
+            pc,
+            DAV1D_PARTITION_TYPE_COUNT[bl as usize].into(),
+        ) as usize)
+        .expect("valid variant");
+        if f.cur.p.layout == Rav1dPixelLayout::I422
+            && matches!(
+                bp,
+                BlockPartition::V
+                    | BlockPartition::V4
+                    | BlockPartition::LeftSplit
+                    | BlockPartition::RightSplit
+            )
+        {
+            // rav1g: the reason, for the sink.
+            f.parse_failure
+                .record(ParseError::Partition422, Some((t.ts, t.b.x, t.b.y)));
+            return Err(());
+        }
+        if debug_block_info!(f, t.b) {
+            println!(
+                "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
+                frame_hdr.frame_offset, t.b.y, t.b.x, bl, ctx, bp, ts_c.msac.rng,
+            );
         }
         let b = &DAV1D_BLOCK_SIZES[bl as usize][bp as usize];
 
         match bp {
             BlockPartition::None => {
                 let node = intra_edge.node(sb128, edge_index);
-                decode_b(c, t, f, pass, bl, b[0], bp, node.o)?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.o)?;
             }
             BlockPartition::H => {
                 let node = intra_edge.node(sb128, edge_index);
-                decode_b(c, t, f, pass, bl, b[0], bp, node.h[0])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.h[0])?;
                 t.b.y += hsz;
-                decode_b(c, t, f, pass, bl, b[0], bp, node.h[1])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.h[1])?;
                 t.b.y -= hsz;
             }
             BlockPartition::V => {
                 let node = intra_edge.node(sb128, edge_index);
-                decode_b(c, t, f, pass, bl, b[0], bp, node.v[0])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.v[0])?;
                 t.b.x += hsz;
-                decode_b(c, t, f, pass, bl, b[0], bp, node.v[1])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.v[1])?;
                 t.b.x -= hsz;
             }
             BlockPartition::Split => {
@@ -2996,7 +2973,7 @@ fn decode_sb(
                             c,
                             t,
                             f,
-                            pass,
+                            ts_c,
                             bl,
                             BlockSize::Bs4x4,
                             bp,
@@ -3004,26 +2981,26 @@ fn decode_sb(
                         )?;
                         let tl_filter = t.tl_4x4_filter;
                         t.b.x += 1;
-                        decode_b(c, t, f, pass, bl, BlockSize::Bs4x4, bp, tip.split[0])?;
+                        decode_b(c, t, f, ts_c, bl, BlockSize::Bs4x4, bp, tip.split[0])?;
                         t.b.x -= 1;
                         t.b.y += 1;
-                        decode_b(c, t, f, pass, bl, BlockSize::Bs4x4, bp, tip.split[1])?;
+                        decode_b(c, t, f, ts_c, bl, BlockSize::Bs4x4, bp, tip.split[1])?;
                         t.b.x += 1;
                         t.tl_4x4_filter = tl_filter;
-                        decode_b(c, t, f, pass, bl, BlockSize::Bs4x4, bp, tip.split[2])?;
+                        decode_b(c, t, f, ts_c, bl, BlockSize::Bs4x4, bp, tip.split[2])?;
                         t.b.x -= 1;
                         t.b.y -= 1;
                     }
                     Some(next_bl) => {
                         let branch = intra_edge.branch(sb128, edge_index);
-                        decode_sb(c, t, f, pass, next_bl, branch.split[0])?;
+                        decode_sb(c, t, f, ts_c, next_bl, branch.split[0])?;
                         t.b.x += hsz;
-                        decode_sb(c, t, f, pass, next_bl, branch.split[1])?;
+                        decode_sb(c, t, f, ts_c, next_bl, branch.split[1])?;
                         t.b.x -= hsz;
                         t.b.y += hsz;
-                        decode_sb(c, t, f, pass, next_bl, branch.split[2])?;
+                        decode_sb(c, t, f, ts_c, next_bl, branch.split[2])?;
                         t.b.x += hsz;
-                        decode_sb(c, t, f, pass, next_bl, branch.split[3])?;
+                        decode_sb(c, t, f, ts_c, next_bl, branch.split[3])?;
                         t.b.x -= hsz;
                         t.b.y -= hsz;
                     }
@@ -3031,97 +3008,90 @@ fn decode_sb(
             }
             BlockPartition::TopSplit => {
                 let node = intra_edge.node(sb128, edge_index);
-                decode_b(c, t, f, pass, bl, b[0], bp, EdgeFlags::ALL_TR_AND_BL)?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, EdgeFlags::ALL_TR_AND_BL)?;
                 t.b.x += hsz;
-                decode_b(c, t, f, pass, bl, b[0], bp, node.v[1])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.v[1])?;
                 t.b.x -= hsz;
                 t.b.y += hsz;
-                decode_b(c, t, f, pass, bl, b[1], bp, node.h[1])?;
+                decode_b(c, t, f, ts_c, bl, b[1], bp, node.h[1])?;
                 t.b.y -= hsz;
             }
             BlockPartition::BottomSplit => {
                 let node = intra_edge.node(sb128, edge_index);
-                decode_b(c, t, f, pass, bl, b[0], bp, node.h[0])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.h[0])?;
                 t.b.y += hsz;
-                decode_b(c, t, f, pass, bl, b[1], bp, node.v[0])?;
+                decode_b(c, t, f, ts_c, bl, b[1], bp, node.v[0])?;
                 t.b.x += hsz;
-                decode_b(c, t, f, pass, bl, b[1], bp, EdgeFlags::empty())?;
+                decode_b(c, t, f, ts_c, bl, b[1], bp, EdgeFlags::empty())?;
                 t.b.x -= hsz;
                 t.b.y -= hsz;
             }
             BlockPartition::LeftSplit => {
                 let node = intra_edge.node(sb128, edge_index);
-                decode_b(c, t, f, pass, bl, b[0], bp, EdgeFlags::ALL_TR_AND_BL)?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, EdgeFlags::ALL_TR_AND_BL)?;
                 t.b.y += hsz;
-                decode_b(c, t, f, pass, bl, b[0], bp, node.h[1])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.h[1])?;
                 t.b.y -= hsz;
                 t.b.x += hsz;
-                decode_b(c, t, f, pass, bl, b[1], bp, node.v[1])?;
+                decode_b(c, t, f, ts_c, bl, b[1], bp, node.v[1])?;
                 t.b.x -= hsz;
             }
             BlockPartition::RightSplit => {
                 let node = intra_edge.node(sb128, edge_index);
-                decode_b(c, t, f, pass, bl, b[0], bp, node.v[0])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.v[0])?;
                 t.b.x += hsz;
-                decode_b(c, t, f, pass, bl, b[1], bp, node.h[0])?;
+                decode_b(c, t, f, ts_c, bl, b[1], bp, node.h[0])?;
                 t.b.y += hsz;
-                decode_b(c, t, f, pass, bl, b[1], bp, EdgeFlags::empty())?;
+                decode_b(c, t, f, ts_c, bl, b[1], bp, EdgeFlags::empty())?;
                 t.b.y -= hsz;
                 t.b.x -= hsz;
             }
             BlockPartition::H4 => {
                 let branch = intra_edge.branch(sb128, edge_index);
                 let node = &branch.node;
-                decode_b(c, t, f, pass, bl, b[0], bp, node.h[0])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.h[0])?;
                 t.b.y += hsz >> 1;
-                decode_b(c, t, f, pass, bl, b[0], bp, branch.h4)?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, branch.h4)?;
                 t.b.y += hsz >> 1;
-                decode_b(c, t, f, pass, bl, b[0], bp, EdgeFlags::ALL_LEFT_HAS_BOTTOM)?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, EdgeFlags::ALL_LEFT_HAS_BOTTOM)?;
                 t.b.y += hsz >> 1;
                 if t.b.y < f.bh {
-                    decode_b(c, t, f, pass, bl, b[0], bp, node.h[1])?;
+                    decode_b(c, t, f, ts_c, bl, b[0], bp, node.h[1])?;
                 }
                 t.b.y -= hsz * 3 >> 1;
             }
             BlockPartition::V4 => {
                 let branch = intra_edge.branch(sb128, edge_index);
                 let node = &branch.node;
-                decode_b(c, t, f, pass, bl, b[0], bp, node.v[0])?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, node.v[0])?;
                 t.b.x += hsz >> 1;
-                decode_b(c, t, f, pass, bl, b[0], bp, branch.v4)?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, branch.v4)?;
                 t.b.x += hsz >> 1;
-                decode_b(c, t, f, pass, bl, b[0], bp, EdgeFlags::ALL_TOP_HAS_RIGHT)?;
+                decode_b(c, t, f, ts_c, bl, b[0], bp, EdgeFlags::ALL_TOP_HAS_RIGHT)?;
                 t.b.x += hsz >> 1;
                 if t.b.x < f.bw {
-                    decode_b(c, t, f, pass, bl, b[0], bp, node.v[1])?;
+                    decode_b(c, t, f, ts_c, bl, b[0], bp, node.v[1])?;
                 }
                 t.b.x -= hsz * 3 >> 1;
             }
         }
     } else if have_h_split {
-        let is_split;
-        if let Some((ctx, ts_c)) = ctx {
-            let pc = &mut ts_c.cdf.m.partition[bl as usize][ctx as usize];
-            is_split = rav1d_msac_decode_bool(&mut ts_c.msac, gather_top_partition_prob(pc, bl));
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
-                    frame_hdr.frame_offset,
-                    t.b.y,
-                    t.b.x,
-                    bl,
-                    ctx,
-                    if is_split {
-                        BlockPartition::Split
-                    } else {
-                        BlockPartition::H
-                    },
-                    ts_c.msac.rng,
-                );
-            }
-        } else {
-            // rav1g: only the reconstruction pass of upstream comes here.
-            unreachable!();
+        let is_split = rav1d_msac_decode_bool(&mut ts_c.msac, gather_top_partition_prob(pc, bl));
+        if debug_block_info!(f, t.b) {
+            println!(
+                "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
+                frame_hdr.frame_offset,
+                t.b.y,
+                t.b.x,
+                bl,
+                ctx,
+                if is_split {
+                    BlockPartition::Split
+                } else {
+                    BlockPartition::H
+                },
+                ts_c.msac.rng,
+            );
         }
 
         let next_bl = bl
@@ -3131,9 +3101,9 @@ fn decode_sb(
         if is_split {
             let branch = intra_edge.branch(sb128, edge_index);
             bp = BlockPartition::Split;
-            decode_sb(c, t, f, pass, next_bl, branch.split[0])?;
+            decode_sb(c, t, f, ts_c, next_bl, branch.split[0])?;
             t.b.x += hsz;
-            decode_sb(c, t, f, pass, next_bl, branch.split[1])?;
+            decode_sb(c, t, f, ts_c, next_bl, branch.split[1])?;
             t.b.x -= hsz;
         } else {
             let node = intra_edge.node(sb128, edge_index);
@@ -3142,7 +3112,7 @@ fn decode_sb(
                 c,
                 t,
                 f,
-                pass,
+                ts_c,
                 bl,
                 DAV1D_BLOCK_SIZES[bl as usize][bp as usize][0],
                 bp,
@@ -3151,35 +3121,28 @@ fn decode_sb(
         }
     } else {
         assert!(have_v_split);
-        let is_split;
-        if let Some((ctx, ts_c)) = ctx {
-            let pc = &mut ts_c.cdf.m.partition[bl as usize][ctx as usize];
-            is_split = rav1d_msac_decode_bool(&mut ts_c.msac, gather_left_partition_prob(pc, bl));
-            if f.cur.p.layout == Rav1dPixelLayout::I422 && !is_split {
-                // rav1g: the reason, for the sink.
-                f.parse_failure
-                    .record(ParseError::Partition422, Some((t.ts, t.b.x, t.b.y)));
-                return Err(());
-            }
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
-                    frame_hdr.frame_offset,
-                    t.b.y,
-                    t.b.x,
-                    bl,
-                    ctx,
-                    if is_split {
-                        BlockPartition::Split
-                    } else {
-                        BlockPartition::V
-                    },
-                    ts_c.msac.rng,
-                );
-            }
-        } else {
-            // rav1g: only the reconstruction pass of upstream comes here.
-            unreachable!();
+        let is_split = rav1d_msac_decode_bool(&mut ts_c.msac, gather_left_partition_prob(pc, bl));
+        if f.cur.p.layout == Rav1dPixelLayout::I422 && !is_split {
+            // rav1g: the reason, for the sink.
+            f.parse_failure
+                .record(ParseError::Partition422, Some((t.ts, t.b.x, t.b.y)));
+            return Err(());
+        }
+        if debug_block_info!(f, t.b) {
+            println!(
+                "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
+                frame_hdr.frame_offset,
+                t.b.y,
+                t.b.x,
+                bl,
+                ctx,
+                if is_split {
+                    BlockPartition::Split
+                } else {
+                    BlockPartition::V
+                },
+                ts_c.msac.rng,
+            );
         }
 
         let next_bl = bl
@@ -3189,9 +3152,9 @@ fn decode_sb(
         if is_split {
             let branch = intra_edge.branch(sb128, edge_index);
             bp = BlockPartition::Split;
-            decode_sb(c, t, f, pass, next_bl, branch.split[0])?;
+            decode_sb(c, t, f, ts_c, next_bl, branch.split[0])?;
             t.b.y += hsz;
-            decode_sb(c, t, f, pass, next_bl, branch.split[2])?;
+            decode_sb(c, t, f, ts_c, next_bl, branch.split[2])?;
             t.b.y -= hsz;
         } else {
             let node = intra_edge.node(sb128, edge_index);
@@ -3200,7 +3163,7 @@ fn decode_sb(
                 c,
                 t,
                 f,
-                pass,
+                ts_c,
                 bl,
                 DAV1D_BLOCK_SIZES[bl as usize][bp as usize][0],
                 bp,
@@ -3209,9 +3172,7 @@ fn decode_sb(
         }
     }
 
-    if matches!(pass, FrameThreadPassState::First(_))
-        && (bp != BlockPartition::Split || bl == BlockLevel::Bl8x8)
-    {
+    if bp != BlockPartition::Split || bl == BlockLevel::Bl8x8 {
         CaseSet::<16, false>::many(
             [(&f.a[t.a], 0), (&t.l, 1)],
             [hsz as usize; 2],
@@ -3229,14 +3190,10 @@ fn decode_sb(
     Ok(())
 }
 
-fn reset_context(ctx: &mut BlockContext, keyframe: bool, pass: c_int) {
+fn reset_context(ctx: &mut BlockContext, keyframe: bool) {
     ctx.intra.get_mut().0.fill(keyframe.into());
     if keyframe {
         ctx.mode.get_mut().0.fill(DC_PRED);
-    }
-
-    if pass == 2 {
-        return;
     }
 
     ctx.partition.get_mut().0.fill(0);
@@ -3267,41 +3224,22 @@ fn reset_context(ctx: &mut BlockContext, keyframe: bool, pass: c_int) {
     ctx.pal_sz.get_mut().0.fill(0);
 }
 
-impl DefaultValue for [u8; 2] {
-    const DEFAULT: Self = [0; 2];
-}
-
-/// `{ Y+U+V, Y+U } * 4`
-static SS_SIZE_MUL: enum_map_ty!(Rav1dPixelLayout, [u8; 2]) = enum_map!(Rav1dPixelLayout => [u8; 2]; match key {
-    I400 => [4, 4],
-    I420 => [6, 5],
-    I422 => [8, 6],
-    I444 => [12, 8],
-});
-
 fn setup_tile(
     c: &Rav1dContext,
     ts: &mut Rav1dTileState,
-    seq_hdr: &Rav1dSequenceHeader,
     frame_hdr: &Rav1dFrameHeader,
     sb_shift: i32,
-    cur: &Rav1dPicture,
     bw: i32,
     bh: i32,
-    sr_sb128w: i32,
-    sb128w: i32,
-    lf: &mut Rav1dFrameContextLf,
     in_cdf: &CdfThreadContext,
     data: CArc<[u8]>,
     tile_row: usize,
     tile_col: usize,
 ) {
     let col_sb_start = frame_hdr.tiling.col_start_sb[tile_col] as c_int;
-    let col_sb128_start = col_sb_start >> (seq_hdr.sb128 == 0) as c_int;
     let col_sb_end = frame_hdr.tiling.col_start_sb[tile_col + 1] as c_int;
     let row_sb_start = frame_hdr.tiling.row_start_sb[tile_row] as c_int;
     let row_sb_end = frame_hdr.tiling.row_start_sb[tile_row + 1] as c_int;
-
 
     let ts_c = &mut *ts.context.try_lock().unwrap();
     ts_c.cdf = rav1d_cdf_thread_copy(in_cdf);
@@ -3316,53 +3254,14 @@ fn setup_tile(
     ts.tiling.col_end = cmp::min(col_sb_end << sb_shift, bw);
     ts.tiling.row_start = row_sb_start << sb_shift;
     ts.tiling.row_end = cmp::min(row_sb_end << sb_shift, bh);
-    let diff_width = frame_hdr.size.width[0] != frame_hdr.size.width[1];
 
-    // Reference Restoration Unit (used for exp coding)
-    let (sb_idx, unit_idx) = if diff_width {
-        // vertical components only
-        (
-            (ts.tiling.row_start >> 5) * sr_sb128w,
-            (ts.tiling.row_start & 16) >> 3,
-        )
-    } else {
-        (
-            (ts.tiling.row_start >> 5) * sb128w + col_sb128_start,
-            ((ts.tiling.row_start & 16) >> 3) + ((ts.tiling.col_start & 16) >> 4),
-        )
-    };
-    for p in 0..3 {
-        if !((lf.restore_planes.bits() >> p) & 1 != 0) {
-            continue;
-        }
-
-        let lr_ref = if diff_width {
-            let ss_hor = (p != 0 && cur.p.layout != Rav1dPixelLayout::I444) as u8;
-            let d = frame_hdr.size.super_res.width_scale_denominator as c_int;
-            let unit_size_log2 = frame_hdr.restoration.unit_size[(p != 0) as usize];
-            let rnd = (8 << unit_size_log2) - 1;
-            let shift = unit_size_log2 + 3;
-            let x = (4 * ts.tiling.col_start * d >> ss_hor) + rnd >> shift;
-            let px_x = x << unit_size_log2 + ss_hor;
-            let u_idx = unit_idx + ((px_x & 64) >> 6);
-            let sb128x = px_x >> 7;
-            if sb128x >= sr_sb128w {
-                continue;
-            }
-            &mut lf.lr_mask[(sb_idx + sb128x) as usize].lr[p][u_idx as usize]
-        } else {
-            &mut lf.lr_mask[sb_idx as usize].lr[p][unit_idx as usize]
-        };
-
-        let lr = lr_ref.get_mut();
-        *lr = Av1RestorationUnit {
-            filter_v: [3, -7, 15],
-            filter_h: [3, -7, 15],
-            sgr_weights: [-32, 31],
-            ..*lr
-        };
-        ts.lr_ref.get_mut()[p] = *lr;
-    }
+    // Reference Restoration Unit (used for exp coding): RefLrWiener and RefSgrXqd of AV1 5.11.2.
+    *ts.lr_ref.get_mut() = [Av1RestorationUnit {
+        r#type: Rav1dRestorationType::None,
+        filter_v: [3, -7, 15],
+        filter_h: [3, -7, 15],
+        sgr_weights: [-32, 31],
+    }; 3];
 
     ts.progress.store(row_sb_start, Ordering::SeqCst);
 }
@@ -3530,20 +3429,10 @@ pub(crate) fn rav1d_decode_tile_sbrow(
             ts.tiling.row_end,
             t.b.y >> f.sb_shift,
             ts.tiling.row,
-            t.frame_thread.pass,
         );
     }
 
-    if frame_hdr.frame_type.is_inter_or_switch() && c.fc.len() > 1 {
-        let sby = t.b.y - ts.tiling.row_start >> f.sb_shift;
-        *f.lowest_pixel_mem.index_mut(ts.lowest_pixel + sby as usize) = [[i32::MIN; 2]; 7];
-    }
-
-    reset_context(
-        &mut t.l,
-        frame_hdr.frame_type.is_key_or_intra(),
-        t.frame_thread.pass,
-    );
+    reset_context(&mut t.l, frame_hdr.frame_type.is_key_or_intra());
     if t.b.y == ts.tiling.row_start {
         let sink_tile = c.sink.tile_begin(
             f.sink_frame,
@@ -3634,13 +3523,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
                 let x1 = (4 * (t.b.x + sb_step) * d >> ss_hor) + rnd >> shift;
 
                 for x in x0..cmp::min(x1, n_units) {
-                    let px_x = x << unit_size_log2 + ss_hor as u8;
-                    let sb_idx = (t.b.y >> 5) * f.sr_sb128w + (px_x >> 7);
-                    let unit_idx = ((t.b.y & 16) >> 3) + ((px_x & 64) >> 6);
-                    let mut lr = f.lf.lr_mask[sb_idx as usize].lr[p][unit_idx as usize]
-                        .try_write()
-                        .unwrap();
-
+                    let mut lr = Av1RestorationUnit::default();
                     read_restoration_info(ts, &mut lr, p, frame_type, debug_block_info!(f, t.b));
                     if n_lr_units < lr_units.len() {
                         lr_units[n_lr_units] = parse_lr_unit(&lr, p, x, y >> unit_size_log2);
@@ -3658,12 +3541,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
                 if x != 0 && x + half_unit > w {
                     continue;
                 }
-                let sb_idx = (t.b.y >> 5) * f.sr_sb128w + (t.b.x >> 5);
-                let unit_idx = ((t.b.y & 16) >> 3) + ((t.b.x & 16) >> 4);
-                let mut lr = f.lf.lr_mask[sb_idx as usize].lr[p][unit_idx as usize]
-                    .try_write()
-                    .unwrap();
-
+                let mut lr = Av1RestorationUnit::default();
                 read_restoration_info(ts, &mut lr, p, frame_type, debug_block_info!(f, t.b));
                 if n_lr_units < lr_units.len() {
                     lr_units[n_lr_units] =
@@ -3676,7 +3554,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
             c,
             t,
             f,
-            &mut FrameThreadPassState::First(&mut f.ts[t.ts].context.try_lock().unwrap()),
+            &mut f.ts[t.ts].context.try_lock().unwrap(),
             root_bl,
             EdgeIndex::root(),
         )
@@ -3709,26 +3587,6 @@ pub(crate) fn rav1d_decode_tile_sbrow(
         );
     }
 
-    // backup t->a/l.tx_lpf_y/uv at tile boundaries to use them to "fix"
-    // up the initial value in neighbour tiles when running the loopfilter
-    let mut align_h = f.bh + 31 & !31;
-    let start_y = (align_h * tile_col + t.b.y) as usize;
-    let len_y = sb_step as usize;
-    let start_lpf_y = (t.b.y & 16) as usize;
-    f.lf.tx_lpf_right_edge.copy_from_slice_y(
-        start_y..start_y + len_y,
-        &t.l.tx_lpf_y.index(start_lpf_y..start_lpf_y + len_y),
-    );
-    let ss_ver = (f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
-    align_h >>= ss_ver;
-    let start_uv = (align_h * tile_col + (t.b.y >> ss_ver)) as usize;
-    let len_uv = (sb_step >> ss_ver) as usize;
-    let lpf_uv_start = ((t.b.y & 16) >> ss_ver) as usize;
-    f.lf.tx_lpf_right_edge.copy_from_slice_uv(
-        start_uv..start_uv + len_uv,
-        &t.l.tx_lpf_uv.index(lpf_uv_start..lpf_uv_start + len_uv),
-    );
-
     // error out on symbol decoder overread
     if ts.context.try_lock().unwrap().msac.cnt <= -15 {
         // rav1g: the reason, for the sink.
@@ -3758,74 +3616,17 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
     let mut f = fc.data.try_write().unwrap();
     let f = &mut *f;
 
-    // TODO: Fallible allocation
-    f.lf.start_of_tile_row.resize(f.sbh as usize, 0);
-
     let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
-    let mut sby = 0;
-    for tile_row in 0..frame_hdr.tiling.rows {
-        f.lf.start_of_tile_row[sby as usize] = tile_row;
-        sby += 1;
-        while sby < frame_hdr.tiling.row_start_sb[(tile_row + 1) as usize] as c_int {
-            f.lf.start_of_tile_row[sby as usize] = 0;
-            sby += 1;
-        }
-    }
-
     let n_ts = frame_hdr.tiling.cols as c_int * frame_hdr.tiling.rows as c_int;
-    if c.fc.len() > 1 {
-        // TODO: Fallible allocation
-        f.frame_thread.tile_start_off.resize(n_ts as usize, 0);
-    }
     // TODO: Fallible allocation
     f.ts.resize_with(n_ts as usize, Default::default);
 
-    let a_sz = f.sb128w
-        * frame_hdr.tiling.rows as c_int
-        * (1 + (c.fc.len() > 1) as c_int);
+    let a_sz = f.sb128w * frame_hdr.tiling.rows as c_int;
     // TODO: Fallible allocation
     f.a.resize_with(a_sz as usize, Default::default);
 
     let num_sb128 = f.sb128w * f.sb128h;
-    let size_mul = &SS_SIZE_MUL[f.cur.p.layout];
     let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
-    let hbd = (seq_hdr.hbd != 0) as c_int;
-    if c.fc.len() > 1 {
-        let mut tile_idx = 0;
-        let sb_step4 = f.sb_step as u32 * 4;
-        for tile_row in 0..frame_hdr.tiling.rows {
-            let row_off = frame_hdr.tiling.row_start_sb[tile_row as usize] as u32
-                * sb_step4
-                * f.sb128w as u32
-                * 128;
-            let b_diff = (frame_hdr.tiling.row_start_sb[(tile_row + 1) as usize] as u32
-                - frame_hdr.tiling.row_start_sb[tile_row as usize] as u32)
-                * sb_step4;
-            for tile_col in 0..frame_hdr.tiling.cols {
-                f.frame_thread.tile_start_off[tile_idx] = row_off
-                    + b_diff * frame_hdr.tiling.col_start_sb[tile_col as usize] as u32 * sb_step4;
-
-                tile_idx += 1;
-            }
-        }
-
-        let lowest_pixel_mem_sz = frame_hdr.tiling.cols as usize * f.sbh as usize;
-        // TODO: Fallible allocation
-        f.lowest_pixel_mem
-            .resize(lowest_pixel_mem_sz, Default::default());
-
-        let mut lowest_pixel_offset = 0;
-        for tile_row in 0..frame_hdr.tiling.rows as usize {
-            let tile_row_base = tile_row * frame_hdr.tiling.cols as usize;
-            let tile_row_sb_h = frame_hdr.tiling.row_start_sb[tile_row + 1] as usize
-                - frame_hdr.tiling.row_start_sb[tile_row] as usize;
-            for tile_col in 0..frame_hdr.tiling.cols as usize {
-                f.ts[tile_row_base + tile_col].lowest_pixel = lowest_pixel_offset;
-                lowest_pixel_offset += tile_row_sb_h;
-            }
-        }
-
-    }
 
     // update allocation for loopfilter masks
 
@@ -3842,11 +3643,6 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
     f.lf.cdef_idx
         .resize_with(num_sb128 as usize, Default::default);
 
-    f.sr_sb128w = f.sr_cur.p.p.w + 127 >> 7;
-    let lr_mask_sz = f.sr_sb128w * f.sb128h;
-    // TODO: Fallible allocation
-    f.lf.lr_mask
-        .resize_with(lr_mask_sz as usize, Default::default);
     f.lf.restore_planes = crate::internal::LrRestorePlanes::from_bits_truncate(
         frame_hdr
             .restoration
@@ -3856,15 +3652,7 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
             .map(|(i, &r#type)| ((r#type != Rav1dRestorationType::None) as u8) << i)
             .sum::<u8>(),
     );
-    if frame_hdr.loopfilter.sharpness != f.lf.last_sharpness {
-        rav1d_calc_eih(&mut f.lf.lim_lut.0, frame_hdr.loopfilter.sharpness);
-        f.lf.last_sharpness = frame_hdr.loopfilter.sharpness;
-    }
     rav1d_calc_lf_values(&mut f.lf.lvl, &frame_hdr, &[0, 0, 0, 0]);
-
-    let re_sz = f.sb128h as usize * frame_hdr.tiling.cols as usize;
-    // TODO: Fallible allocation
-    f.lf.tx_lpf_right_edge.resize(re_sz, 0);
 
     // init ref mvs
     if frame_hdr.frame_type.is_inter_or_switch() || frame_hdr.allow_intrabc {
@@ -3876,7 +3664,6 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
             &f.refrefpoc,
             &f.ref_mvs,
             c.n_threads as u32,
-            c.fc.len() as u32,
         )?;
     }
 
@@ -3949,8 +3736,6 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
         *f.out_cdf.cdf_write() = rav1d_cdf_thread_copy(in_cdf);
     }
 
-    let uses_2pass = c.fc.len() > 1;
-
     let tiling = &frame_hdr.tiling;
 
     let n_bytes = tiling.n_bytes.try_into().unwrap();
@@ -3996,15 +3781,10 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
             setup_tile(
                 c,
                 ts,
-                &***f.seq_hdr.as_ref().unwrap(),
                 frame_hdr,
                 f.sb_shift,
-                &f.cur,
                 f.bw,
                 f.bh,
-                f.sr_sb128w,
-                f.sb128w,
-                &mut f.lf,
                 in_cdf,
                 cur_data,
                 tile_row,
@@ -4023,21 +3803,8 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
         }
     }
 
-    if c.n_threads > 1 {
-        for (n, ctx) in f.a[..sb128w * rows * (1 + uses_2pass as usize)]
-            .iter_mut()
-            .enumerate()
-        {
-            reset_context(
-                ctx,
-                frame_hdr.frame_type.is_key_or_intra(),
-                if uses_2pass {
-                    1 + (n >= sb128w * rows) as c_int
-                } else {
-                    0
-                },
-            );
-        }
+    for ctx in &mut f.a[..sb128w * rows] {
+        reset_context(ctx, frame_hdr.frame_type.is_key_or_intra());
     }
 
     Ok(())
@@ -4051,10 +3818,6 @@ fn rav1d_decode_frame_main(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         .lock();
 
     let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
-
-    for ctx in &mut f.a[..f.sb128w as usize * frame_hdr.tiling.rows as usize] {
-        reset_context(ctx, frame_hdr.frame_type.is_key_or_intra(), 0);
-    }
 
     // no threading - we explicitly interleave tile/sbrow decoding
     // and post-filtering, so that the full process runs in-line
@@ -4225,12 +3988,6 @@ pub(crate) fn rav1d_decode_frame(c: &Rav1dContext, fc: &Rav1dFrameContext) -> Ra
         }
     }
     rav1d_decode_frame_exit(c, fc, res)
-}
-
-fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
-    let err = out_w * step - (in_w << 14);
-    let x0 = (-(out_w - in_w << 13) + (out_w >> 1)) / out_w + 128 - err / 2;
-    x0 & 0x3fff
 }
 
 /// rav1g: an array for the motion vectors a frame saves: one that no frame holds any more, or a new one. The
@@ -4479,16 +4236,6 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     } else {
         f.cur = f.sr_cur.p.clone();
     }
-    if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
-        f.resize_step[0] = scale_fac(f.cur.p.w, f.sr_cur.p.p.w);
-        let ss_hor = (f.cur.p.layout != Rav1dPixelLayout::I444) as c_int;
-        let in_cw = f.cur.p.w + ss_hor >> ss_hor;
-        let out_cw = f.sr_cur.p.p.w + ss_hor >> ss_hor;
-        f.resize_step[1] = scale_fac(in_cw, out_cw);
-        f.resize_start[0] = get_upscale_x0(f.cur.p.w, f.sr_cur.p.p.w, f.resize_step[0]);
-        f.resize_start[1] = get_upscale_x0(in_cw, out_cw, f.resize_step[1]);
-    }
-
     // move f->cur into output queue
     if c.fc.len() == 1 {
         if frame_hdr.show_frame != 0 || c.output_invisible_frames {

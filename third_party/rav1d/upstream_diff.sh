@@ -15,8 +15,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 upstream=${1:?usage: upstream_diff.sh <checkout of rav1d> [<file for the diff>]}
 out=${2:-}
 
-CHANGED="Cargo.toml build.rs src/cpu.rs src/ctx.rs src/decode.rs src/env.rs src/in_range.rs src/internal.rs src/lib.rs src/log.rs src/msac.rs src/obu.rs
-src/picture.rs src/recon.rs src/refmvs.rs src/tables.rs src/x86/refmvs.asm"
+CHANGED="Cargo.toml build.rs src/cpu.rs src/ctx.rs src/decode.rs src/env.rs src/in_range.rs src/internal.rs src/lf_mask.rs src/lib.rs src/log.rs
+src/msac.rs src/obu.rs src/picture.rs src/recon.rs src/refmvs.rs src/tables.rs src/x86/refmvs.asm"
 ADDED="PATCHES.md UPSTREAM upstream_diff.sh src/coef_tokens.rs src/coef_tokens/tables.rs src/coef_tokens/tests.rs src/parse.rs src/parse_stats.rs
 src/parse_tasks.rs src/parse_tasks/tests.rs"
 

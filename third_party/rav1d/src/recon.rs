@@ -24,8 +24,7 @@ use crate::include::dav1d::headers::{
 };
 use crate::include::dav1d::picture::{Rav1dPictureDataComponent, Rav1dPictureDataComponentOffset};
 use crate::internal::{
-    Bxy, CodedBlockInfo, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext,
-    ScratchEmuEdge, TaskContextScratch, TileStateRef,
+    Bxy, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext, TileStateRef,
 };
 use crate::intra_edge::EdgeFlags;
 use crate::levels::{
@@ -908,8 +907,7 @@ fn read_coef_tree<BD: BitDepth>(
                 case.set_disjoint(dir, cf_ctx);
             },
         );
-        let txtp_map =
-            &mut t.scratch.inter_intra_mut().ac_txtp_map.txtp_map_mut()[by4 * 32 + bx4..];
+        let txtp_map = &mut t.scratch.txtp_map[by4 * 32 + bx4..];
         CaseSet::<16, false>::one((), txw as usize, 0, #[inline(always)] |case, ()| {
             for txtp_map in txtp_map.chunks_mut(32).take(txh as usize) {
                 case.set(txtp_map, txtp);
@@ -1082,9 +1080,7 @@ pub(crate) fn rav1d_read_coef_blocks<BD: BitDepth>(
                         let mut txtp = match b.ii {
                             Av1BlockIntraInter::Intra(_) => DCT_DCT,
                             Av1BlockIntraInter::Inter(_) => {
-                                t.scratch.inter_intra().ac_txtp_map.txtp_map()[(by4 as usize
-                                    + (y << ss_ver) as usize)
-                                    * 32
+                                t.scratch.txtp_map[(by4 as usize + (y << ss_ver) as usize) * 32
                                     + bx4
                                     + (x << ss_hor) as usize]
                             }
@@ -1161,7 +1157,7 @@ pub(crate) fn rav1d_copy_pal_block_y<BD: BitDepth>(
 ) {
     // rav1g: the colours are the task's; `f.frame_thread.pal` of upstream is not here.
     let _ = f;
-    let pal = &t.scratch.inter_intra().interintra_edge_pal.pal.buf::<BD>()[0];
+    let pal = &t.scratch.pal_colors.buf::<BD>()[0];
     let al_pal = t.al_pal.select_mut::<BD>();
     for al_pal in &mut al_pal[0][bx4..][..bw4] {
         al_pal[0] = *pal;
@@ -1180,7 +1176,7 @@ pub(crate) fn rav1d_copy_pal_block_uv<BD: BitDepth>(
     bh4: usize,
 ) {
     let _ = f;
-    let pal = t.scratch.inter_intra().interintra_edge_pal.pal.buf::<BD>();
+    let pal = t.scratch.pal_colors.buf::<BD>();
     // see aomedia bug 2183 for why we use luma coordinates here
     let al_pal = t.al_pal.select_mut::<BD>();
     for pl in 1..3 {
@@ -1299,12 +1295,7 @@ pub(crate) fn rav1d_read_pal_plane<BD: BitDepth>(
     let used_cache = &used_cache[..i];
 
     // parse new entries
-    let pal = &mut t
-        .scratch
-        .inter_intra_mut()
-        .interintra_edge_pal
-        .pal
-        .buf_mut::<BD>()[pli];
+    let pal = &mut t.scratch.pal_colors.buf_mut::<BD>()[pli];
     let pal = &mut pal[..pal_sz];
     if i < pal.len() {
         let mut prev = rav1d_msac_decode_bools(&mut ts_c.msac, f.cur.p.bpc) as u16;
@@ -1390,12 +1381,7 @@ pub(crate) fn rav1d_read_pal_uv<BD: BitDepth>(
     let pal_sz = rav1d_read_pal_plane::<BD>(t, f, ts_c, true, sz_ctx, bx4, by4);
 
     // V pal coding
-    let pal = &mut t
-        .scratch
-        .inter_intra_mut()
-        .interintra_edge_pal
-        .pal
-        .buf_mut::<BD>()[2];
+    let pal = &mut t.scratch.pal_colors.buf_mut::<BD>()[2];
     let pal = &mut pal[..pal_sz as usize];
     if rav1d_msac_decode_bool_equi(&mut ts_c.msac) {
         let bits = f.cur.p.bpc + rav1d_msac_decode_bools(&mut ts_c.msac, 2) as u8 - 4;

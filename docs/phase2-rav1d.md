@@ -4011,3 +4011,17 @@ all: 0.2 to 0.5 ms more processor time a frame on the console, not less, and the
 **Checks.** Two unit tests of the sink: at which rows a tile hands its lists over, for superblocks of 64 and 128
 and tiles that are cut, and that a batch nobody takes up is counted with the next. The lists of the 255 streams of
 the conformance set are the same.
+
+### What only the second pass read (2026-12-23)
+
+With more than one frame in parse, upstream reads a frame twice: the first pass parses it, the second one
+reconstructs it from what the first has kept. This copy never had the second pass, but it still kept some of what
+is for it: the context above the tiles and the rows of motion vectors twice, the lowest row that each superblock
+row predicts from, the loop restoration units of each 128x128 area, the transform sizes at the edges of the tiles
+and the limits of the loop filter, and 250 KB of prediction buffers for each thread. That is gone now, 780 lines,
+and with it the state of the pass that `decode_sb` and `decode_b` took along (`PATCHES.md`, `decode.rs`,
+`internal.rs`, `lf_mask.rs`, `refmvs.rs`).
+
+It is less code and memory more than time: 0.2 % fewer instructions for the first 150 frames of the 40 Mbit/s
+stream (12.86 to 12.83 billion), and 4 MiB less for `rav1g-parse-check` with 4 threads and 4 frames in parse
+(229 to 225 MiB). The parse digests of the 255 streams of the conformance set are the same.
