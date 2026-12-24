@@ -280,8 +280,6 @@ pub(crate) fn rav1d_open(
         .map(|i| {
             let mut fc = Rav1dFrameContext::default(i.into());
             fc.task_thread.finished = AtomicBool::new(true);
-            let f = fc.data.get_mut();
-            f.lf.last_sharpness = u8::MAX;
             fc
         })
         // TODO fallible allocation

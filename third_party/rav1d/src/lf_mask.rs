@@ -3,10 +3,9 @@ use std::ffi::c_int;
 use std::mem::MaybeUninit;
 
 use libc::ptrdiff_t;
-use parking_lot::RwLock;
 use zerocopy::FromBytes;
 
-use crate::align::{Align16, AlignedVec2, ArrayDefault};
+use crate::align::{Align16, AlignedVec2};
 use crate::ctx::CaseSet;
 use crate::disjoint_mut::DisjointMut;
 use crate::include::common::intops::{clip, iclip};
@@ -17,29 +16,6 @@ use crate::internal::Bxy;
 use crate::levels::{BlockSize, SegmentId, TxfmSize};
 use crate::relaxed_atomic::RelaxedAtomic;
 use crate::tables::DAV1D_TXFM_DIMENSIONS;
-
-#[repr(C)]
-pub struct Av1FilterLUT {
-    pub e: [u8; 64],
-    pub i: [u8; 64],
-    pub sharp: [u64; 2],
-}
-
-impl Default for Av1FilterLUT {
-    fn default() -> Self {
-        Self {
-            e: [0; 64],
-            i: [0; 64],
-            sharp: Default::default(),
-        }
-    }
-}
-
-impl ArrayDefault for Av1FilterLUT {
-    fn default() -> Self {
-        Default::default()
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -62,13 +38,6 @@ pub struct Av1Filter {
     pub cdef_idx: [RelaxedAtomic<i8>; 4],
     /// for 8x8 blocks, but stored on a 4x8 basis
     pub noskip_mask: [[RelaxedAtomic<u16>; 2]; 16],
-}
-
-/// each struct describes one 128x128 area (1 or 4 SBs), post-superres-scaling
-#[derive(Default)]
-#[repr(C)]
-pub struct Av1Restoration {
-    pub lr: [[RwLock<Av1RestorationUnit>; 4]; 3],
 }
 
 /// In `txa`, the array lengths represent from inner to outer:
@@ -622,26 +591,6 @@ pub(crate) fn rav1d_create_lf_mask_inter(
         ss_hor,
         ss_ver,
     );
-}
-
-pub fn rav1d_calc_eih(lim_lut: &mut Av1FilterLUT, filter_sharpness: u8) {
-    // set E/I/H values from loopfilter level
-    let sharp = filter_sharpness;
-    for level in 0..64 {
-        let mut limit = level;
-
-        if sharp > 0 {
-            limit >>= sharp + 3 >> 2;
-            limit = cmp::min(limit, 9 - sharp);
-        }
-        limit = cmp::max(limit, 1);
-
-        lim_lut.i[level as usize] = limit;
-        lim_lut.e[level as usize] = 2 * (level + 2) + limit;
-    }
-    let sharp = sharp as u64;
-    lim_lut.sharp[0] = sharp + 3 >> 2;
-    lim_lut.sharp[1] = if sharp != 0 { 9 - sharp } else { 0xff };
 }
 
 fn calc_lf_value(

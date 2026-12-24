@@ -1,6 +1,5 @@
 use std::ffi::{c_int, c_uint};
 use std::mem;
-use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize};
 use std::sync::{Arc, OnceLock};
 
@@ -26,8 +25,8 @@ use crate::include::dav1d::headers::{
     Rav1dITUTT35, Rav1dMasteringDisplay, Rav1dSequenceHeader, Rav1dWarpedMotionParams,
 };
 use crate::include::dav1d::picture::{Rav1dPicAllocator, Rav1dPicture};
-use crate::levels::{Av1Block, Filter2d, SegmentId, TxfmType, WHT_WHT};
-use crate::lf_mask::{Av1Filter, Av1FilterLUT, Av1Restoration, Av1RestorationUnit};
+use crate::levels::{Av1Block, Filter2d, SegmentId, TxfmType};
+use crate::lf_mask::{Av1Filter, Av1RestorationUnit};
 use crate::log::Rav1dLogger;
 use crate::msac::{MsacContext, Rav1dMsacDSPContext};
 use crate::parse_tasks::{EntropyReferences, Workers};
@@ -253,131 +252,6 @@ impl Default for &'static Rav1dFrameContextBdFn {
     }
 }
 
-#[derive(Clone, Copy, Default, Atom)]
-pub struct CodedBlockInfo(i16);
-
-impl CodedBlockInfo {
-    const TXTP_BITS: u8 = (TxfmType::BITS - WHT_WHT.leading_zeros()) as u8;
-
-    pub const fn eob(&self) -> i16 {
-        self.0 >> Self::TXTP_BITS
-    }
-
-    pub const fn txtp(&self) -> TxfmType {
-        (self.0 & ((1 << Self::TXTP_BITS) - 1)) as TxfmType
-    }
-
-    pub const fn new(eob: i16, txtp: TxfmType) -> Self {
-        debug_assert!(eob << Self::TXTP_BITS >> Self::TXTP_BITS == eob);
-        Self((eob << Self::TXTP_BITS) | (txtp as i16))
-    }
-}
-
-#[derive(Default)]
-#[repr(C)]
-pub struct Pal {
-    data: DisjointMut<AlignedVec64<u8>>,
-}
-
-type PalArray<BD> = [[<BD as BitDepth>::Pixel; 8]; 3];
-
-impl Pal {
-    pub fn resize(&mut self, n: usize) {
-        self.data.resize(n * 8 * 3, Default::default());
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    pub fn index<'a: 'b, 'b, BD: BitDepth>(
-        &'a self,
-        index: usize,
-    ) -> DisjointImmutGuard<'b, AlignedVec64<u8>, PalArray<BD>> {
-        self.data.element_as(index)
-    }
-
-    /// Mutably borrow a pal array.
-    ///
-    /// This mutable borrow is unchecked and callers must ensure that no other
-    /// borrows of a pal overlaps with the mutably borrowed region for the
-    /// lifetime of that mutable borrow.
-    ///
-    /// # Safety
-    ///
-    /// Caller must ensure that no elements of the resulting borrowed element is
-    /// concurrently borrowed (immutably or mutably) at all during the lifetime
-    /// of the returned mutable borrow.
-    pub fn index_mut<'a: 'b, 'b, BD: BitDepth>(
-        &'a self,
-        index: usize,
-    ) -> DisjointMutGuard<'b, AlignedVec64<u8>, PalArray<BD>> {
-        self.data.mut_element_as(index)
-    }
-}
-
-#[derive(Default)]
-#[repr(C)]
-pub struct Rav1dFrameContextFrameThread {
-    /// Indices: 0: reconstruction, 1: entropy.
-    pub next_tile_row: [RelaxedAtomic<i32>; 2],
-
-    // rav1g: `b`, `cbi`, `pal`, `pal_idx` and `cf` of upstream are not here: what the parse pass
-    // reads goes to the sink.
-
-    /// Start offsets per tile
-    pub tile_start_off: Vec<u32>,
-}
-
-#[derive(Default)]
-pub(crate) struct TxLpfRightEdge {
-    /// `.len() = h * 2`
-    inner: DisjointMut<Vec<u8>>,
-}
-
-impl TxLpfRightEdge {
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        Self {
-            inner: DisjointMut::default(),
-        }
-    }
-
-    pub fn resize(&mut self, right_edge_size: usize, value: u8) {
-        self.inner.resize(right_edge_size * 32 * 2, value)
-    }
-
-    pub fn get<'a>(
-        &'a self,
-        index_y: Range<usize>,
-        index_uv: Range<usize>,
-    ) -> (
-        impl 'a + Deref<Target = [u8]>,
-        impl 'a + Deref<Target = [u8]>,
-    ) {
-        let mid = self.inner.len() / 2;
-        assert!(index_y.end <= mid);
-        let (uv_start, uv_end) = (index_uv.start + mid, index_uv.end + mid);
-        (
-            self.inner.index(index_y),
-            self.inner.index(uv_start..uv_end),
-        )
-    }
-
-    pub fn copy_from_slice_y(&self, index: Range<usize>, src: &[u8]) {
-        #[allow(unused_mut)]
-        let mut slice_mut = self.inner.index_mut(index);
-        slice_mut.copy_from_slice(src);
-    }
-
-    pub fn copy_from_slice_uv(&self, index: Range<usize>, src: &[u8]) {
-        let mid = self.inner.len() / 2;
-        #[allow(unused_mut)]
-        let mut slice_mut = self.inner.index_mut(index.start + mid..index.end + mid);
-        slice_mut.copy_from_slice(src);
-    }
-}
-
 /// loopfilter
 #[derive(Default)]
 #[repr(C)]
@@ -387,14 +261,7 @@ pub struct Rav1dFrameContextLf {
     /// rav1g: the CDEF index of the four 64x64 areas of each 128x128 area; upstream keeps it in `mask`,
     /// which the parse for the GPU does not allocate (`ParseSettings::lf_masks` off).
     pub cdef_idx: Vec<[RelaxedAtomic<i8>; 4]>,
-    pub lr_mask: Vec<Av1Restoration>,
-    pub lim_lut: Align16<Av1FilterLUT>,
     pub lvl: [Align16<[[[u8; 2]; 8]; 4]>; 8], /* [8 seg_id][4 dir][8 ref][2 is_gmv] */
-    pub last_sharpness: u8,
-    pub tx_lpf_right_edge: TxLpfRightEdge,
-
-    // in-loop filter per-frame state keeping
-    pub start_of_tile_row: Vec<u8>,
     pub restore_planes: LrRestorePlanes,
 }
 
@@ -472,8 +339,6 @@ pub(crate) struct Rav1dFrameData {
 
     // for scalable references
     pub svc: [[ScalableMotionParams; 2]; 7], /* [2 x,y][7] */
-    pub resize_step: [c_int; 2],             /* y, uv */
-    pub resize_start: [c_int; 2],            /* y, uv */
 
     pub ts: Vec<Rav1dTileState>,
 
@@ -495,7 +360,6 @@ pub(crate) struct Rav1dFrameData {
     pub sbh: c_int,
     pub sb_shift: c_int,
     pub sb_step: c_int,
-    pub sr_sb128w: c_int,
     pub dq: [[[RelaxedAtomic<u16>; 2]; 3]; SegmentId::COUNT], /* [SegmentId::COUNT][3 plane][2 dc/ac] */
     pub qm: [[Option<&'static [u8]>; 3]; 19],                 /* [3 plane][19] */
     pub a: Vec<BlockContext>,                                 /* len = w*tile_rows */
@@ -503,9 +367,7 @@ pub(crate) struct Rav1dFrameData {
     pub jnt_weights: [[u8; 7]; 7],
     pub bitdepth_max: c_int,
 
-    pub frame_thread: Rav1dFrameContextFrameThread,
     pub lf: Rav1dFrameContextLf,
-    pub lowest_pixel_mem: DisjointMut<Vec<[[c_int; 2]; 7]>>,
 }
 
 impl Rav1dFrameData {
@@ -533,19 +395,6 @@ pub struct Rav1dTileStateTiling {
 }
 
 #[derive(Default)]
-#[repr(C)]
-pub struct Rav1dTileStateFrameThread {
-    /// Offset into [`Rav1dFrameContextFrameThread::pal_idx`].
-    pub pal_idx: RelaxedAtomic<u32>,
-
-    /// Offset into [`Rav1dFrameContextFrameThread::cbi`].
-    pub cbi_idx: RelaxedAtomic<u32>,
-
-    /// Offset into [`Rav1dFrameContextFrameThread::cf`].
-    pub cf: RelaxedAtomic<u32>,
-}
-
-#[derive(Default)]
 #[repr(C, align(32))]
 pub struct Rav1dTileStateContext {
     pub cdf: CdfContext,
@@ -562,11 +411,6 @@ pub struct Rav1dTileState {
     /// rav1g: how far the tile is parsed, in superblock rows from the top of the frame (with more than
     /// one frame in parse).
     pub progress: AtomicI32,
-    pub frame_thread: [Rav1dTileStateFrameThread; 2], /* 0: reconstruction, 1: entropy */
-
-    // in fullpel units, [0] = Y, [1] = UV, used for progress requirements
-    // each entry is one tile-sbrow; middle index is refidx
-    pub lowest_pixel: usize,
 
     pub dqmem: [[[RelaxedAtomic<u16>; 2]; 3]; SegmentId::COUNT], /* [SegmentId::COUNT][3 plane][2 dc/ac] */
     pub dq: RelaxedAtomic<TileStateRef>,
@@ -614,82 +458,11 @@ impl AlPal {
     }
 }
 
-pub const COMPINTER_LEN: usize = 128 * 128;
-pub const SEG_MASK_LEN: usize = 128 * 128;
-
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchCompinter {
-    pub compinter: [[i16; COMPINTER_LEN]; 2],
-    pub seg_mask: [u8; SEG_MASK_LEN],
-}
-
-// Larger of the two between `ScratchCompinter` and `[BD::Pixel; 128 * 32]`.
-const SCRATCH_COMPINTER_SIZE: usize = mem::size_of::<ScratchCompinter>();
-pub const SCRATCH_LAP_LEN: usize = 128 * 32;
-
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchLapInter([u8; SCRATCH_COMPINTER_SIZE]);
-
-impl ScratchLapInter {
-    pub fn lap_mut<BD: BitDepth>(&mut self) -> &mut [BD::Pixel; SCRATCH_LAP_LEN] {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-
-    pub fn inter_mut(&mut self) -> &mut ScratchCompinter {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-}
-
-pub const EMU_EDGE_LEN: usize = 320 * (256 + 7);
-// stride=192 for non-SVC, or 320 for SVC
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchEmuEdge([u8; EMU_EDGE_LEN * 2]);
-
-impl ScratchEmuEdge {
-    pub fn buf_mut<BD: BitDepth>(&mut self) -> &mut [BD::Pixel; EMU_EDGE_LEN] {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-}
-
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C)]
-pub struct ScratchInter {
-    pub lap_inter: ScratchLapInter,
-    pub emu_edge: ScratchEmuEdge,
-}
-
 #[derive(FromZeroes, FromBytes, AsBytes)]
 #[repr(C, align(64))]
 pub struct ScratchPal {
     pub pal_order: [[u8; 8]; 64],
     pub pal_ctx: [u8; 64],
-}
-
-pub const SCRATCH_INTER_INTRA_BUF_LEN: usize = 64 * 64;
-
-#[derive(Clone, Copy, FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchInterIntraBuf([u16; SCRATCH_INTER_INTRA_BUF_LEN * 2]);
-
-impl ScratchInterIntraBuf {
-    pub fn buf_mut<BD: BitDepth>(&mut self) -> &mut [BD::Pixel; SCRATCH_INTER_INTRA_BUF_LEN] {
-        FromBytes::mut_from_prefix(AsBytes::as_bytes_mut(&mut self.0)).unwrap()
-    }
-}
-
-pub const SCRATCH_EDGE_LEN: usize = 257;
-
-#[derive(Clone, Copy, FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchEdgeBuf([u8; SCRATCH_EDGE_LEN * 2 + 62]); // 257 Pixel elements + 62 padding bytes
-
-impl ScratchEdgeBuf {
-    pub fn buf_mut<BD: BitDepth>(&mut self) -> &mut [BD::Pixel; SCRATCH_EDGE_LEN] {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
 }
 
 #[derive(Clone, Copy, FromZeroes, FromBytes, AsBytes)]
@@ -706,71 +479,17 @@ impl ScratchPalBuf {
     }
 }
 
-#[derive(Clone, Copy, FromZeroes, FromBytes, AsBytes)]
-#[repr(C)]
-pub struct ScratchInterIntraEdgePal {
-    pub interintra: ScratchInterIntraBuf,
-    pub edge: ScratchEdgeBuf,
-    pub pal: ScratchPalBuf,
-
-    /// For `AsBytes`, so there's no implicit padding.
-    _padding: [u8; 16],
-}
-
-pub const SCRATCH_AC_TXTP_LEN: usize = 32 * 32;
-
-#[derive(Clone, Copy, FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchAcTxtpMap([u8; SCRATCH_AC_TXTP_LEN * 2]);
-
-impl ScratchAcTxtpMap {
-    pub fn ac_mut(&mut self) -> &mut [i16; SCRATCH_AC_TXTP_LEN] {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-
-    pub fn txtp_map(&self) -> &[TxfmType; SCRATCH_AC_TXTP_LEN] {
-        FromBytes::ref_from_prefix(&self.0).unwrap()
-    }
-
-    pub fn txtp_map_mut(&mut self) -> &mut [TxfmType; SCRATCH_AC_TXTP_LEN] {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-}
-
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C)]
-pub struct ScratchInterIntra {
-    pub pal: ScratchPal,
-    pub ac_txtp_map: ScratchAcTxtpMap,
-    pub pal_idx_y: [u8; 32 * 64],
-    pub pal_idx_uv: [u8; 64 * 64], // also used as pre-pack scratch buffer
-    pub interintra_edge_pal: ScratchInterIntraEdgePal,
-}
-
-// Larger of the two between `ScratchInter` and `ScratchInterIntra`.
-const SCRATCH_SIZE: usize = mem::size_of::<ScratchInter>();
+/// What a thread keeps of the block it reads (rav1g: upstream's scratch buffers without those of the
+/// reconstruction pass).
 #[derive(FromZeroes)]
 #[repr(C)]
-pub struct TaskContextScratch([u8; SCRATCH_SIZE]);
-
-impl TaskContextScratch {
-    pub fn inter_mut(&mut self) -> &mut ScratchInter {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-
-    pub fn inter_intra(&self) -> &ScratchInterIntra {
-        FromBytes::ref_from_prefix(&self.0).unwrap()
-    }
-
-    pub fn inter_intra_mut(&mut self) -> &mut ScratchInterIntra {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-}
-
-#[derive(Default)]
-#[repr(C)]
-pub struct Rav1dTaskContextFrameThread {
-    pub pass: c_int,
+pub struct TaskContextScratch {
+    pub pal: ScratchPal,
+    /// The transform type of each 4x4 of the 128x128 area, from which the chroma blocks take theirs.
+    pub txtp_map: [TxfmType; 32 * 32],
+    /// The color index map of the palette block, plane by plane.
+    pub pal_idx: [u8; 64 * 64],
+    pub pal_colors: ScratchPalBuf,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -794,13 +513,11 @@ pub(crate) struct Rav1dTaskContext {
     pub warpmv: Rav1dWarpedMotionParams,
     /// Index into the relevant `Rav1dFrameContext::lf.mask` array.
     pub lf_mask: Option<usize>,
-    pub top_pre_cdef_toggle: c_int,
     pub cur_sb_cdef_idx: usize, // index into `Rav1dFrameContext::lf.mask.cdef_idx`
     // for chroma sub8x8, we need to know the filter for all 4 subblocks in
     // a 4x4 area, but the top/left one can go out of cache already, so this
     // keeps it accessible
     pub tl_4x4_filter: Filter2d,
-    pub frame_thread: Rav1dTaskContextFrameThread,
 }
 
 impl Rav1dTaskContext {
@@ -817,10 +534,8 @@ impl Rav1dTaskContext {
             scratch: FromZeroes::new_zeroed(),
             warpmv: Default::default(),
             lf_mask: Default::default(),
-            top_pre_cdef_toggle: Default::default(),
             cur_sb_cdef_idx: Default::default(),
             tl_4x4_filter: Default::default(),
-            frame_thread: Default::default(),
         }
     }
 }
