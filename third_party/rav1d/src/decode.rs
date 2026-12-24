@@ -6,7 +6,7 @@ use std::{array, cmp, iter, mem};
 use libc::ptrdiff_t;
 use strum::EnumCount;
 
-use crate::align::{Align16, AlignedVec64};
+use crate::align::{Align16, Align8, AlignedVec64};
 use crate::c_arc::CArc;
 use crate::cdf::{
     rav1d_cdf_thread_alloc, rav1d_cdf_thread_copy, rav1d_cdf_thread_init_static,
@@ -896,17 +896,964 @@ fn splat_intraref(
     c.dsp.refmvs.splat_mv.call(rf, &t.rt, &tmpl, t.b, bw4, bh4);
 }
 
-fn decode_b(
+#[cold]
+#[inline(never)]
+fn decode_seg_id_preskip(
+    t: &Rav1dTaskContext,
+    f: &Rav1dFrameData,
+    ts_c: &mut Rav1dTileStateContext,
+    frame_hdr: &Rav1dFrameHeader,
+    ta: &BlockContext,
+    bx4: c_int,
+    by4: c_int,
+    w4: c_int,
+    h4: c_int,
+    have_top: bool,
+    have_left: bool,
+) -> (SegmentId, bool) {
+    let mut seg_pred = false;
+    let seg_id = if frame_hdr.segmentation.temporal != 0 && {
+        let index = *ta.seg_pred.index(bx4 as usize) + *t.l.seg_pred.index(by4 as usize);
+        seg_pred = rav1d_msac_decode_bool_adapt(
+            &mut ts_c.msac,
+            &mut ts_c.cdf.mi.seg_pred.0[index as usize],
+        );
+        seg_pred
+    } {
+        // temporal predicted seg_id
+        f.prev_segmap
+            .as_ref()
+            .map(|prev_segmap| {
+                get_prev_frame_segid(frame_hdr, t.b, w4, h4, &prev_segmap.inner, f.b4_stride)
+            })
+            .unwrap_or_default()
+    } else {
+        let (pred_seg_id, seg_ctx) = get_cur_frame_segid(
+            t.b,
+            have_top,
+            have_left,
+            &f.cur_segmap.as_ref().unwrap().inner,
+            f.b4_stride as usize,
+        );
+        let diff = rav1d_msac_decode_symbol_adapt8(
+            &mut ts_c.msac,
+            &mut ts_c.cdf.m.seg_id[seg_ctx as usize],
+            SegmentId::COUNT as u8 - 1,
+        );
+        let last_active_seg_id_plus1 =
+            (frame_hdr.segmentation.seg_data.last_active_segid + 1) as u8;
+        let mut seg_id = neg_deinterleave(diff as u8, pred_seg_id, last_active_seg_id_plus1);
+        if seg_id >= last_active_seg_id_plus1 {
+            seg_id = 0; // error?
+        }
+        SegmentId::new(seg_id).unwrap_or_default() // error?
+    };
+
+    if debug_block_info!(f, t.b) {
+        println!("Post-segid[preskip;{}]: r={}", seg_id, ts_c.msac.rng);
+    }
+
+    (seg_id, seg_pred)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_seg_id_postskip(
+    t: &Rav1dTaskContext,
+    f: &Rav1dFrameData,
+    ts_c: &mut Rav1dTileStateContext,
+    frame_hdr: &Rav1dFrameHeader,
+    ta: &BlockContext,
+    bx4: c_int,
+    by4: c_int,
+    w4: c_int,
+    h4: c_int,
+    have_top: bool,
+    have_left: bool,
+    skip: u8,
+) -> (SegmentId, bool) {
+    let mut seg_pred = false;
+    let seg_id = if skip == 0 && frame_hdr.segmentation.temporal != 0 && {
+        let index = *ta.seg_pred.index(bx4 as usize) + *t.l.seg_pred.index(by4 as usize);
+        seg_pred = rav1d_msac_decode_bool_adapt(
+            &mut ts_c.msac,
+            &mut ts_c.cdf.mi.seg_pred.0[index as usize],
+        );
+        seg_pred
+    } {
+        // temporal predicted seg_id
+        f.prev_segmap
+            .as_ref()
+            .map(|prev_segmap| {
+                get_prev_frame_segid(frame_hdr, t.b, w4, h4, &prev_segmap.inner, f.b4_stride)
+            })
+            .unwrap_or_default()
+    } else {
+        let (pred_seg_id, seg_ctx) = get_cur_frame_segid(
+            t.b,
+            have_top,
+            have_left,
+            &f.cur_segmap.as_ref().unwrap().inner,
+            f.b4_stride as usize,
+        );
+        if skip != 0 {
+            pred_seg_id
+        } else {
+            let diff = rav1d_msac_decode_symbol_adapt8(
+                &mut ts_c.msac,
+                &mut ts_c.cdf.m.seg_id[seg_ctx as usize],
+                SegmentId::COUNT as u8 - 1,
+            );
+            let last_active_seg_id_plus1 =
+                (frame_hdr.segmentation.seg_data.last_active_segid + 1) as u8;
+            let mut seg_id = neg_deinterleave(diff as u8, pred_seg_id, last_active_seg_id_plus1);
+            if seg_id >= last_active_seg_id_plus1 {
+                seg_id = 0; // error?
+            }
+            SegmentId::new(seg_id).unwrap_or_default() // error?
+        }
+    };
+
+    if debug_block_info!(f, t.b) {
+        println!("Post-segid[postskip;{}]: r={}", seg_id, ts_c.msac.rng);
+    }
+
+    (seg_id, seg_pred)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_cdef_idx(
+    f: &Rav1dFrameData,
+    t: &Rav1dTaskContext,
+    ts_c: &mut Rav1dTileStateContext,
+    frame_hdr: &Rav1dFrameHeader,
+    cur_idx: usize,
+    bw4: c_int,
+    bh4: c_int,
+) {
+    let cdef_idx = &f.lf.cdef_idx[t.lf_mask.unwrap()];
+    let v = rav1d_msac_decode_bools(&mut ts_c.msac, frame_hdr.cdef.n_bits) as i8;
+    cdef_idx[cur_idx].set(v);
+    if bw4 > 16 {
+        cdef_idx[cur_idx + 1].set(v);
+    }
+    if bh4 > 16 {
+        cdef_idx[cur_idx + 2].set(v);
+    }
+    if bw4 == 32 && bh4 == 32 {
+        cdef_idx[cur_idx + 3].set(v);
+    }
+
+    if debug_block_info!(f, t.b) {
+        println!(
+            "Post-cdef_idx[{}]: r={}",
+            cdef_idx[t.cur_sb_cdef_idx].get(),
+            ts_c.msac.rng
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn decode_delta_q_lf(
+    f: &Rav1dFrameData,
+    t: &Rav1dTaskContext,
+    ts: &Rav1dTileState,
+    ts_c: &mut Rav1dTileStateContext,
+    seq_hdr: &Rav1dSequenceHeader,
+    frame_hdr: &Rav1dFrameHeader,
+    bs: BlockSize,
+    skip: u8,
+) {
+    let prev_qidx = ts.last_qidx.get();
+    let have_delta_q = frame_hdr.delta.q.present != 0
+        && (bs
+            != (if seq_hdr.sb128 != 0 {
+                BlockSize::Bs128x128
+            } else {
+                BlockSize::Bs64x64
+            })
+            || skip == 0);
+
+    let prev_delta_lf = ts.last_delta_lf.get();
+
+    if have_delta_q {
+        let mut delta_q =
+            rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut ts_c.cdf.m.delta_q.0, 3) as c_int;
+        if delta_q == 3 {
+            let n_bits = 1 + rav1d_msac_decode_bools(&mut ts_c.msac, 3) as u8;
+            delta_q =
+                (rav1d_msac_decode_bools(&mut ts_c.msac, n_bits) + 1 + (1 << n_bits)) as c_int;
+        }
+        if delta_q != 0 {
+            if rav1d_msac_decode_bool_equi(&mut ts_c.msac) {
+                delta_q = -delta_q;
+            }
+            delta_q *= 1 << frame_hdr.delta.q.res_log2;
+        }
+        let last_qidx = clip(ts.last_qidx.get() as c_int + delta_q, 1, 255);
+        ts.last_qidx.set(last_qidx);
+        if debug_block_info!(f, t.b) {
+            println!(
+                "Post-delta_q[{}->{}]: r={}",
+                delta_q, last_qidx, ts_c.msac.rng
+            );
+        }
+
+        if frame_hdr.delta.lf.present != 0 {
+            let n_lfs = if frame_hdr.delta.lf.multi != 0 {
+                if f.cur.p.layout != Rav1dPixelLayout::I400 {
+                    4
+                } else {
+                    2
+                }
+            } else {
+                1
+            };
+
+            let mut last_delta_lf = ts.last_delta_lf.get();
+            for i in 0..n_lfs as usize {
+                let delta_lf_index = i + frame_hdr.delta.lf.multi as usize;
+                let mut delta_lf = rav1d_msac_decode_symbol_adapt4(
+                    &mut ts_c.msac,
+                    &mut ts_c.cdf.m.delta_lf[delta_lf_index],
+                    3,
+                ) as c_int;
+                if delta_lf == 3 {
+                    let n_bits = 1 + rav1d_msac_decode_bools(&mut ts_c.msac, 3) as u8;
+                    delta_lf = (rav1d_msac_decode_bools(&mut ts_c.msac, n_bits) + 1 + (1 << n_bits))
+                        as c_int;
+                }
+                if delta_lf != 0 {
+                    if rav1d_msac_decode_bool_equi(&mut ts_c.msac) {
+                        delta_lf = -delta_lf;
+                    }
+                    delta_lf *= 1 << frame_hdr.delta.lf.res_log2;
+                }
+                last_delta_lf[i] = clip(last_delta_lf[i] as c_int + delta_lf, -63, 63);
+                if debug_block_info!(f, t.b) {
+                    println!("Post-delta_lf[{}:{}]: r={}", i, delta_lf, ts_c.msac.rng);
+                }
+            }
+            ts.last_delta_lf.set(last_delta_lf);
+        }
+    }
+    let last_qidx = ts.last_qidx.get();
+    if last_qidx == frame_hdr.quant.yac {
+        // assign frame-wide q values to this sb
+        ts.dq.set(TileStateRef::Frame);
+    } else if last_qidx != prev_qidx {
+        // find sb-specific quant parameters
+        init_quant_tables(seq_hdr, frame_hdr, last_qidx, &ts.dqmem);
+        ts.dq.set(TileStateRef::Local);
+    }
+    let last_delta_lf = ts.last_delta_lf.get();
+    if last_delta_lf == [0, 0, 0, 0] {
+        // assign frame-wide lf values to this sb
+        ts.lflvl.set(TileStateRef::Frame);
+    } else if last_delta_lf != prev_delta_lf {
+        // find sb-specific lf lvl parameters
+        rav1d_calc_lf_values(
+            &mut (*ts.lflvlmem.try_write().unwrap()),
+            frame_hdr,
+            &last_delta_lf,
+        );
+        ts.lflvl.set(TileStateRef::Local);
+    }
+}
+
+#[inline(never)]
+fn decode_cfl_alpha(
+    f: &Rav1dFrameData,
+    t: &Rav1dTaskContext,
+    ts_c: &mut Rav1dTileStateContext,
+) -> [i8; 2] {
+    let sign = rav1d_msac_decode_symbol_adapt8(&mut ts_c.msac, &mut ts_c.cdf.m.cfl_sign.0, 7) + 1;
+    let sign_u = (sign as u16 * 0x56 >> 8) as u8;
+    let sign_v = sign - sign_u * 3;
+    assert!(sign_u == sign / 3);
+    let sign_uv = [sign_u, sign_v];
+    let cfl_alpha = array::from_fn(|i| {
+        if sign_uv[i] == 0 {
+            return 0;
+        }
+        let ctx = (sign_uv[i] == 2) as usize * 3 + sign_uv[1 - i] as usize;
+        let cfl_alpha =
+            rav1d_msac_decode_symbol_adapt16(&mut ts_c.msac, &mut ts_c.cdf.m.cfl_alpha[ctx], 15)
+                as i8
+                + 1;
+        if sign_uv[i] == 1 {
+            -cfl_alpha
+        } else {
+            cfl_alpha
+        }
+    });
+    if debug_block_info!(f, t.b) {
+        println!(
+            "Post-uvalphas[{}/{}]: r={}",
+            cfl_alpha[0], cfl_alpha[1], ts_c.msac.rng,
+        );
+    }
+    cfl_alpha
+}
+
+#[cold]
+#[inline(never)]
+fn decode_pal_mode(
+    t: &mut Rav1dTaskContext,
+    f: &Rav1dFrameData,
+    ts_c: &mut Rav1dTileStateContext,
+    ta: &BlockContext,
+    b_dim: &[u8; 4],
+    y_mode: u8,
+    uv_mode: u8,
+    has_chroma: bool,
+    bx4: usize,
+    by4: usize,
+) -> [u8; 2] {
+    let mut pal_sz = [0; 2];
+    let sz_ctx = b_dim[2] + b_dim[3] - 2;
+    if y_mode == DC_PRED {
+        let pal_ctx = (*ta.pal_sz.index(bx4) > 0) as usize + (*t.l.pal_sz.index(by4) > 0) as usize;
+        let use_y_pal = rav1d_msac_decode_bool_adapt(
+            &mut ts_c.msac,
+            &mut ts_c.cdf.m.pal_y[sz_ctx as usize][pal_ctx],
+        );
+        if debug_block_info!(f, t.b) {
+            println!("Post-y_pal[{}]: r={}", use_y_pal, ts_c.msac.rng);
+        }
+        if use_y_pal {
+            pal_sz[0] = (f.bd_fn.read_pal_plane)(t, f, ts_c, false, sz_ctx, bx4, by4);
+        }
+    }
+
+    if has_chroma && uv_mode == DC_PRED {
+        let pal_ctx = pal_sz[0] > 0;
+        let use_uv_pal = rav1d_msac_decode_bool_adapt(
+            &mut ts_c.msac,
+            &mut ts_c.cdf.m.pal_uv[pal_ctx as usize],
+        );
+        if debug_block_info!(f, t.b) {
+            println!("Post-uv_pal[{}]: r={}", use_uv_pal, ts_c.msac.rng);
+        }
+        if use_uv_pal {
+            // see aomedia bug 2183 for why we use luma coordinates
+            pal_sz[1] = (f.bd_fn.read_pal_uv)(t, f, ts_c, sz_ctx, bx4, by4);
+        }
+    }
+    pal_sz
+}
+
+#[cold]
+#[inline(never)]
+fn decode_filter_intra(
+    f: &Rav1dFrameData,
+    t: &Rav1dTaskContext,
+    ts_c: &mut Rav1dTileStateContext,
+    bs: BlockSize,
+    mut y_mode: u8,
+    mut y_angle: i8,
+) -> (u8, i8) {
+    let is_filter = rav1d_msac_decode_bool_adapt(
+        &mut ts_c.msac,
+        &mut ts_c.cdf.m.use_filter_intra[bs as usize],
+    );
+    if is_filter {
+        y_mode = FILTER_PRED as u8;
+        y_angle =
+            rav1d_msac_decode_symbol_adapt8(&mut ts_c.msac, &mut ts_c.cdf.m.filter_intra.0, 4)
+                as i8;
+    }
+    if debug_block_info!(f, t.b) {
+        println!(
+            "Post-filterintramode[{}/{}]: r={}",
+            y_mode, y_angle, ts_c.msac.rng,
+        );
+    }
+    (y_mode, y_angle)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_pal_indices(
+    c: &Rav1dContext,
+    f: &Rav1dFrameData,
+    t: &mut Rav1dTaskContext,
+    ts_c: &mut Rav1dTileStateContext,
+    bs: BlockSize,
+    pal_sz: [u8; 2],
+    has_chroma: bool,
+    w4: c_int,
+    h4: c_int,
+    bw4: c_int,
+    bh4: c_int,
+    cw4: c_int,
+    ch4: c_int,
+    cbw4: c_int,
+    cbh4: c_int,
+) {
+    if pal_sz[0] != 0 {
+        let scratch = &mut t.scratch;
+        read_pal_indices(
+            ts_c,
+            &mut scratch.pal,
+            &mut scratch.pal_idx,
+            pal_sz[0],
+            false,
+            w4,
+            h4,
+            bw4,
+        );
+        parse_palette(c, f, t, bs, 0, pal_sz[0], w4, h4, bw4, bh4);
+        if debug_block_info!(f, t.b) {
+            println!("Post-y-pal-indices: r={}", ts_c.msac.rng);
+        }
+    }
+
+    if has_chroma && pal_sz[1] != 0 {
+        let scratch = &mut t.scratch;
+        read_pal_indices(
+            ts_c,
+            &mut scratch.pal,
+            &mut scratch.pal_idx,
+            pal_sz[1],
+            true,
+            cw4,
+            ch4,
+            cbw4,
+        );
+        parse_palette(c, f, t, bs, 1, pal_sz[1], cw4, ch4, cbw4, cbh4);
+        if debug_block_info!(f, t.b) {
+            println!("Post-uv-pal-indices: r={}", ts_c.msac.rng);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn create_lf_mask_intra_block(
+    f: &Rav1dFrameData,
+    t: &mut Rav1dTaskContext,
+    ts: &Rav1dTileState,
+    ta: &BlockContext,
+    b: &Av1Block,
+    bs: BlockSize,
+    tx: TxfmSize,
+    bw4: c_int,
+    bh4: c_int,
+    bx4: c_int,
+    by4: c_int,
+    cbw4: c_int,
+    cbh4: c_int,
+    cbx4: c_int,
+    cby4: c_int,
+    has_chroma: bool,
+) {
+    let lflvl = match ts.lflvl.get() {
+        TileStateRef::Frame => &f.lf.lvl,
+        TileStateRef::Local => &*ts.lflvlmem.try_read().unwrap(),
+    };
+    let mut a_uv_guard;
+    let mut l_uv_guard;
+    rav1d_create_lf_mask_intra(
+        &f.lf.mask[t.lf_mask.unwrap()],
+        &f.lf.level,
+        f.b4_stride,
+        &lflvl[b.seg_id.get()],
+        t.b,
+        f.w4,
+        f.h4,
+        bs,
+        tx,
+        b.uvtx,
+        f.cur.p.layout,
+        &mut ta.tx_lpf_y.index_mut((bx4 as usize.., ..bw4 as usize)),
+        &mut t.l.tx_lpf_y.index_mut((by4 as usize.., ..bh4 as usize)),
+        if has_chroma {
+            a_uv_guard = ta.tx_lpf_uv.index_mut((cbx4 as usize.., ..cbw4 as usize));
+            l_uv_guard = t.l.tx_lpf_uv.index_mut((cby4 as usize.., ..cbh4 as usize));
+            Some((&mut a_uv_guard, &mut l_uv_guard))
+        } else {
+            None
+        },
+    );
+}
+
+#[inline(always)]
+unsafe fn rmw_u8<T: Copy>(buf: &DisjointMut<Align8<[T; 32]>>, base: usize, mask: u64, val: T) {
+    const { assert!(mem::size_of::<T>() == 1 && mem::align_of::<T>() == 1) };
+    // SAFETY: `val` is 1 byte with alignment 1; reading its raw byte preserves its representation.
+    // `buf` is `Align8<[T; 32]>` and `base` is a multiple of 8 with `base + 8 <= 32`.
+    unsafe {
+        let byte = std::ptr::read((&raw const val).cast::<u8>());
+        let splat = (byte as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let mut guard = buf.index_mut(base..base + 8);
+        let ptr = guard.as_mut_ptr().cast::<u64>();
+        ptr.write((ptr.read() & !mask) | (splat & mask));
+    }
+}
+
+#[inline(always)]
+unsafe fn rmw_slice_u8(buf: &mut [u8; 32], base: usize, mask: u64, val: u8) {
+    // SAFETY: `base + 8 <= 32`.
+    unsafe {
+        let splat = (val as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let ptr = buf.as_mut_ptr().add(base).cast::<u64>();
+        ptr.write_unaligned((ptr.read_unaligned() & !mask) | (splat & mask));
+    }
+}
+
+#[inline(never)]
+fn update_intra_ctx(
+    t: &mut Rav1dTaskContext,
+    ta: &BlockContext,
+    is_inter_or_switch: bool,
+    y_mode_nofilt: u8,
+    pal_sz: [u8; 2],
+    has_chroma: bool,
+    seg_pred: bool,
+    skip: u8,
+    lw: u8,
+    lh: u8,
+    bx4: usize,
+    by4: usize,
+    bw4: usize,
+    bh4: usize,
+) {
+    // see aomedia bug 2183 for why we use luma coordinates here
+    let pal_uv = if has_chroma { pal_sz[1] } else { 0 };
+    let seg_pred_u8 = u8::from(seg_pred);
+    for (dir, lw_lh, dir_index, off, len) in [(&t.l, lh, 1, by4, bh4), (ta, lw, 0, bx4, bw4)] {
+        // TODO check unwrap is optimized out
+        let tx = TxfmSize::from_repr(lw_lh as _).unwrap();
+        let tx_intra = lw_lh as i8;
+        if len <= 8 {
+            let base = off & 24;
+            let mask = (u64::MAX >> (64 - len * 8)) << ((off & 7) * 8);
+            // SAFETY: `len` is in 1..=8 and `off` is `len`-aligned in 0..32, so `off..off + len`
+            // lies within `base..base + 8 <= 32`, and no element is concurrently borrowed.
+            unsafe {
+                rmw_u8(&dir.tx_intra, base, mask, tx_intra);
+                rmw_u8(&dir.tx, base, mask, tx);
+                rmw_u8(&dir.mode, base, mask, y_mode_nofilt);
+                rmw_u8(&dir.pal_sz, base, mask, pal_sz[0]);
+                rmw_u8(&dir.seg_pred, base, mask, seg_pred_u8);
+                rmw_u8(&dir.skip_mode, base, mask, 0);
+                rmw_u8(&dir.intra, base, mask, 1);
+                rmw_u8(&dir.skip, base, mask, skip);
+                rmw_slice_u8(&mut t.pal_sz_uv[dir_index], base, mask, pal_uv);
+                if is_inter_or_switch {
+                    rmw_u8(&dir.comp_type, base, mask, None);
+                    rmw_u8(&dir.r#ref[0], base, mask, -1);
+                    rmw_u8(&dir.r#ref[1], base, mask, -1);
+                    rmw_u8(&dir.filter[0], base, mask, Rav1dFilterMode::N_SWITCHABLE_FILTERS);
+                    rmw_u8(&dir.filter[1], base, mask, Rav1dFilterMode::N_SWITCHABLE_FILTERS);
+                }
+            }
+        } else {
+            dir.tx_intra.index_mut(off..off + len).fill(tx_intra);
+            dir.tx.index_mut(off..off + len).fill(tx);
+            dir.mode.index_mut(off..off + len).fill(y_mode_nofilt);
+            dir.pal_sz.index_mut(off..off + len).fill(pal_sz[0]);
+            dir.seg_pred.index_mut(off..off + len).fill(seg_pred_u8);
+            dir.skip_mode.index_mut(off..off + len).fill(0);
+            dir.intra.index_mut(off..off + len).fill(1);
+            dir.skip.index_mut(off..off + len).fill(skip);
+            t.pal_sz_uv[dir_index][off..off + len].fill(pal_uv);
+            if is_inter_or_switch {
+                dir.comp_type.index_mut(off..off + len).fill(None);
+                dir.r#ref[0].index_mut(off..off + len).fill(-1);
+                dir.r#ref[1].index_mut(off..off + len).fill(-1);
+                dir.filter[0]
+                    .index_mut(off..off + len)
+                    .fill(Rav1dFilterMode::N_SWITCHABLE_FILTERS);
+                dir.filter[1]
+                    .index_mut(off..off + len)
+                    .fill(Rav1dFilterMode::N_SWITCHABLE_FILTERS);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn copy_pal_blocks(
+    t: &mut Rav1dTaskContext,
+    f: &Rav1dFrameData,
+    pal_sz: [u8; 2],
+    has_chroma: bool,
+    bx4: usize,
+    by4: usize,
+    bw4: usize,
+    bh4: usize,
+) {
+    if pal_sz[0] != 0 {
+        (f.bd_fn.copy_pal_block_y)(t, f, bx4, by4, bw4, bh4);
+    }
+    if has_chroma && pal_sz[1] != 0 {
+        (f.bd_fn.copy_pal_block_uv)(t, f, bx4, by4, bw4, bh4);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn decode_intrabc_b(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &Rav1dFrameData,
     ts_c: &mut Rav1dTileStateContext,
-    bl: BlockLevel,
+    ts: &Rav1dTileState,
+    ta: &BlockContext,
+    seq_hdr: &Rav1dSequenceHeader,
+    frame_hdr: &Rav1dFrameHeader,
+    b: &mut Av1Block,
     bs: BlockSize,
-    bp: BlockPartition,
+    b_dim: &[u8; 4],
     intra_edge_flags: EdgeFlags,
+    bx4: c_int,
+    by4: c_int,
+    bw4: c_int,
+    bh4: c_int,
+    ss_hor: c_int,
+    ss_ver: c_int,
+    has_chroma: bool,
+    seg_pred: bool,
 ) -> Result<(), ()> {
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    // intra block copy
+    let mut mvstack = [Default::default(); 8];
+    let mut n_mvs = 0;
+    let mut ctx = 0;
+    rav1d_refmvs_find(
+        &t.rt,
+        &f.rf,
+        &mut mvstack,
+        &mut n_mvs,
+        &mut ctx,
+        [0, -1].into(),
+        bs,
+        intra_edge_flags,
+        t.b.y,
+        t.b.x,
+        frame_hdr,
+    );
+
+    let mut r#ref = if mvstack[0].mv.mv[0] != Mv::ZERO {
+        mvstack[0].mv.mv[0]
+    } else if mvstack[1].mv.mv[0] != Mv::ZERO {
+        mvstack[1].mv.mv[0]
+    } else if t.b.y - (16 << seq_hdr.sb128) < ts.tiling.row_start {
+        Mv {
+            y: 0,
+            x: (-(512 << seq_hdr.sb128) - 2048) as i16,
+        }
+    } else {
+        Mv {
+            y: -(512 << seq_hdr.sb128) as i16,
+            x: 0,
+        }
+    };
+
+    read_mv_residual(ts_c, &mut r#ref, -1);
+
+    // clip intrabc motion vector to decoded parts of current tile
+    let mut border_left = ts.tiling.col_start * 4;
+    let mut border_top = ts.tiling.row_start * 4;
+    if has_chroma {
+        if bw4 < 2 && ss_hor != 0 {
+            border_left += 4;
+        }
+        if bh4 < 2 && ss_ver != 0 {
+            border_top += 4;
+        }
+    }
+    let mut src_left = t.b.x * 4 + (r#ref.x as c_int >> 3);
+    let mut src_top = t.b.y * 4 + (r#ref.y as c_int >> 3);
+    let mut src_right = src_left + bw4 * 4;
+    let mut src_bottom = src_top + bh4 * 4;
+    let border_right = (ts.tiling.col_end + (bw4 - 1) & !(bw4 - 1)) * 4;
+
+    // check against left or right tile boundary and adjust if necessary
+    if src_left < border_left {
+        src_right += border_left - src_left;
+        src_left += border_left - src_left;
+    } else if src_right > border_right {
+        src_left -= src_right - border_right;
+        src_right -= src_right - border_right;
+    }
+    // check against top tile boundary and adjust if necessary
+    if src_top < border_top {
+        src_bottom += border_top - src_top;
+        src_top += border_top - src_top;
+    }
+
+    let sbx = t.b.x >> 4 + seq_hdr.sb128 << 6 + seq_hdr.sb128;
+    let sby = t.b.y >> 4 + seq_hdr.sb128 << 6 + seq_hdr.sb128;
+    let sb_size = 1 << 6 + seq_hdr.sb128;
+    // check for overlap with current superblock
+    if src_bottom > sby && src_right > sbx {
+        if src_top - border_top >= src_bottom - sby {
+            // if possible move src up into the previous suberblock row
+            src_top -= src_bottom - sby;
+            src_bottom -= src_bottom - sby;
+        } else if src_left - border_left >= src_right - sbx {
+            // if possible move src left into the previous suberblock
+            src_left -= src_right - sbx;
+            src_right -= src_right - sbx;
+        }
+    }
+    // move src up if it is below current superblock row
+    if src_bottom > sby + sb_size {
+        src_top -= src_bottom - (sby + sb_size);
+        src_bottom -= src_bottom - (sby + sb_size);
+    }
+    // error out if mv still overlaps with the current superblock
+    if src_bottom > sby && src_right > sbx {
+        // rav1g: the reason, for the sink.
+        f.parse_failure
+            .record(ParseError::IntrabcVector, Some((t.ts, t.b.x, t.b.y)));
+        return Err(());
+    }
+
+    let prev_ref = r#ref;
+    let r#ref = Mv {
+        x: ((src_left - t.b.x * 4) * 8) as i16,
+        y: ((src_top - t.b.y * 4) * 8) as i16,
+    };
+
+    if debug_block_info!(f, t.b) {
+        println!(
+            "Post-dmv[{}/{},ref={}/{}|{}/{}]: r={}",
+            r#ref.y,
+            r#ref.x,
+            prev_ref.y,
+            prev_ref.x,
+            mvstack[0].mv.mv[0].y,
+            mvstack[0].mv.mv[0].x,
+            ts_c.msac.rng,
+        );
+    }
+
+    let VarTx {
+        uvtx,
+        max_ytx,
+        tx_split0,
+        tx_split1,
+    } = read_vartx_tree(t, f, ts_c, b, bs, bx4, by4);
+
+    let filter2d = Filter2d::Bilinear;
+
+    b.uvtx = uvtx;
+    let inter = Av1BlockInter {
+        nd: Av1BlockInter1d {
+            mv: [r#ref, Default::default()],
+            ..Default::default()
+        }
+        .into(),
+        comp_type: Default::default(),
+        inter_mode: Default::default(),
+        motion_mode: Default::default(),
+        drl_idx: Default::default(),
+        r#ref: Default::default(),
+        max_ytx,
+        filter2d,
+        interintra_type: Default::default(),
+        tx_split0,
+        tx_split1,
+    };
+    b.ii = Av1BlockIntraInter::Inter(inter);
+
+    // reconstruction
+    parse_block(c, f, t, bs, b, true, seg_pred);
+    rav1d_read_coef_blocks(c, f, t, ts_c, bs, b)?;
+
+    splat_intrabc_mv(c, t, &f.rf, bs, r#ref, bw4 as usize, bh4 as usize);
+
+    CaseSet::<32, false>::many(
+        [(&t.l, 1), (ta, 0)],
+        [bh4 as usize, bw4 as usize],
+        [by4 as usize, bx4 as usize],
+        #[inline(always)]
+        |case, (dir, dir_index)| {
+            case.set_disjoint(&dir.tx_intra, b_dim[2 + dir_index] as i8);
+            case.set_disjoint(&dir.mode, DC_PRED);
+            case.set_disjoint(&dir.pal_sz, 0);
+            // see aomedia bug 2183 for why this is outside `if has_chroma {}`
+            case.set(&mut t.pal_sz_uv[dir_index], 0);
+            case.set_disjoint(&dir.seg_pred, seg_pred.into());
+            case.set_disjoint(&dir.skip_mode, 0);
+            case.set_disjoint(&dir.intra, 0);
+            case.set_disjoint(&dir.skip, b.skip);
+        },
+    );
+
+    Ok(())
+}
+
+struct DecodedInter {
+    nd: Av1BlockInterNd,
+    comp_type: Option<CompInterType>,
+    inter_mode: u8,
+    motion_mode: MotionMode,
+    drl_idx: DrlProximity,
+    r#ref: [i8; 2],
+    interintra_type: Option<InterIntraType>,
+}
+
+#[inline(never)]
+fn decode_skip_mode_b(
+    t: &Rav1dTaskContext,
+    f: &Rav1dFrameData,
+    frame_hdr: &Rav1dFrameHeader,
+    bs: BlockSize,
+    intra_edge_flags: EdgeFlags,
+) -> DecodedInter {
+    let r#ref = [
+        frame_hdr.skip_mode.refs[0] as i8,
+        frame_hdr.skip_mode.refs[1] as i8,
+    ];
+    let comp_type = CompInterType::Avg;
+    let inter_mode = NEARESTMV_NEARESTMV;
+    let drl_idx = DrlProximity::Nearest;
+
+    let mut mvstack = [Default::default(); 8];
+    let mut n_mvs = 0;
+    let mut ctx = 0;
+    rav1d_refmvs_find(
+        &t.rt,
+        &f.rf,
+        &mut mvstack,
+        &mut n_mvs,
+        &mut ctx,
+        [r#ref[0] + 1, r#ref[1] + 1].into(),
+        bs,
+        intra_edge_flags,
+        t.b.y,
+        t.b.x,
+        frame_hdr,
+    );
+
+    let mut mv1d = mvstack[0].mv.mv;
+    fix_mv_precision(frame_hdr, &mut mv1d[0]);
+    fix_mv_precision(frame_hdr, &mut mv1d[1]);
+    let mv1d = mv1d;
+    if debug_block_info!(f, t.b) {
+        println!(
+            "Post-skipmodeblock[mv=1:y={},x={},2:y={},x={},refs={}+{}",
+            mv1d[0].y, mv1d[0].x, mv1d[1].y, mv1d[1].x, r#ref[0], r#ref[1],
+        );
+    }
+
+    DecodedInter {
+        nd: Av1BlockInter1d {
+            mv: mv1d,
+            ..Default::default()
+        }
+        .into(),
+        comp_type: Some(comp_type),
+        inter_mode,
+        motion_mode: Default::default(),
+        drl_idx,
+        r#ref,
+        interintra_type: None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn decode_seg_wedge(
+    f: &Rav1dFrameData,
+    t: &Rav1dTaskContext,
+    ts_c: &mut Rav1dTileStateContext,
+    bs: BlockSize,
+) -> (CompInterType, u8, bool) {
+    let mut wedge_idx = Default::default();
+    let comp_type = if WEDGE_ALLOWED_MASK & (1 << bs as u8) != 0 {
+        let ctx = DAV1D_WEDGE_CTX_LUT[bs as usize] as usize;
+        let comp_type =
+            if rav1d_msac_decode_bool_adapt(&mut ts_c.msac, &mut ts_c.cdf.mi.wedge_comp[ctx]) {
+                CompInterType::Seg
+            } else {
+                CompInterType::Wedge
+            };
+        if comp_type == CompInterType::Wedge {
+            wedge_idx = rav1d_msac_decode_symbol_adapt16(
+                &mut ts_c.msac,
+                &mut ts_c.cdf.mi.wedge_idx[ctx],
+                15,
+            ) as u8;
+        }
+        comp_type
+    } else {
+        CompInterType::Seg
+    };
+
+    let mask_sign = rav1d_msac_decode_bool_equi(&mut ts_c.msac);
+    if debug_block_info!(f, t.b) {
+        println!(
+            "Post-seg/wedge[{},wedge_idx={},sign={}]: r={}",
+            comp_type == CompInterType::Wedge,
+            wedge_idx,
+            mask_sign,
+            ts_c.msac.rng,
+        );
+    }
+
+    (comp_type, wedge_idx, mask_sign)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_interintra(
+    ts_c: &mut Rav1dTileStateContext,
+    bs: BlockSize,
+    ii_sz_grp: c_int,
+) -> (InterIntraPredMode, Option<InterIntraType>, u8) {
+    let mut wedge_idx = Default::default();
+    let interintra_mode = InterIntraPredMode::from_repr(rav1d_msac_decode_symbol_adapt4(
+        &mut ts_c.msac,
+        &mut ts_c.cdf.mi.interintra_mode[ii_sz_grp as usize],
+        InterIntraPredMode::COUNT as u8 - 1,
+    ) as usize)
+    .expect("valid variant");
+    let wedge_ctx = DAV1D_WEDGE_CTX_LUT[bs as usize] as c_int;
+    let ii_type = if rav1d_msac_decode_bool_adapt(
+        &mut ts_c.msac,
+        &mut ts_c.cdf.mi.interintra_wedge[wedge_ctx as usize],
+    ) {
+        InterIntraType::Wedge
+    } else {
+        InterIntraType::Blend
+    };
+    if ii_type == InterIntraType::Wedge {
+        wedge_idx = rav1d_msac_decode_symbol_adapt16(
+            &mut ts_c.msac,
+            &mut ts_c.cdf.mi.wedge_idx[wedge_ctx as usize],
+            15,
+        ) as u8;
+    }
+    (interintra_mode, Some(ii_type), wedge_idx)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_motion_mode(
+    f: &Rav1dFrameData,
+    t: &mut Rav1dTaskContext,
+    ts_c: &mut Rav1dTileStateContext,
+    frame_hdr: &Rav1dFrameHeader,
+    bs: BlockSize,
+    intra_edge_flags: EdgeFlags,
+    bw4: c_int,
+    bh4: c_int,
+    w4: c_int,
+    h4: c_int,
+    have_left: bool,
+    have_top: bool,
+    ref0: i8,
+    mv1d0: Mv,
+    mut has_subpel_filter: bool,
+) -> (MotionMode, Option<[i16; 4]>, bool) {
     use std::fmt;
 
     /// Helper struct for printing a number as a signed hexidecimal value.
@@ -919,13 +1866,286 @@ fn decode_b(
         }
     }
 
+    // reaching here means the block allows obmc - check warp by
+    // finding matching-ref blocks in top/left edges
+    let mut mask = [0, 0];
+    find_matching_ref(
+        f,
+        t,
+        intra_edge_flags,
+        bw4,
+        bh4,
+        w4,
+        h4,
+        have_left,
+        have_top,
+        ref0,
+        &mut mask,
+    );
+    let allow_warp = (f.svc[ref0 as usize][0].scale == 0
+        && !frame_hdr.force_integer_mv
+        && frame_hdr.warp_motion != 0
+        && mask[0] | mask[1] != 0) as c_int;
+
+    let motion_mode = MotionMode::from_repr(if allow_warp != 0 {
+        rav1d_msac_decode_symbol_adapt4(
+            &mut ts_c.msac,
+            &mut ts_c.cdf.mi.motion_mode[bs as usize],
+            2,
+        ) as usize
+    } else {
+        rav1d_msac_decode_bool_adapt(&mut ts_c.msac, &mut ts_c.cdf.mi.obmc[bs as usize]) as usize
+    })
+    .expect("valid variant");
+    let mut matrix = None;
+    if motion_mode == MotionMode::Warp {
+        has_subpel_filter = false;
+        t.warpmv = derive_warpmv(&f.rf.r, t, bw4, bh4, &mask, mv1d0, t.warpmv.clone());
+        if debug_block_info!(f, t.b) {
+            println!(
+                "[ {} {} {}\n  {} {} {} ]\n\
+                alpha={}, beta={}, gamma={}, deta={}, mv=y:{},x:{}",
+                SignAbs(t.warpmv.matrix[0]),
+                SignAbs(t.warpmv.matrix[1]),
+                SignAbs(t.warpmv.matrix[2]),
+                SignAbs(t.warpmv.matrix[3]),
+                SignAbs(t.warpmv.matrix[4]),
+                SignAbs(t.warpmv.matrix[5]),
+                SignAbs(t.warpmv.alpha().into()),
+                SignAbs(t.warpmv.beta().into()),
+                SignAbs(t.warpmv.gamma().into()),
+                SignAbs(t.warpmv.delta().into()),
+                mv1d0.y,
+                mv1d0.x,
+            );
+        }
+        matrix = Some(if t.warpmv.r#type == Rav1dWarpedMotionType::Affine {
+            [
+                t.warpmv.matrix[2] - 0x10000,
+                t.warpmv.matrix[3],
+                t.warpmv.matrix[4],
+                t.warpmv.matrix[5] - 0x10000,
+            ]
+            .map(|coef| {
+                let coef = coef as i16;
+                // warped matrix coefs are at least `i14`s.
+                debug_assert!(coef < (1 << 13));
+                debug_assert!(coef >= -(1 << 13));
+                coef
+            })
+        } else {
+            [i16::MIN, 0, 0, 0]
+        });
+    }
+
+    if debug_block_info!(f, t.b) {
+        println!(
+            "Post-motionmode[{:?}]: r={} [mask: 0x{:x}/0x{:x}]",
+            motion_mode, ts_c.msac.rng, mask[0], mask[1],
+        );
+    }
+
+    (motion_mode, matrix, has_subpel_filter)
+}
+
+#[cold]
+#[inline(never)]
+fn create_lf_mask_inter_block(
+    f: &Rav1dFrameData,
+    t: &mut Rav1dTaskContext,
+    ts: &Rav1dTileState,
+    ta: &BlockContext,
+    frame_hdr: &Rav1dFrameHeader,
+    b: &Av1Block,
+    bs: BlockSize,
+    is_comp: bool,
+    inter_mode: u8,
+    max_ytx: TxfmSize,
+    tx_split0: u8,
+    tx_split1: u16,
+    ref0: i8,
+    bw4: c_int,
+    bh4: c_int,
+    bx4: c_int,
+    by4: c_int,
+    cbw4: c_int,
+    cbh4: c_int,
+    cbx4: c_int,
+    cby4: c_int,
+    has_chroma: bool,
+) {
+    let is_globalmv = (inter_mode == if is_comp { GLOBALMV_GLOBALMV } else { GLOBALMV }) as c_int;
+    let tx_split = [tx_split0 as u16, tx_split1];
+    let mut ytx = max_ytx;
+    let mut uvtx = b.uvtx;
+    if frame_hdr.segmentation.lossless[b.seg_id.get()] {
+        ytx = TxfmSize::S4x4;
+        uvtx = TxfmSize::S4x4;
+    }
+    let lflvl = match ts.lflvl.get() {
+        TileStateRef::Frame => &f.lf.lvl,
+        TileStateRef::Local => &*ts.lflvlmem.try_read().unwrap(),
+    };
+    let mut a_uv_guard;
+    let mut l_uv_guard;
+    rav1d_create_lf_mask_inter(
+        &f.lf.mask[t.lf_mask.unwrap()],
+        &f.lf.level,
+        f.b4_stride,
+        // In C, the inner dimensions (`ref`, `is_gmv`) are offset,
+        // but then cast back to a pointer to the full array,
+        // even though the whole array is not passed.
+        // Dereferencing this in Rust is UB, so instead
+        // we pass the indices as args, which are then applied at the use sites.
+        &lflvl[b.seg_id.get()],
+        (ref0 + 1) as usize,
+        is_globalmv == 0,
+        t.b,
+        f.w4,
+        f.h4,
+        b.skip != 0,
+        bs,
+        ytx,
+        &tx_split,
+        uvtx,
+        f.cur.p.layout,
+        &mut ta.tx_lpf_y.index_mut((bx4 as usize.., ..bw4 as usize)),
+        &mut t.l.tx_lpf_y.index_mut((by4 as usize.., ..bh4 as usize)),
+        if has_chroma {
+            a_uv_guard = ta.tx_lpf_uv.index_mut((cbx4 as usize.., ..cbw4 as usize));
+            l_uv_guard = t.l.tx_lpf_uv.index_mut((cby4 as usize.., ..cbh4 as usize));
+            Some((&mut *a_uv_guard, &mut *l_uv_guard))
+        } else {
+            None
+        },
+    );
+}
+
+#[inline(never)]
+fn update_inter_ctx(
+    t: &mut Rav1dTaskContext,
+    ta: &BlockContext,
+    b_dim: &[u8; 4],
+    comp_type: Option<CompInterType>,
+    filter: [Rav1dFilterMode; 2],
+    r#ref: [i8; 2],
+    seg_pred: bool,
+    skip_mode: u8,
+    skip: u8,
+    bx4: usize,
+    by4: usize,
+    bw4: usize,
+    bh4: usize,
+) {
+    let seg_pred_u8 = u8::from(seg_pred);
+    for (dir, dir_index, off, len) in [(&t.l, 1, by4, bh4), (ta, 0, bx4, bw4)] {
+        let tx_intra = b_dim[2 + dir_index] as i8;
+        if len <= 8 {
+            let base = off & 24;
+            let mask = (u64::MAX >> (64 - len * 8)) << ((off & 7) * 8);
+            // SAFETY: `len` is in 1..=8 and `off` is `len`-aligned in 0..32, so `off..off + len`
+            // lies within `base..base + 8 <= 32`, and no element is concurrently borrowed.
+            unsafe {
+                rmw_u8(&dir.seg_pred, base, mask, seg_pred_u8);
+                rmw_u8(&dir.skip_mode, base, mask, skip_mode);
+                rmw_u8(&dir.intra, base, mask, 0);
+                rmw_u8(&dir.skip, base, mask, skip);
+                rmw_u8(&dir.pal_sz, base, mask, 0);
+                // see aomedia bug 2183 for why this is outside if (has_chroma)
+                rmw_slice_u8(&mut t.pal_sz_uv[dir_index], base, mask, 0);
+                rmw_u8(&dir.tx_intra, base, mask, tx_intra);
+                rmw_u8(&dir.comp_type, base, mask, comp_type);
+                rmw_u8(&dir.filter[0], base, mask, filter[0]);
+                rmw_u8(&dir.filter[1], base, mask, filter[1]);
+                // rav1g: no `mode`: only the luma modes of key and intra-only frames are read back
+                // (the context of `y_mode`), and an inter block is in neither. No `uvmode` (above).
+                rmw_u8(&dir.r#ref[0], base, mask, r#ref[0]);
+                rmw_u8(&dir.r#ref[1], base, mask, r#ref[1]);
+            }
+        } else {
+            dir.seg_pred.index_mut(off..off + len).fill(seg_pred_u8);
+            dir.skip_mode.index_mut(off..off + len).fill(skip_mode);
+            dir.intra.index_mut(off..off + len).fill(0);
+            dir.skip.index_mut(off..off + len).fill(skip);
+            dir.pal_sz.index_mut(off..off + len).fill(0);
+            // see aomedia bug 2183 for why this is outside if (has_chroma)
+            t.pal_sz_uv[dir_index][off..off + len].fill(0);
+            dir.tx_intra.index_mut(off..off + len).fill(tx_intra);
+            dir.comp_type.index_mut(off..off + len).fill(comp_type);
+            dir.filter[0].index_mut(off..off + len).fill(filter[0]);
+            dir.filter[1].index_mut(off..off + len).fill(filter[1]);
+            // rav1g: no `mode`: only the luma modes of key and intra-only frames are read back
+            // (the context of `y_mode`), and an inter block is in neither. No `uvmode` (above).
+            dir.r#ref[0].index_mut(off..off + len).fill(r#ref[0]);
+            dir.r#ref[1].index_mut(off..off + len).fill(r#ref[1]);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn update_segmap(
+    f: &Rav1dFrameData,
+    t: &Rav1dTaskContext,
+    bh4: c_int,
+    bw4: c_int,
+    seg_id: SegmentId,
+) {
+    // Need checked casts here because we're using `from_raw_parts_mut` and an overflow would be UB.
+    let [by, bx, bh4, bw4] = [t.b.y, t.b.x, bh4, bw4].map(|it| usize::try_from(it).unwrap());
+    let b4_stride = usize::try_from(f.b4_stride).unwrap();
+    let cur_segmap = &f.cur_segmap.as_ref().unwrap().inner;
+    let offset = by * b4_stride + bx;
+    CaseSet::<32, false>::one((), bw4, 0, #[inline(always)] |case, ()| {
+        for i in 0..bh4 {
+            let i = offset + i * b4_stride;
+            case.set(&mut cur_segmap.index_mut((i.., ..bw4)), seg_id);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn update_lf_noskip_mask(
+    f: &Rav1dFrameData,
+    t: &Rav1dTaskContext,
+    bx4: c_int,
+    by4: c_int,
+    bw4: c_int,
+    bh4: c_int,
+) {
+    let mask = !0u32 >> 32 - bw4 << (bx4 & 15);
+    let bx_idx = (bx4 & 16) >> 4;
+    for noskip_mask in
+        &f.lf.mask[t.lf_mask.unwrap()].noskip_mask[by4 as usize >> 1..][..(bh4 as usize + 1) / 2]
+    {
+        noskip_mask[bx_idx as usize].update(|it| it | mask as u16);
+        if bw4 == 32 {
+            // this should be mask >> 16, but it's 0xffffffff anyway
+            noskip_mask[1].update(|it| it | mask as u16);
+        }
+    }
+}
+
+fn decode_b(
+    c: &Rav1dContext,
+    t: &mut Rav1dTaskContext,
+    f: &Rav1dFrameData,
+    ts_c: &mut Rav1dTileStateContext,
+    bl: BlockLevel,
+    bs: BlockSize,
+    bp: BlockPartition,
+    intra_edge_flags: EdgeFlags,
+) -> Result<(), ()> {
+    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let frame_hdr = f.frame_hdr();
+
     // rav1g: the block goes to the sink, not to `f.frame_thread.b`.
     let mut b_mem = Av1Block::default();
     let b = &mut b_mem;
 
     let ts = &f.ts[t.ts];
     let ta = &f.a[t.a];
-    let bd_fn = f.bd_fn;
     let b_dim = bs.dimensions();
     let bx4 = t.b.x & 31;
     let by4 = t.b.y & 31;
@@ -944,7 +2164,6 @@ fn decode_b(
     let has_chroma = f.cur.p.layout != Rav1dPixelLayout::I400
         && (bw4 > ss_hor || t.b.x & 1 != 0)
         && (bh4 > ss_ver || t.b.y & 1 != 0);
-    let frame_type = f.frame_hdr.as_ref().unwrap().frame_type;
 
     let cw4 = w4 + ss_hor >> ss_hor;
     let ch4 = h4 + ss_ver >> ss_ver;
@@ -957,7 +2176,6 @@ fn decode_b(
 
     // segment_id (if seg_feature for skip/ref/gmv is enabled)
     let mut seg_pred = false;
-    let frame_hdr: &Rav1dFrameHeader = &f.frame_hdr.as_ref().unwrap();
     if frame_hdr.segmentation.enabled != 0 {
         if frame_hdr.segmentation.update_map == 0 {
             b.seg_id = f
@@ -969,56 +2187,9 @@ fn decode_b(
                 .unwrap_or_default();
             seg = Some(&frame_hdr.segmentation.seg_data.d[b.seg_id.get()]);
         } else if frame_hdr.segmentation.seg_data.preskip != 0 {
-            if frame_hdr.segmentation.temporal != 0 && {
-                let index = *ta.seg_pred.index(bx4 as usize) + *t.l.seg_pred.index(by4 as usize);
-                seg_pred = rav1d_msac_decode_bool_adapt(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.mi.seg_pred.0[index as usize],
-                );
-                seg_pred
-            } {
-                // temporal predicted seg_id
-                b.seg_id = f
-                    .prev_segmap
-                    .as_ref()
-                    .map(|prev_segmap| {
-                        get_prev_frame_segid(
-                            frame_hdr,
-                            t.b,
-                            w4,
-                            h4,
-                            &prev_segmap.inner,
-                            f.b4_stride,
-                        )
-                    })
-                    .unwrap_or_default();
-            } else {
-                let (pred_seg_id, seg_ctx) = get_cur_frame_segid(
-                    t.b,
-                    have_top,
-                    have_left,
-                    &f.cur_segmap.as_ref().unwrap().inner,
-                    f.b4_stride as usize,
-                );
-                let diff = rav1d_msac_decode_symbol_adapt8(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.m.seg_id[seg_ctx as usize],
-                    SegmentId::COUNT as u8 - 1,
-                );
-                let last_active_seg_id_plus1 =
-                    (frame_hdr.segmentation.seg_data.last_active_segid + 1) as u8;
-                let mut seg_id =
-                    neg_deinterleave(diff as u8, pred_seg_id, last_active_seg_id_plus1);
-                if seg_id >= last_active_seg_id_plus1 {
-                    seg_id = 0; // error?
-                }
-                b.seg_id = SegmentId::new(seg_id).unwrap_or_default(); // error?
-            }
-
-            if debug_block_info!(f, t.b) {
-                println!("Post-segid[preskip;{}]: r={}", b.seg_id, ts_c.msac.rng);
-            }
-
+            (b.seg_id, seg_pred) = decode_seg_id_preskip(
+                t, f, ts_c, frame_hdr, ta, bx4, by4, w4, h4, have_top, have_left,
+            );
             seg = Some(&frame_hdr.segmentation.seg_data.d[b.seg_id.get()]);
         }
     } else {
@@ -1061,54 +2232,10 @@ fn decode_b(
         && frame_hdr.segmentation.update_map != 0
         && frame_hdr.segmentation.seg_data.preskip == 0
     {
-        if b.skip == 0 && frame_hdr.segmentation.temporal != 0 && {
-            let index = *ta.seg_pred.index(bx4 as usize) + *t.l.seg_pred.index(by4 as usize);
-            seg_pred = rav1d_msac_decode_bool_adapt(
-                &mut ts_c.msac,
-                &mut ts_c.cdf.mi.seg_pred.0[index as usize],
-            );
-            seg_pred
-        } {
-            // temporal predicted seg_id
-            b.seg_id = f
-                .prev_segmap
-                .as_ref()
-                .map(|prev_segmap| {
-                    get_prev_frame_segid(frame_hdr, t.b, w4, h4, &prev_segmap.inner, f.b4_stride)
-                })
-                .unwrap_or_default();
-        } else {
-            let (pred_seg_id, seg_ctx) = get_cur_frame_segid(
-                t.b,
-                have_top,
-                have_left,
-                &f.cur_segmap.as_ref().unwrap().inner,
-                f.b4_stride as usize,
-            );
-            b.seg_id = if b.skip != 0 {
-                pred_seg_id
-            } else {
-                let diff = rav1d_msac_decode_symbol_adapt8(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.m.seg_id[seg_ctx as usize],
-                    SegmentId::COUNT as u8 - 1,
-                );
-                let last_active_seg_id_plus1 =
-                    (frame_hdr.segmentation.seg_data.last_active_segid + 1) as u8;
-                let mut seg_id =
-                    neg_deinterleave(diff as u8, pred_seg_id, last_active_seg_id_plus1);
-                if seg_id >= last_active_seg_id_plus1 {
-                    seg_id = 0; // error?
-                }
-                SegmentId::new(seg_id).unwrap_or_default() // error?
-            };
-        }
-
+        (b.seg_id, seg_pred) = decode_seg_id_postskip(
+            t, f, ts_c, frame_hdr, ta, bx4, by4, w4, h4, have_top, have_left, b.skip,
+        );
         seg = Some(&frame_hdr.segmentation.seg_data.d[b.seg_id.get()]);
-
-        if debug_block_info!(f, t.b) {
-            println!("Post-segid[postskip;{}]: r={}", b.seg_id, ts_c.msac.rng);
-        }
     }
 
     // cdef index
@@ -1121,128 +2248,14 @@ fn decode_b(
         let cdef_idx = &f.lf.cdef_idx[t.lf_mask.unwrap()];
         let cur_idx = t.cur_sb_cdef_idx + idx;
         if cdef_idx[cur_idx].get() == -1 {
-            let v = rav1d_msac_decode_bools(&mut ts_c.msac, frame_hdr.cdef.n_bits) as i8;
-            cdef_idx[cur_idx].set(v);
-            if bw4 > 16 {
-                cdef_idx[cur_idx + 1].set(v)
-            }
-            if bh4 > 16 {
-                cdef_idx[cur_idx + 2].set(v)
-            }
-            if bw4 == 32 && bh4 == 32 {
-                cdef_idx[cur_idx + 3].set(v)
-            }
-
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-cdef_idx[{}]: r={}",
-                    cdef_idx[t.cur_sb_cdef_idx].get(),
-                    ts_c.msac.rng
-                );
-            }
+            decode_cdef_idx(f, t, ts_c, frame_hdr, cur_idx, bw4, bh4);
         }
     }
 
     // delta-q/lf
     let not_sb128 = (seq_hdr.sb128 == 0) as c_int;
     if t.b.x & (31 >> not_sb128) == 0 && t.b.y & (31 >> not_sb128) == 0 {
-        let prev_qidx = ts.last_qidx.get();
-        let have_delta_q = frame_hdr.delta.q.present != 0
-            && (bs
-                != (if seq_hdr.sb128 != 0 {
-                    BlockSize::Bs128x128
-                } else {
-                    BlockSize::Bs64x64
-                })
-                || b.skip == 0);
-
-        let prev_delta_lf = ts.last_delta_lf.get();
-
-        if have_delta_q {
-            let mut delta_q =
-                rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut ts_c.cdf.m.delta_q.0, 3)
-                    as c_int;
-            if delta_q == 3 {
-                let n_bits = 1 + rav1d_msac_decode_bools(&mut ts_c.msac, 3) as u8;
-                delta_q =
-                    (rav1d_msac_decode_bools(&mut ts_c.msac, n_bits) + 1 + (1 << n_bits)) as c_int;
-            }
-            if delta_q != 0 {
-                if rav1d_msac_decode_bool_equi(&mut ts_c.msac) {
-                    delta_q = -delta_q;
-                }
-                delta_q *= 1 << frame_hdr.delta.q.res_log2;
-            }
-            let last_qidx = clip(ts.last_qidx.get() as c_int + delta_q, 1, 255);
-            ts.last_qidx.set(last_qidx);
-            if have_delta_q && debug_block_info!(f, t.b) {
-                println!(
-                    "Post-delta_q[{}->{}]: r={}",
-                    delta_q, last_qidx, ts_c.msac.rng
-                );
-            }
-
-            if frame_hdr.delta.lf.present != 0 {
-                let n_lfs = if frame_hdr.delta.lf.multi != 0 {
-                    if f.cur.p.layout != Rav1dPixelLayout::I400 {
-                        4
-                    } else {
-                        2
-                    }
-                } else {
-                    1
-                };
-
-                let mut last_delta_lf = ts.last_delta_lf.get();
-                for i in 0..n_lfs as usize {
-                    let delta_lf_index = i + frame_hdr.delta.lf.multi as usize;
-                    let mut delta_lf = rav1d_msac_decode_symbol_adapt4(
-                        &mut ts_c.msac,
-                        &mut ts_c.cdf.m.delta_lf[delta_lf_index],
-                        3,
-                    ) as c_int;
-                    if delta_lf == 3 {
-                        let n_bits = 1 + rav1d_msac_decode_bools(&mut ts_c.msac, 3) as u8;
-                        delta_lf = (rav1d_msac_decode_bools(&mut ts_c.msac, n_bits)
-                            + 1
-                            + (1 << n_bits)) as c_int;
-                    }
-                    if delta_lf != 0 {
-                        if rav1d_msac_decode_bool_equi(&mut ts_c.msac) {
-                            delta_lf = -delta_lf;
-                        }
-                        delta_lf *= 1 << frame_hdr.delta.lf.res_log2;
-                    }
-                    last_delta_lf[i] = clip(last_delta_lf[i] as c_int + delta_lf, -63, 63);
-                    if have_delta_q && debug_block_info!(f, t.b) {
-                        println!("Post-delta_lf[{}:{}]: r={}", i, delta_lf, ts_c.msac.rng);
-                    }
-                }
-                ts.last_delta_lf.set(last_delta_lf);
-            }
-        }
-        let last_qidx = ts.last_qidx.get();
-        if last_qidx == frame_hdr.quant.yac {
-            // assign frame-wide q values to this sb
-            ts.dq.set(TileStateRef::Frame);
-        } else if last_qidx != prev_qidx {
-            // find sb-specific quant parameters
-            init_quant_tables(seq_hdr, frame_hdr, last_qidx, &ts.dqmem);
-            ts.dq.set(TileStateRef::Local);
-        }
-        let last_delta_lf = ts.last_delta_lf.get();
-        if last_delta_lf == [0, 0, 0, 0] {
-            // assign frame-wide lf values to this sb
-            ts.lflvl.set(TileStateRef::Frame);
-        } else if last_delta_lf != prev_delta_lf {
-            // find sb-specific lf lvl parameters
-            rav1d_calc_lf_values(
-                &mut (*ts.lflvlmem.try_write().unwrap()),
-                frame_hdr,
-                &last_delta_lf,
-            );
-            ts.lflvl.set(TileStateRef::Local);
-        }
+        decode_delta_q_lf(f, t, ts, ts_c, seq_hdr, frame_hdr, bs, b.skip);
     }
 
     let intra = if b.skip_mode != 0 {
@@ -1317,36 +2330,7 @@ fn decode_b(
             }
 
             if uv_mode == CFL_PRED {
-                let sign =
-                    rav1d_msac_decode_symbol_adapt8(&mut ts_c.msac, &mut ts_c.cdf.m.cfl_sign.0, 7)
-                        + 1;
-                let sign_u = (sign as u16 * 0x56 >> 8) as u8;
-                let sign_v = sign - sign_u * 3;
-                assert!(sign_u == sign / 3);
-                let sign_uv = [sign_u, sign_v];
-                cfl_alpha = array::from_fn(|i| {
-                    if sign_uv[i] == 0 {
-                        return 0;
-                    }
-                    let ctx = (sign_uv[i] == 2) as usize * 3 + sign_uv[1 - i] as usize;
-                    let cfl_alpha = rav1d_msac_decode_symbol_adapt16(
-                        &mut ts_c.msac,
-                        &mut ts_c.cdf.m.cfl_alpha[ctx],
-                        15,
-                    ) as i8
-                        + 1;
-                    if sign_uv[i] == 1 {
-                        -cfl_alpha
-                    } else {
-                        cfl_alpha
-                    }
-                });
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-uvalphas[{}/{}]: r={}",
-                        cfl_alpha[0], cfl_alpha[1], ts_c.msac.rng,
-                    );
-                }
+                cfl_alpha = decode_cfl_alpha(f, t, ts_c);
                 uv_angle = 0;
             } else if b_dim[2] + b_dim[3] >= 2 && uv_mode >= VERT_PRED && uv_mode <= VERT_LEFT_PRED
             {
@@ -1364,116 +2348,41 @@ fn decode_b(
             cfl_alpha = Default::default();
         }
 
-        let mut pal_sz = [0; 2];
-        if frame_hdr.allow_screen_content_tools && cmp::max(bw4, bh4) <= 16 && bw4 + bh4 >= 4 {
-            let sz_ctx = b_dim[2] + b_dim[3] - 2;
-            if y_mode == DC_PRED {
-                let pal_ctx = (*ta.pal_sz.index(bx4 as usize) > 0) as usize
-                    + (*t.l.pal_sz.index(by4 as usize) > 0) as usize;
-                let use_y_pal = rav1d_msac_decode_bool_adapt(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.m.pal_y[sz_ctx as usize][pal_ctx],
-                );
-                if debug_block_info!(f, t.b) {
-                    println!("Post-y_pal[{}]: r={}", use_y_pal, ts_c.msac.rng);
-                }
-                if use_y_pal {
-                    pal_sz[0] = (bd_fn.read_pal_plane)(
-                        t,
-                        f,
-                        ts_c,
-                        false,
-                        sz_ctx,
-                        bx4 as usize,
-                        by4 as usize,
-                    );
-                }
-            }
+        let pal_sz = if frame_hdr.allow_screen_content_tools
+            && cmp::max(bw4, bh4) <= 16
+            && bw4 + bh4 >= 4
+        {
+            decode_pal_mode(
+                t,
+                f,
+                ts_c,
+                ta,
+                b_dim,
+                y_mode,
+                uv_mode,
+                has_chroma,
+                bx4 as usize,
+                by4 as usize,
+            )
+        } else {
+            [0; 2]
+        };
 
-            if has_chroma && uv_mode == DC_PRED {
-                let pal_ctx = pal_sz[0] > 0;
-                let use_uv_pal = rav1d_msac_decode_bool_adapt(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.m.pal_uv[pal_ctx as usize],
-                );
-                if debug_block_info!(f, t.b) {
-                    println!("Post-uv_pal[{}]: r={}", use_uv_pal, ts_c.msac.rng);
-                }
-                if use_uv_pal {
-                    // see aomedia bug 2183 for why we use luma coordinates
-                    pal_sz[1] = (bd_fn.read_pal_uv)(t, f, ts_c, sz_ctx, bx4 as usize, by4 as usize);
-                }
-            }
-        }
-        let pal_sz = pal_sz;
-
-        let mut y_mode = y_mode;
-        let mut y_angle = y_angle;
-        let seq_hdr = f.seq_hdr();
-        if y_mode == DC_PRED
+        let (y_mode, y_angle) = if y_mode == DC_PRED
             && pal_sz[0] == 0
             && cmp::max(b_dim[2], b_dim[3]) <= 3
             && seq_hdr.filter_intra != 0
         {
-            let is_filter = rav1d_msac_decode_bool_adapt(
-                &mut ts_c.msac,
-                &mut ts_c.cdf.m.use_filter_intra[bs as usize],
-            );
-            if is_filter {
-                y_mode = FILTER_PRED as u8;
-                y_angle = rav1d_msac_decode_symbol_adapt8(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.m.filter_intra.0,
-                    4,
-                ) as i8;
-            }
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-filterintramode[{}/{}]: r={}",
-                    y_mode, y_angle, ts_c.msac.rng,
-                );
-            }
-        }
-        let y_mode = y_mode;
-        let y_angle = y_angle;
+            decode_filter_intra(f, t, ts_c, bs, y_mode, y_angle)
+        } else {
+            (y_mode, y_angle)
+        };
 
-        if pal_sz[0] != 0 {
-            let scratch = &mut t.scratch;
-            read_pal_indices(
-                ts_c,
-                &mut scratch.pal,
-                &mut scratch.pal_idx,
-                pal_sz[0],
-                false,
-                w4,
-                h4,
-                bw4,
+        if pal_sz != [0, 0] {
+            decode_pal_indices(
+                c, f, t, ts_c, bs, pal_sz, has_chroma, w4, h4, bw4, bh4, cw4, ch4, cbw4, cbh4,
             );
-            parse_palette(c, f, t, bs, 0, pal_sz[0], w4, h4, bw4, bh4);
-            if debug_block_info!(f, t.b) {
-                println!("Post-y-pal-indices: r={}", ts_c.msac.rng);
-            }
         }
-
-        if has_chroma && pal_sz[1] != 0 {
-            let scratch = &mut t.scratch;
-            read_pal_indices(
-                ts_c,
-                &mut scratch.pal,
-                &mut scratch.pal_idx,
-                pal_sz[1],
-                true,
-                cw4,
-                ch4,
-                cbw4,
-            );
-            parse_palette(c, f, t, bs, 1, pal_sz[1], cw4, ch4, cbw4, cbh4);
-            if debug_block_info!(f, t.b) {
-                println!("Post-uv-pal-indices: r={}", ts_c.msac.rng);
-            }
-        }
-
-        let frame_hdr = f.frame_hdr();
 
         let tx = if frame_hdr.segmentation.lossless[b.seg_id.get()] {
             b.uvtx = TxfmSize::S4x4;
@@ -1510,41 +2419,16 @@ fn decode_b(
             uv_angle,
             cfl_alpha,
         };
-        b.ii = Av1BlockIntraInter::Intra(intra.clone()); // cheap 9-byte clone
+        b.ii = Av1BlockIntraInter::Intra(intra);
 
         // reconstruction
         parse_block(c, f, t, bs, b, false, seg_pred);
         rav1d_read_coef_blocks(c, f, t, ts_c, bs, b)?;
 
         // rav1g: the masks of upstream's loop filter, which a sink can do without.
-        if c.parse_lf_masks && f.frame_hdr().loopfilter.level_y != [0, 0] {
-            let lflvl = match ts.lflvl.get() {
-                TileStateRef::Frame => &f.lf.lvl,
-                TileStateRef::Local => &*ts.lflvlmem.try_read().unwrap(),
-            };
-            let mut a_uv_guard;
-            let mut l_uv_guard;
-            rav1d_create_lf_mask_intra(
-                &f.lf.mask[t.lf_mask.unwrap()],
-                &f.lf.level,
-                f.b4_stride,
-                &lflvl[b.seg_id.get()],
-                t.b,
-                f.w4,
-                f.h4,
-                bs,
-                tx,
-                b.uvtx,
-                f.cur.p.layout,
-                &mut ta.tx_lpf_y.index_mut((bx4 as usize.., ..bw4 as usize)),
-                &mut t.l.tx_lpf_y.index_mut((by4 as usize.., ..bh4 as usize)),
-                if has_chroma {
-                    a_uv_guard = ta.tx_lpf_uv.index_mut((cbx4 as usize.., ..cbw4 as usize));
-                    l_uv_guard = t.l.tx_lpf_uv.index_mut((cby4 as usize.., ..cbh4 as usize));
-                    Some((&mut a_uv_guard, &mut l_uv_guard))
-                } else {
-                    None
-                },
+        if c.parse_lf_masks && frame_hdr.loopfilter.level_y != [0, 0] {
+            create_lf_mask_intra_block(
+                f, t, ts, ta, b, bs, tx, bw4, bh4, bx4, by4, cbw4, cbh4, cbx4, cby4, has_chroma,
             );
         }
 
@@ -1554,224 +2438,63 @@ fn decode_b(
         } else {
             y_mode
         };
-        let is_inter_or_switch = f.frame_hdr().frame_type.is_inter_or_switch();
-        CaseSet::<32, false>::many(
-            [(&t.l, t_dim.lh, 1), (ta, t_dim.lw, 0)],
-            [bh4 as usize, bw4 as usize],
-            [by4 as usize, bx4 as usize],
-            #[inline(always)]
-            |case, (dir, lw_lh, dir_index)| {
-                case.set_disjoint(&dir.tx_intra, lw_lh as i8);
-                // TODO check unwrap is optimized out
-                case.set_disjoint(&dir.tx, TxfmSize::from_repr(lw_lh as _).unwrap());
-                case.set_disjoint(&dir.mode, y_mode_nofilt);
-                case.set_disjoint(&dir.pal_sz, pal_sz[0]);
-                case.set_disjoint(&dir.seg_pred, seg_pred.into());
-                case.set_disjoint(&dir.skip_mode, 0);
-                case.set_disjoint(&dir.intra, 1);
-                case.set_disjoint(&dir.skip, b.skip);
-                // see aomedia bug 2183 for why we use luma coordinates here
-                case.set(
-                    &mut t.pal_sz_uv[dir_index],
-                    if has_chroma { pal_sz[1] } else { 0 },
-                );
-                if is_inter_or_switch {
-                    case.set_disjoint(&dir.comp_type, None);
-                    case.set_disjoint(&dir.r#ref[0], -1);
-                    case.set_disjoint(&dir.r#ref[1], -1);
-                    case.set_disjoint(&dir.filter[0], Rav1dFilterMode::N_SWITCHABLE_FILTERS);
-                    case.set_disjoint(&dir.filter[1], Rav1dFilterMode::N_SWITCHABLE_FILTERS);
-                }
-            },
+        let is_inter_or_switch = frame_hdr.frame_type.is_inter_or_switch();
+        update_intra_ctx(
+            t,
+            ta,
+            is_inter_or_switch,
+            y_mode_nofilt,
+            pal_sz,
+            has_chroma,
+            seg_pred,
+            b.skip,
+            t_dim.lw,
+            t_dim.lh,
+            bx4 as usize,
+            by4 as usize,
+            bw4 as usize,
+            bh4 as usize,
         );
-        if pal_sz[0] != 0 {
-            (bd_fn.copy_pal_block_y)(t, f, bx4 as usize, by4 as usize, bw4 as usize, bh4 as usize);
+        if pal_sz != [0, 0] {
+            copy_pal_blocks(
+                t,
+                f,
+                pal_sz,
+                has_chroma,
+                bx4 as usize,
+                by4 as usize,
+                bw4 as usize,
+                bh4 as usize,
+            );
         }
         // rav1g: upstream keeps the chroma mode of the edges (`uvmode`) for its reconstruction; the
         // parse does not read it, so it is not kept.
-        if has_chroma {
-            if pal_sz[1] != 0 {
-                (bd_fn.copy_pal_block_uv)(
-                    t,
-                    f,
-                    bx4 as usize,
-                    by4 as usize,
-                    bw4 as usize,
-                    bh4 as usize,
-                );
-            }
-        }
-        let frame_hdr = f.frame_hdr();
         if frame_hdr.frame_type.is_inter_or_switch() || frame_hdr.allow_intrabc {
             splat_intraref(c, t, &f.rf, bs, bw4 as usize, bh4 as usize);
         }
     } else if frame_hdr.frame_type.is_key_or_intra() {
-        // intra block copy
-        let mut mvstack = [Default::default(); 8];
-        let mut n_mvs = 0;
-        let mut ctx = 0;
-        rav1d_refmvs_find(
-            &t.rt,
-            &f.rf,
-            &mut mvstack,
-            &mut n_mvs,
-            &mut ctx,
-            [0, -1].into(),
-            bs,
-            intra_edge_flags,
-            t.b.y,
-            t.b.x,
+        decode_intrabc_b(
+            c,
+            t,
+            f,
+            ts_c,
+            ts,
+            ta,
+            seq_hdr,
             frame_hdr,
-        );
-
-        let mut r#ref = if mvstack[0].mv.mv[0] != Mv::ZERO {
-            mvstack[0].mv.mv[0]
-        } else if mvstack[1].mv.mv[0] != Mv::ZERO {
-            mvstack[1].mv.mv[0]
-        } else if t.b.y - (16 << seq_hdr.sb128) < ts.tiling.row_start {
-            Mv {
-                y: 0,
-                x: (-(512 << seq_hdr.sb128) - 2048) as i16,
-            }
-        } else {
-            Mv {
-                y: -(512 << seq_hdr.sb128) as i16,
-                x: 0,
-            }
-        };
-
-        read_mv_residual(ts_c, &mut r#ref, -1);
-
-        // clip intrabc motion vector to decoded parts of current tile
-        let mut border_left = ts.tiling.col_start * 4;
-        let mut border_top = ts.tiling.row_start * 4;
-        if has_chroma {
-            if bw4 < 2 && ss_hor != 0 {
-                border_left += 4;
-            }
-            if bh4 < 2 && ss_ver != 0 {
-                border_top += 4;
-            }
-        }
-        let mut src_left = t.b.x * 4 + (r#ref.x as c_int >> 3);
-        let mut src_top = t.b.y * 4 + (r#ref.y as c_int >> 3);
-        let mut src_right = src_left + bw4 * 4;
-        let mut src_bottom = src_top + bh4 * 4;
-        let border_right = (ts.tiling.col_end + (bw4 - 1) & !(bw4 - 1)) * 4;
-
-        // check against left or right tile boundary and adjust if necessary
-        if src_left < border_left {
-            src_right += border_left - src_left;
-            src_left += border_left - src_left;
-        } else if src_right > border_right {
-            src_left -= src_right - border_right;
-            src_right -= src_right - border_right;
-        }
-        // check against top tile boundary and adjust if necessary
-        if src_top < border_top {
-            src_bottom += border_top - src_top;
-            src_top += border_top - src_top;
-        }
-
-        let sbx = t.b.x >> 4 + seq_hdr.sb128 << 6 + seq_hdr.sb128;
-        let sby = t.b.y >> 4 + seq_hdr.sb128 << 6 + seq_hdr.sb128;
-        let sb_size = 1 << 6 + seq_hdr.sb128;
-        // check for overlap with current superblock
-        if src_bottom > sby && src_right > sbx {
-            if src_top - border_top >= src_bottom - sby {
-                // if possible move src up into the previous suberblock row
-                src_top -= src_bottom - sby;
-                src_bottom -= src_bottom - sby;
-            } else if src_left - border_left >= src_right - sbx {
-                // if possible move src left into the previous suberblock
-                src_left -= src_right - sbx;
-                src_right -= src_right - sbx;
-            }
-        }
-        // move src up if it is below current superblock row
-        if src_bottom > sby + sb_size {
-            src_top -= src_bottom - (sby + sb_size);
-            src_bottom -= src_bottom - (sby + sb_size);
-        }
-        // error out if mv still overlaps with the current superblock
-        if src_bottom > sby && src_right > sbx {
-            // rav1g: the reason, for the sink.
-            f.parse_failure
-                .record(ParseError::IntrabcVector, Some((t.ts, t.b.x, t.b.y)));
-            return Err(());
-        }
-
-        let prev_ref = r#ref;
-        let r#ref = Mv {
-            x: ((src_left - t.b.x * 4) * 8) as i16,
-            y: ((src_top - t.b.y * 4) * 8) as i16,
-        };
-
-        if debug_block_info!(f, t.b) {
-            println!(
-                "Post-dmv[{}/{},ref={}/{}|{}/{}]: r={}",
-                r#ref.y,
-                r#ref.x,
-                prev_ref.y,
-                prev_ref.x,
-                mvstack[0].mv.mv[0].y,
-                mvstack[0].mv.mv[0].x,
-                ts_c.msac.rng,
-            );
-        }
-
-        let VarTx {
-            uvtx,
-            max_ytx,
-            tx_split0,
-            tx_split1,
-        } = read_vartx_tree(t, f, ts_c, b, bs, bx4, by4);
-
-        let filter2d = Filter2d::Bilinear;
-
-        b.uvtx = uvtx;
-        let inter = Av1BlockInter {
-            nd: Av1BlockInter1d {
-                mv: [r#ref, Default::default()],
-                ..Default::default()
-            }
-            .into(),
-            comp_type: Default::default(),
-            inter_mode: Default::default(),
-            motion_mode: Default::default(),
-            drl_idx: Default::default(),
-            r#ref: Default::default(),
-            max_ytx,
-            filter2d,
-            interintra_type: Default::default(),
-            tx_split0,
-            tx_split1,
-        };
-        b.ii = Av1BlockIntraInter::Inter(inter.clone()); // Cheap 24-byte clone
-
-        // reconstruction
-        parse_block(c, f, t, bs, b, true, seg_pred);
-        rav1d_read_coef_blocks(c, f, t, ts_c, bs, b)?;
-
-        splat_intrabc_mv(c, t, &f.rf, bs, r#ref, bw4 as usize, bh4 as usize);
-
-        CaseSet::<32, false>::many(
-            [(&t.l, 1), (ta, 0)],
-            [bh4 as usize, bw4 as usize],
-            [by4 as usize, bx4 as usize],
-            #[inline(always)]
-            |case, (dir, dir_index)| {
-                case.set_disjoint(&dir.tx_intra, b_dim[2 + dir_index] as i8);
-                case.set_disjoint(&dir.mode, DC_PRED);
-                case.set_disjoint(&dir.pal_sz, 0);
-                // see aomedia bug 2183 for why this is outside `if has_chroma {}`
-                case.set(&mut t.pal_sz_uv[dir_index], 0);
-                case.set_disjoint(&dir.seg_pred, seg_pred.into());
-                case.set_disjoint(&dir.skip_mode, 0);
-                case.set_disjoint(&dir.intra, 0);
-                case.set_disjoint(&dir.skip, b.skip);
-            },
-        );
+            b,
+            bs,
+            b_dim,
+            intra_edge_flags,
+            bx4,
+            by4,
+            bw4,
+            bh4,
+            ss_hor,
+            ss_ver,
+            has_chroma,
+            seg_pred,
+        )?;
     } else {
         // inter-specific mode/mv coding
         let mv_prec = || frame_hdr.hp as i32 - frame_hdr.force_integer_mv as i32;
@@ -1797,16 +2520,7 @@ fn decode_b(
             false
         };
 
-        struct Inter {
-            nd: Av1BlockInterNd,
-            comp_type: Option<CompInterType>,
-            inter_mode: u8,
-            motion_mode: MotionMode,
-            drl_idx: DrlProximity,
-            r#ref: [i8; 2],
-            interintra_type: Option<InterIntraType>,
-        }
-        let Inter {
+        let DecodedInter {
             nd,
             comp_type,
             inter_mode,
@@ -1815,56 +2529,8 @@ fn decode_b(
             r#ref,
             interintra_type,
         } = if b.skip_mode != 0 {
-            let r#ref = [
-                frame_hdr.skip_mode.refs[0] as i8,
-                frame_hdr.skip_mode.refs[1] as i8,
-            ];
-            let comp_type = CompInterType::Avg;
-            let inter_mode = NEARESTMV_NEARESTMV;
-            let drl_idx = DrlProximity::Nearest;
             has_subpel_filter = false;
-
-            let mut mvstack = [Default::default(); 8];
-            let mut n_mvs = 0;
-            let mut ctx = 0;
-            rav1d_refmvs_find(
-                &t.rt,
-                &f.rf,
-                &mut mvstack,
-                &mut n_mvs,
-                &mut ctx,
-                [r#ref[0] + 1, r#ref[1] + 1].into(),
-                bs,
-                intra_edge_flags,
-                t.b.y,
-                t.b.x,
-                frame_hdr,
-            );
-
-            let mut mv1d = mvstack[0].mv.mv;
-            fix_mv_precision(frame_hdr, &mut mv1d[0]);
-            fix_mv_precision(frame_hdr, &mut mv1d[1]);
-            let mv1d = mv1d;
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-skipmodeblock[mv=1:y={},x={},2:y={},x={},refs={}+{}",
-                    mv1d[0].y, mv1d[0].x, mv1d[1].y, mv1d[1].x, r#ref[0], r#ref[1],
-                );
-            }
-
-            Inter {
-                nd: Av1BlockInter1d {
-                    mv: mv1d,
-                    ..Default::default()
-                }
-                .into(),
-                comp_type: Some(comp_type),
-                inter_mode,
-                motion_mode: Default::default(),
-                drl_idx,
-                r#ref,
-                interintra_type: None,
-            }
+            decode_skip_mode_b(t, f, frame_hdr, bs, intra_edge_flags)
         } else if is_comp {
             let dir_ctx = get_comp_dir_ctx(ta, &t.l, by4, bx4, have_top, have_left);
             let r#ref = if rav1d_msac_decode_bool_adapt(
@@ -2130,42 +2796,10 @@ fn decode_b(
                 }
                 mask_sign = Default::default();
             } else {
-                comp_type = if WEDGE_ALLOWED_MASK & (1 << bs as u8) != 0 {
-                    let ctx = DAV1D_WEDGE_CTX_LUT[bs as usize] as usize;
-                    let comp_type = if rav1d_msac_decode_bool_adapt(
-                        &mut ts_c.msac,
-                        &mut ts_c.cdf.mi.wedge_comp[ctx],
-                    ) {
-                        CompInterType::Seg
-                    } else {
-                        CompInterType::Wedge
-                    };
-                    if comp_type == CompInterType::Wedge {
-                        wedge_idx = rav1d_msac_decode_symbol_adapt16(
-                            &mut ts_c.msac,
-                            &mut ts_c.cdf.mi.wedge_idx[ctx],
-                            15,
-                        ) as u8;
-                    }
-                    comp_type
-                } else {
-                    CompInterType::Seg
-                };
-
-                mask_sign = rav1d_msac_decode_bool_equi(&mut ts_c.msac);
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-seg/wedge[{},wedge_idx={},sign={}]: r={}",
-                        comp_type == CompInterType::Wedge,
-                        wedge_idx,
-                        mask_sign,
-                        ts_c.msac.rng,
-                    );
-                }
+                (comp_type, wedge_idx, mask_sign) = decode_seg_wedge(f, t, ts_c, bs);
             }
-            let wedge_idx = wedge_idx;
 
-            Inter {
+            DecodedInter {
                 nd: Av1BlockInter1d {
                     mv: mv1d,
                     wedge_idx,
@@ -2380,45 +3014,17 @@ fn decode_b(
             let mv1d0 = mv1d0;
 
             // interintra flags
-            let interintra_mode;
-            let interintra_type;
-            let mut wedge_idx = Default::default();
             let ii_sz_grp = DAV1D_YMODE_SIZE_CONTEXT[bs as usize] as c_int;
-            if seq_hdr.inter_intra != 0
+            let (interintra_mode, interintra_type, wedge_idx) = if seq_hdr.inter_intra != 0
                 && INTERINTRA_ALLOWED_MASK & (1 << bs as u8) != 0
                 && rav1d_msac_decode_bool_adapt(
                     &mut ts_c.msac,
                     &mut ts_c.cdf.mi.interintra[ii_sz_grp as usize],
-                )
-            {
-                interintra_mode = InterIntraPredMode::from_repr(rav1d_msac_decode_symbol_adapt4(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.mi.interintra_mode[ii_sz_grp as usize],
-                    InterIntraPredMode::COUNT as u8 - 1,
-                ) as usize)
-                .expect("valid variant");
-                let wedge_ctx = DAV1D_WEDGE_CTX_LUT[bs as usize] as c_int;
-                let ii_type = if rav1d_msac_decode_bool_adapt(
-                    &mut ts_c.msac,
-                    &mut ts_c.cdf.mi.interintra_wedge[wedge_ctx as usize],
                 ) {
-                    InterIntraType::Wedge
-                } else {
-                    InterIntraType::Blend
-                };
-                interintra_type = Some(ii_type);
-                if ii_type == InterIntraType::Wedge {
-                    wedge_idx = rav1d_msac_decode_symbol_adapt16(
-                        &mut ts_c.msac,
-                        &mut ts_c.cdf.mi.wedge_idx[wedge_ctx as usize],
-                        15,
-                    ) as u8;
-                }
+                decode_interintra(ts_c, bs, ii_sz_grp)
             } else {
-                interintra_mode = Default::default();
-                interintra_type = None;
-            }
-            let wedge_idx = wedge_idx;
+                (Default::default(), None, Default::default())
+            };
             if debug_block_info!(f, t.b)
                 && seq_hdr.inter_intra != 0
                 && INTERINTRA_ALLOWED_MASK & (1 << bs as u8) != 0
@@ -2430,9 +3036,7 @@ fn decode_b(
             }
 
             // motion variation
-            let motion_mode;
-            let mut matrix = None;
-            if frame_hdr.switchable_motion_mode != 0
+            let (motion_mode, matrix) = if frame_hdr.switchable_motion_mode != 0
                 && interintra_type == None
                 && cmp::min(bw4, bh4) >= 2
                 // is not warped global motion
@@ -2443,12 +3047,12 @@ fn decode_b(
                 && (have_left && findoddzero(&t.l.intra.index(by4 as usize..(by4 + h4) as usize))
                     || have_top && findoddzero(&ta.intra.index(bx4 as usize..(bx4 + w4) as usize)))
             {
-                // reaching here means the block allows obmc - check warp by
-                // finding matching-ref blocks in top/left edges
-                let mut mask = [0, 0];
-                find_matching_ref(
+                let (motion_mode, matrix, new_has_subpel_filter) = decode_motion_mode(
                     f,
                     t,
+                    ts_c,
+                    frame_hdr,
+                    bs,
                     intra_edge_flags,
                     bw4,
                     bh4,
@@ -2457,78 +3061,16 @@ fn decode_b(
                     have_left,
                     have_top,
                     r#ref[0],
-                    &mut mask,
+                    mv1d0,
+                    has_subpel_filter,
                 );
-                let allow_warp = (f.svc[r#ref[0] as usize][0].scale == 0
-                    && !frame_hdr.force_integer_mv
-                    && frame_hdr.warp_motion != 0
-                    && mask[0] | mask[1] != 0) as c_int;
-
-                motion_mode = MotionMode::from_repr(if allow_warp != 0 {
-                    rav1d_msac_decode_symbol_adapt4(
-                        &mut ts_c.msac,
-                        &mut ts_c.cdf.mi.motion_mode[bs as usize],
-                        2,
-                    ) as usize
-                } else {
-                    rav1d_msac_decode_bool_adapt(&mut ts_c.msac, &mut ts_c.cdf.mi.obmc[bs as usize])
-                        as usize
-                })
-                .expect("valid variant");
-                if motion_mode == MotionMode::Warp {
-                    has_subpel_filter = false;
-                    t.warpmv = derive_warpmv(&f.rf.r, t, bw4, bh4, &mask, mv1d0, t.warpmv.clone());
-                    if debug_block_info!(f, t.b) {
-                        println!(
-                            "[ {} {} {}\n  {} {} {} ]\n\
-                            alpha={}, beta={}, gamma={}, deta={}, mv=y:{},x:{}",
-                            SignAbs(t.warpmv.matrix[0]),
-                            SignAbs(t.warpmv.matrix[1]),
-                            SignAbs(t.warpmv.matrix[2]),
-                            SignAbs(t.warpmv.matrix[3]),
-                            SignAbs(t.warpmv.matrix[4]),
-                            SignAbs(t.warpmv.matrix[5]),
-                            SignAbs(t.warpmv.alpha().into()),
-                            SignAbs(t.warpmv.beta().into()),
-                            SignAbs(t.warpmv.gamma().into()),
-                            SignAbs(t.warpmv.delta().into()),
-                            mv1d0.y,
-                            mv1d0.x,
-                        );
-                    }
-                    {
-                        matrix = Some(if t.warpmv.r#type == Rav1dWarpedMotionType::Affine {
-                            [
-                                t.warpmv.matrix[2] - 0x10000,
-                                t.warpmv.matrix[3],
-                                t.warpmv.matrix[4],
-                                t.warpmv.matrix[5] - 0x10000,
-                            ]
-                            .map(|coef| {
-                                let coef = coef as i16;
-                                // warped matrix coefs are at least `i14`s.
-                                debug_assert!(coef < (1 << 13));
-                                debug_assert!(coef >= -(1 << 13));
-                                coef
-                            })
-                        } else {
-                            [i16::MIN, 0, 0, 0]
-                        });
-                    }
-                }
-
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-motionmode[{:?}]: r={} [mask: 0x{:x}/0x{:x}]",
-                        motion_mode, ts_c.msac.rng, mask[0], mask[1],
-                    );
-                }
+                has_subpel_filter = new_has_subpel_filter;
+                (motion_mode, matrix)
             } else {
-                motion_mode = MotionMode::Translation;
-            }
-            let matrix = matrix;
+                (MotionMode::Translation, None)
+            };
 
-            Inter {
+            DecodedInter {
                 nd: match matrix {
                     None => Av1BlockInter1d {
                         mv: [mv1d0, Default::default()],
@@ -2622,124 +3164,75 @@ fn decode_b(
             tx_split0,
             tx_split1,
         };
-        b.ii = Av1BlockIntraInter::Inter(inter.clone());
+        b.ii = Av1BlockIntraInter::Inter(inter);
 
         // reconstruction
         parse_block(c, f, t, bs, b, false, seg_pred);
         rav1d_read_coef_blocks(c, f, t, ts_c, bs, b)?;
 
-        let frame_hdr = f.frame_hdr();
         // rav1g: as for an intra block.
         if c.parse_lf_masks && frame_hdr.loopfilter.level_y != [0, 0] {
-            let is_globalmv =
-                (inter_mode == if is_comp { GLOBALMV_GLOBALMV } else { GLOBALMV }) as c_int;
-            let tx_split = [tx_split0 as u16, tx_split1];
-            let mut ytx = max_ytx;
-            let mut uvtx = b.uvtx;
-            if frame_hdr.segmentation.lossless[b.seg_id.get()] {
-                ytx = TxfmSize::S4x4;
-                uvtx = TxfmSize::S4x4;
-            }
-            let lflvl = match ts.lflvl.get() {
-                TileStateRef::Frame => &f.lf.lvl,
-                TileStateRef::Local => &*ts.lflvlmem.try_read().unwrap(),
-            };
-            let mut a_uv_guard;
-            let mut l_uv_guard;
-            rav1d_create_lf_mask_inter(
-                &f.lf.mask[t.lf_mask.unwrap()],
-                &f.lf.level,
-                f.b4_stride,
-                // In C, the inner dimensions (`ref`, `is_gmv`) are offset,
-                // but then cast back to a pointer to the full array,
-                // even though the whole array is not passed.
-                // Dereferencing this in Rust is UB, so instead
-                // we pass the indices as args, which are then applied at the use sites.
-                &lflvl[b.seg_id.get()],
-                (r#ref[0] + 1) as usize,
-                is_globalmv == 0,
-                t.b,
-                f.w4,
-                f.h4,
-                b.skip != 0,
+            create_lf_mask_inter_block(
+                f,
+                t,
+                ts,
+                ta,
+                frame_hdr,
+                b,
                 bs,
-                ytx,
-                &tx_split,
-                uvtx,
-                f.cur.p.layout,
-                &mut ta.tx_lpf_y.index_mut((bx4 as usize.., ..bw4 as usize)),
-                &mut t.l.tx_lpf_y.index_mut((by4 as usize.., ..bh4 as usize)),
-                if has_chroma {
-                    a_uv_guard = ta.tx_lpf_uv.index_mut((cbx4 as usize.., ..cbw4 as usize));
-                    l_uv_guard = t.l.tx_lpf_uv.index_mut((cby4 as usize.., ..cbh4 as usize));
-                    Some((&mut *a_uv_guard, &mut *l_uv_guard))
-                } else {
-                    None
-                },
+                is_comp,
+                inter_mode,
+                max_ytx,
+                tx_split0,
+                tx_split1,
+                r#ref[0],
+                bw4,
+                bh4,
+                bx4,
+                by4,
+                cbw4,
+                cbh4,
+                cbx4,
+                cby4,
+                has_chroma,
             );
         }
 
         // context updates
+        let Av1BlockIntraInter::Inter(ref inter) = b.ii else {
+            unreachable!();
+        };
         if is_comp {
-            splat_tworef_mv(c, t, &f.rf, bs, &inter, bw4 as usize, bh4 as usize);
+            splat_tworef_mv(c, t, &f.rf, bs, inter, bw4 as usize, bh4 as usize);
         } else {
-            splat_oneref_mv(c, t, &f.rf, bs, &inter, bw4 as usize, bh4 as usize);
+            splat_oneref_mv(c, t, &f.rf, bs, inter, bw4 as usize, bh4 as usize);
         }
 
-        CaseSet::<32, false>::many(
-            [(&t.l, 1), (ta, 0)],
-            [bh4 as usize, bw4 as usize],
-            [by4 as usize, bx4 as usize],
-            #[inline(always)]
-            |case, (dir, dir_index)| {
-                case.set_disjoint(&dir.seg_pred, seg_pred.into());
-                case.set_disjoint(&dir.skip_mode, b.skip_mode);
-                case.set_disjoint(&dir.intra, 0);
-                case.set_disjoint(&dir.skip, b.skip);
-                case.set_disjoint(&dir.pal_sz, 0);
-                // see aomedia bug 2183 for why this is outside if (has_chroma)
-                case.set(&mut t.pal_sz_uv[dir_index], 0);
-                case.set_disjoint(&dir.tx_intra, b_dim[2 + dir_index] as i8);
-                case.set_disjoint(&dir.comp_type, comp_type);
-                case.set_disjoint(&dir.filter[0], filter[0]);
-                case.set_disjoint(&dir.filter[1], filter[1]);
-                // rav1g: no `mode`: only the luma modes of key and intra-only frames are read back
-                // (the context of `y_mode`), and an inter block is in neither. No `uvmode` (above).
-                case.set_disjoint(&dir.r#ref[0], r#ref[0]);
-                case.set_disjoint(&dir.r#ref[1], r#ref[1]);
-            },
+        update_inter_ctx(
+            t,
+            ta,
+            b_dim,
+            comp_type,
+            filter,
+            r#ref,
+            seg_pred,
+            b.skip_mode,
+            b.skip,
+            bx4 as usize,
+            by4 as usize,
+            bw4 as usize,
+            bh4 as usize,
         );
     }
 
     // update contexts
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
     if frame_hdr.segmentation.enabled != 0 && frame_hdr.segmentation.update_map != 0 {
-        // Need checked casts here because we're using `from_raw_parts_mut` and an overflow would be UB.
-        let [by, bx, bh4, bw4] = [t.b.y, t.b.x, bh4, bw4].map(|it| usize::try_from(it).unwrap());
-        let b4_stride = usize::try_from(f.b4_stride).unwrap();
-        let cur_segmap = &f.cur_segmap.as_ref().unwrap().inner;
-        let offset = by * b4_stride + bx;
-        CaseSet::<32, false>::one((), bw4, 0, #[inline(always)] |case, ()| {
-            for i in 0..bh4 {
-                let i = offset + i * b4_stride;
-                case.set(&mut cur_segmap.index_mut((i.., ..bw4)), b.seg_id);
-            }
-        });
+        update_segmap(f, t, bh4, bw4, b.seg_id);
     }
     // rav1g: upstream's mask of the blocks with coefficients is for its CDEF; the parse does not read
     // it, so it is kept with the other masks of the loop filter only (`ParseSettings::lf_masks`).
     if c.parse_lf_masks && b.skip == 0 {
-        let mask = !0u32 >> 32 - bw4 << (bx4 & 15);
-        let bx_idx = (bx4 & 16) >> 4;
-        for noskip_mask in &f.lf.mask[t.lf_mask.unwrap()].noskip_mask[by4 as usize >> 1..]
-            [..(bh4 as usize + 1) / 2]
-        {
-            noskip_mask[bx_idx as usize].update(|it| it | mask as u16);
-            if bw4 == 32 {
-                // this should be mask >> 16, but it's 0xffffffff anyway
-                noskip_mask[1].update(|it| it | mask as u16);
-            }
-        }
+        update_lf_noskip_mask(f, t, bx4, by4, bw4, bh4);
     }
 
     Ok(())
