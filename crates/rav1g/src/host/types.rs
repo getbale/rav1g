@@ -446,16 +446,35 @@ impl av1_frame_thread_data {
     /// # Safety
     /// The thread that counts the tile's block lists (the tile's thread, or the one that holds the claim
     /// of its lists), the tile being one of the tiles of the frame on this slot.
+    #[inline(always)]
     pub(crate) unsafe fn index_list_room(&self, tile: &mut crate::sys::av1_tile_data, index: usize, room: usize) {
         // SAFETY: the caller's contract: the index list of the tile is that thread's.
         unsafe {
             let indexes = &mut *self.tile_index_lists.add(index);
             let written = tile.gen_index_ptr.max(0) as usize;
             if written + room > indexes.capacity() {
-                indexes.set_len(written);
-                assert!(indexes.try_reserve(room).is_ok(), "no memory for {room} more block indexes of a tile");
-                tile.gen_indexes = indexes.as_mut_ptr();
+                Self::grow_index_list(indexes, tile, written, room);
             }
+        }
+    }
+
+    /// Cold path of [`Self::index_list_room`]: grows the tile's index list and updates `tile.gen_indexes`.
+    ///
+    /// # Safety
+    /// As for [`Self::index_list_room`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn grow_index_list(
+        indexes: &mut Vec<u32>,
+        tile: &mut crate::sys::av1_tile_data,
+        written: usize,
+        room: usize,
+    ) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            indexes.set_len(written);
+            assert!(indexes.try_reserve(room).is_ok(), "no memory for {room} more block indexes of a tile");
+            tile.gen_indexes = indexes.as_mut_ptr();
         }
     }
 }

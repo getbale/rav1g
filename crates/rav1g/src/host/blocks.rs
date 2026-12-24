@@ -161,6 +161,8 @@ fn perf_ref_scaled(td: &av1_frame_thread_data, ref_frame: i8) -> bool {
 /// (`uv`), from the first `nrefs` references of `mi` (a neighbour's mode info for an overlapped
 /// prediction and for the chroma of a block under 8x8). `warp`: the block is warped, so the fraction of
 /// the vector says nothing.
+#[cold]
+#[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "the arguments of the C++ function")]
 fn perf_inter_count(
     pc: &mut av1_perf_inter_tile,
@@ -211,6 +213,8 @@ fn perf_inter_count(
 }
 
 /// One inter block (a mode info block) by what it uses, in luma samples.
+#[cold]
+#[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "the arguments of the C++ function")]
 fn perf_inter_count_block(
     pc: &mut av1_perf_inter_tile,
@@ -904,12 +908,145 @@ pub unsafe extern "C-unwind" fn av1_mi_push_block(_pbi: *mut AV1Decoder, cm: *mu
     // neighbour).
     // SAFETY: the caller's contract.
     unsafe {
+        let time_intra = INTRA_STAMPS.with(|stamps| stamps.get().0);
         if (*xd).mi.is_null() {
-            push_block::<false>(cm, xd);
+            rav1g_mi_push_block_nogrid(cm, xd, time_intra);
         } else {
-            push_block::<true>(cm, xd);
+            rav1g_mi_push_block_grid(cm, xd, time_intra);
         }
     }
+}
+
+/// [`av1_mi_push_block`] without a mode info grid, with `time_intra` from the caller, avoiding a
+/// per-block TLS lookup and grid branch.
+///
+/// # Safety
+/// As for [`av1_mi_push_block`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn rav1g_mi_push_block_nogrid(
+    cm: *mut AV1_COMMON,
+    xd: *mut MACROBLOCKD,
+    time_intra: bool,
+) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        push_block::<false>(cm, xd, time_intra);
+    }
+}
+
+/// [`av1_mi_push_block`] with a mode info grid, with `time_intra` from the caller, avoiding a
+/// per-block TLS lookup and grid branch.
+///
+/// # Safety
+/// As for [`av1_mi_push_block`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn rav1g_mi_push_block_grid(cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD, time_intra: bool) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        push_block::<true>(cm, xd, time_intra);
+    }
+}
+
+/// The record of the block at the 4x4 unit `rows` below and `cols` to the right of `mi`'s first one.
+///
+/// # Safety
+/// `xd` and `mi` are valid as in [`push_block`]; `(rows, cols)` is `(0, 0)` or a decoded neighbour
+/// above or to the left.
+#[inline(always)]
+unsafe fn mi_neighbour<'a, const HAS_GRID: bool>(
+    xd: &'a MACROBLOCKD,
+    mi: &'a MB_MODE_INFO,
+    mi_row: c_int,
+    rows: c_int,
+    cols: c_int,
+) -> &'a MB_MODE_INFO {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if HAS_GRID {
+            &*mi_grid_record_in_chunks(xd.mi_chunks, *xd.mi.offset((rows * xd.mi_stride + cols) as isize))
+        } else if rows < 0 {
+            if cols < 0 { &*xd.mi_above_left } else { &**xd.mi_above.offset(cols as isize) }
+        } else if cols < 0 {
+            &**xd.mi_left.add((mi_row + rows) as usize % MI_LEFT_EDGE)
+        } else {
+            debug_assert!(rows == 0 && cols == 0);
+            mi
+        }
+    }
+}
+
+/// Cold path of `tile_residual_areas` marking for blocks larger than 64x64 (`bw > 16 || bh > 16`).
+///
+/// # Safety
+/// As for [`push_block`].
+#[cold]
+#[inline(never)]
+unsafe fn mark_residual_areas_large(td: &av1_frame_thread_data, mi_row: c_int, mi_col: c_int, bw: c_int, bh: c_int) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        for row in (mi_row >> 4)..=((mi_row + bh - 1) >> 4) {
+            for col in (mi_col >> 4)..=((mi_col + bw - 1) >> 4) {
+                *td.tile_residual_areas.offset((row * td.residual_cols + col) as isize) = 1;
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_intra_stamp(intra_begin: u64) {
+    let took = intra_time_stamp().wrapping_sub(intra_begin);
+    INTRA_STAMPS.with(|stamps| {
+        let (count, sum) = stamps.get();
+        stamps.set((count, sum + took));
+    });
+}
+
+/// Cold path for sub-8x8 CFL blocks: highest luma wavefront iteration under the chroma block.
+///
+/// # Safety
+/// As for [`push_block`].
+#[cold]
+#[inline(never)]
+unsafe fn cfl_luma_under(edges: &WaveEdges, mi_row: c_int, mi_col: c_int, uv_tx_size: u8, fast_txbs: bool) -> c_int {
+    let mut luma_under = NO_ITERATION;
+    let (luma, legacy) = (&edges.planes[0], &edges.legacy[0]);
+    let left = |row: c_int| {
+        if fast_txbs {
+            wave_iteration(luma.left[row as usize & WAVE_ROW_MASK])
+        } else {
+            legacy.rows[row as usize & WAVE_ROW_MASK][LEFT]
+        }
+    };
+    // The luma units under the chroma transform block: twice its size, from the even unit.
+    let (first_col, first_row) = (mi_col & !1, mi_row & !1);
+    let end_col = first_col + (2 << (TX_SIZE_WIDE_LOG2[uv_tx_size as usize] - 2));
+    let end_row = first_row + (2 << (TX_SIZE_HIGH_LOG2[uv_tx_size as usize] - 2));
+    // SAFETY: the caller's contract.
+    unsafe {
+        if mi_col > first_col {
+            for row in mi_row..end_row {
+                luma_under = luma_under.max(left(row));
+            }
+        }
+        if mi_row > first_row {
+            for col in mi_col..end_col {
+                luma_under = luma_under.max(if fast_txbs {
+                    wave_iteration(*luma.columns.offset(col as isize))
+                } else {
+                    *legacy.above.offset(col as isize)
+                });
+            }
+        }
+        if mi_col > first_col && mi_row > first_row {
+            luma_under = luma_under.max(if fast_txbs {
+                wave_iteration(luma.corner[mi_row as usize & WAVE_ROW_MASK])
+            } else {
+                legacy.rows[mi_row as usize & WAVE_ROW_MASK][CORNER]
+            });
+        }
+    }
+    luma_under
 }
 
 /// [`av1_mi_push_block`]. `HAS_GRID`: the block context has the block's place in the mode info grid
@@ -917,7 +1054,8 @@ pub unsafe extern "C-unwind" fn av1_mi_push_block(_pbi: *mut AV1Decoder, cm: *mu
 ///
 /// # Safety
 /// As for [`av1_mi_push_block`].
-unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD) {
+#[inline(always)]
+unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD, time_intra: bool) {
     // SAFETY: the caller's contract. The frame data is shared by the tile threads and only read here; the
     // tile data, the block's mode info and the edges of the tile's wavefront belong to this thread. The mode
     // info of the neighbours is read while the pointer to the block's own is not written through.
@@ -940,31 +1078,12 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
 
         // The grid has the entries of the records (`mi_grid_record_in_chunks`). A parse without a grid (the GPU
         // builds it, `-parseopt gpugrid`) gives the block's record by itself.
-        let has_grid = HAS_GRID;
-        let own = if has_grid { mi_grid_record_in_chunks(xd.mi_chunks, *xd.mi) } else { xd.mi_record };
+        let own = if HAS_GRID { mi_grid_record_in_chunks(xd.mi_chunks, *xd.mi) } else { xd.mi_record };
         (*own).index_base = tile.gen_index_ptr;
         let mi = &*own;
         let mi_row = i32::from(mi.mi_row);
         let mi_col = i32::from(mi.mi_col);
-        // The record of the block at the 4x4 unit `rows` below and `cols` to the right of the block's first
-        // one: the block itself, or a unit of the row above it or of the column to its left, which are
-        // all this function reads. With the grid, the grid's entry there. Without it, what the sink keeps
-        // at the edges of the tile: the lowest block of every column so far and the rightmost block of
-        // every row of the superblock row, which are the blocks above and to the left of the block that is
-        // counted (the blocks of a tile come in the order of the parse), and the first 4x4 block of the
-        // 8x8 for the one unit that is above and to the left.
-        let neighbour = |rows: c_int, cols: c_int| -> &MB_MODE_INFO {
-            if has_grid {
-                &*mi_grid_record_in_chunks(xd.mi_chunks, *xd.mi.offset((rows * xd.mi_stride + cols) as isize))
-            } else if rows < 0 {
-                if cols < 0 { &*xd.mi_above_left } else { &**xd.mi_above.offset(cols as isize) }
-            } else if cols < 0 {
-                &**xd.mi_left.add((mi_row + rows) as usize % MI_LEFT_EDGE)
-            } else {
-                debug_assert!(rows == 0 && cols == 0);
-                mi
-            }
-        };
+        let neighbour = |rows: c_int, cols: c_int| mi_neighbour::<HAS_GRID>(xd, mi, mi_row, rows, cols);
         let bsize = mi.sb_type;
         let bw_log = c_int::from(MI_SIZE_WIDE_LOG2[bsize as usize]);
         let bh_log = c_int::from(MI_SIZE_HIGH_LOG2[bsize as usize]);
@@ -974,10 +1093,14 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
         let bh_log_uv = (bh_log - 1).max(0);
         // A block without `skip` reads its residuals (gen_pred_blocks.hlsl: the same condition).
         if mi.skip == 0 {
-            for row in (mi_row >> 4)..=((mi_row + bh - 1) >> 4) {
-                for col in (mi_col >> 4)..=((mi_col + bw - 1) >> 4) {
-                    *td.tile_residual_areas.offset((row * td.residual_cols + col) as isize) = 1;
-                }
+            if bw <= 16 && bh <= 16 {
+                // A block lies at a multiple of its width and height, so <=64x64 (16 4x4 units)
+                // never crosses a 64x64 residual area boundary.
+                let row = mi_row >> 4;
+                let col = mi_col >> 4;
+                *td.tile_residual_areas.offset((row * td.residual_cols + col) as isize) = 1;
+            } else {
+                mark_residual_areas_large(td, mi_row, mi_col, bw, bh);
             }
         }
         let is_inter = mi.ref_frame[0] > INTRA;
@@ -1150,128 +1273,14 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
             }
 
             if is_obmc {
-                // The blocks above, then the blocks to the left, that the prediction is blended with: at most
-                // max_neighbor_obmc of each, one prediction block per neighbour and plane.
-                let mut count = 0;
-                if xd.up_available != 0 {
-                    let x_mis = bw.min((*cm).mi_cols - mi_col);
-                    let h = if bh_log > 4 { 3 } else { bh_log - 1 };
-                    let huv = if h == 0 { 0 } else { h - 1 };
-                    let obmc_chroma =
-                        bsize > BLOCK_16X8 as u8 && bsize != BLOCK_4X16 as u8 && bsize != BLOCK_16X4 as u8;
-                    let mut col = 0;
-                    while col < x_mis && count < MAX_NEIGHBOR_OBMC[bw_log as usize] {
-                        let mut above = col;
-                        let mut w = c_int::from(MI_SIZE_WIDE_LOG2[neighbour(-1, above).sb_type as usize]);
-                        if w == 0 {
-                            w = 1;
-                            above += 1;
-                        }
-                        // AV1 spec 7.11.3.9 (Overlapped motion compensation process):
-                        // step4 = Clip3(2, 16, Num_4x4_Blocks_Wide[candSz]), capping each OBMC
-                        // neighbor block at 64 samples (w <= 4) so scaled motion resets every 64 px.
-                        w = w.min(bw_log).min(4);
-                        let above_mi = neighbour(-1, above);
-                        if above_mi.ref_frame[0] > INTRA {
-                            count += 1;
-                            let type_index_y = (ObmcAbove - 1) * SIZES + ((w << 2) | h);
-                            push(take(map.offset(type_index_y as isize), 1));
-                            if let Some(pc) = pc.as_deref_mut() {
-                                perf_inter_count(
-                                    pc,
-                                    td,
-                                    AV1_PERF_INTER_OBMC_ABOVE,
-                                    false,
-                                    4 << w,
-                                    4 << h,
-                                    1,
-                                    above_mi,
-                                    false,
-                                );
-                            }
-                            if obmc_chroma {
-                                let type_index_uv = (ObmcAbove - 1) * SIZES + (((w - 1) << 2) | huv);
-                                push(take(map.offset(type_index_uv as isize), 2));
-                                if let Some(pc) = pc.as_deref_mut() {
-                                    perf_inter_count(
-                                        pc,
-                                        td,
-                                        AV1_PERF_INTER_OBMC_ABOVE,
-                                        true,
-                                        4 << (w - 1),
-                                        4 << huv,
-                                        1,
-                                        above_mi,
-                                        false,
-                                    );
-                                }
-                            }
-                        }
-
-                        assert!(above_mi.use_intrabc == 0);
-                        col += 1 << w;
-                    }
-                }
-                count = 0;
-                if xd.left_available != 0 {
-                    let y_mis = bh.min((*cm).mi_rows - mi_row);
-                    let w = if bw_log > 4 { 3 } else { bw_log - 1 };
-                    let wuv = if w == 0 { 0 } else { w - 1 };
-                    let mut row = 0;
-                    while row < y_mis && count < MAX_NEIGHBOR_OBMC[bh_log as usize] {
-                        let mut left = row;
-                        let mut h = c_int::from(MI_SIZE_HIGH_LOG2[neighbour(left, -1).sb_type as usize]);
-                        if h == 0 {
-                            h = 1;
-                            left += 1;
-                        }
-                        // AV1 spec 7.11.3.9: step4 = Clip3(2, 16, Num_4x4_Blocks_High[candSz]),
-                        // capping each left OBMC neighbor block at 64 samples (h <= 4).
-                        h = h.min(bh_log).min(4);
-                        let left_mi = neighbour(left, -1);
-                        if left_mi.ref_frame[0] > INTRA {
-                            count += 1;
-
-                            let type_index_y = (ObmcLeft - 1) * SIZES + ((h << 2) | w);
-                            let type_index_uv = (ObmcLeft - 1) * SIZES + (((h - 1) << 2) | wuv);
-                            push(take(map.offset(type_index_y as isize), 1));
-                            push(take(map.offset(type_index_uv as isize), 2));
-                            if let Some(pc) = pc.as_deref_mut() {
-                                perf_inter_count(
-                                    pc,
-                                    td,
-                                    AV1_PERF_INTER_OBMC_LEFT,
-                                    false,
-                                    4 << w,
-                                    4 << h,
-                                    1,
-                                    left_mi,
-                                    false,
-                                );
-                                perf_inter_count(
-                                    pc,
-                                    td,
-                                    AV1_PERF_INTER_OBMC_LEFT,
-                                    true,
-                                    4 << wuv,
-                                    4 << (h - 1),
-                                    1,
-                                    left_mi,
-                                    false,
-                                );
-                            }
-                        }
-                        assert!(left_mi.use_intrabc == 0);
-                        row += 1 << h;
-                    }
-                }
+                push_obmc::<HAS_GRID>(cm, xd, mi, tile, td, map, pc, mi_row, mi_col, bsize, bw_log, bh_log, bw, bh);
             }
         }
 
         let y_use_palette = mi.palette_size[0] > 0;
         let uv_use_palette = mi.palette_size[1] > 0;
         // -parseopt time: the wavefront and the intra lists from here to the reconstruction blocks.
-        let intra_begin = if INTRA_STAMPS.with(|stamps| stamps.get().0) { intra_time_stamp() } else { 0 };
+        let intra_begin = if time_intra { intra_time_stamp() } else { 0 };
         edges.at(mi_row >> (*cm).seq_params.mib_size_log2);
         if !is_inter || is_inter_intra {
             // The block has, or may have, transform blocks of the wavefront.
@@ -1313,375 +1322,37 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
             // (CFL) waits for. The luma of the block itself is counted below. A block under 8x8 carries the
             // chroma of the blocks to its left and above it too: their luma is at the edges now, before the
             // block's own luma is entered there.
-            let mut luma_under = NO_ITERATION;
-            if !is_chroma_ref
+            let luma_under = if !is_chroma_ref
                 && !uv_use_palette
                 && !is_inter_intra
                 && u32::from(mi.uv_mode) == UV_CFL_PRED as u32
                 && (bw == 1 || bh == 1)
             {
-                let (luma, legacy) = (&edges.planes[0], &edges.legacy[0]);
-                let left = |row: c_int| {
-                    if fast_txbs {
-                        wave_iteration(luma.left[row as usize & WAVE_ROW_MASK])
-                    } else {
-                        legacy.rows[row as usize & WAVE_ROW_MASK][LEFT]
-                    }
-                };
-                // The luma units under the chroma transform block: twice its size, from the even unit.
-                let (first_col, first_row) = (mi_col & !1, mi_row & !1);
-                let end_col = first_col + (2 << (TX_SIZE_WIDE_LOG2[tx_sizes[1] as usize] - 2));
-                let end_row = first_row + (2 << (TX_SIZE_HIGH_LOG2[tx_sizes[1] as usize] - 2));
-                if mi_col > first_col {
-                    for row in mi_row..end_row {
-                        luma_under = luma_under.max(left(row));
-                    }
-                }
-                if mi_row > first_row {
-                    for col in mi_col..end_col {
-                        luma_under = luma_under.max(if fast_txbs {
-                            wave_iteration(*luma.columns.offset(col as isize))
-                        } else {
-                            *legacy.above.offset(col as isize)
-                        });
-                    }
-                }
-                if mi_col > first_col && mi_row > first_row {
-                    luma_under = luma_under.max(if fast_txbs {
-                        wave_iteration(luma.corner[mi_row as usize & WAVE_ROW_MASK])
-                    } else {
-                        legacy.rows[mi_row as usize & WAVE_ROW_MASK][CORNER]
-                    });
-                }
-            }
-            if fast_txbs {
-                let block = IntraBlock {
-                    bsize,
-                    bsize_uv,
-                    bw_log,
-                    bh_log,
-                    is_inter_intra,
-                    interintra_mode,
-                    tx_sizes,
-                    unit_x_log,
-                    unit_y_log,
-                    y_use_palette,
-                    uv_use_palette,
-                    is_chroma_ref,
-                    luma_under,
-                };
-                intra_block_edges(cm, xd, mi, tile, edges, &block);
-                map = tile.gen_block_map;
+                cfl_luma_under(edges, mi_row, mi_col, tx_sizes[1], fast_txbs)
             } else {
-                if !y_use_palette {
-                    let txw = if is_intrabc {
-                        bw_log.min(4)
-                    } else if is_inter_intra {
-                        bw_log
-                    } else {
-                        TX_SIZE_WIDE_LOG2[tx_sizes[0] as usize] - 2
-                    };
-                    let txh = if is_intrabc {
-                        bh_log.min(4)
-                    } else if is_inter_intra {
-                        bh_log
-                    } else {
-                        TX_SIZE_HIGH_LOG2[tx_sizes[0] as usize] - 2
-                    };
-                    let max_cnt_x = ((*cm).mi_cols - mi_col + (1 << txw) - 1) >> txw;
-                    let max_cnt_y = ((*cm).mi_rows - mi_row + (1 << txh) - 1) >> txh;
-                    let cnt_y = (1 << (bh_log - txh)) >> unit_y_log;
-                    let cnt_x = (1 << (bw_log - txw)) >> unit_x_log;
-                    let plane = IntraPlane {
-                        mode: if is_inter_intra { interintra_mode } else { u32::from(mi.mode) },
-                        txw,
-                        txh,
-                        is_intrabc,
-                    };
-
-                    let need_above = plane.need(NEED_ABOVE_LUT) && !is_intrabc;
-                    let need_left = plane.need(NEED_LEFT_LUT) && !is_intrabc;
-                    let need_right = plane.need(NEED_RIGHT_LUT);
-                    let need_bot = plane.need(NEED_BOT_LUT);
-                    let use_filter = mi.flags & MB_MODE_INFO::USE_FILTER_INTRA != 0;
-                    let limits = plane.edge_limits(mi.angle_delta[0], use_filter);
-
-                    let type_size = txw + txh;
-                    let type_idx_base = intra_list(use_filter, type_size, plane.kind(mi.angle_delta[0]));
-                    // The size of a transform block in 4x4 units. (The C++ had to declare these outside its loops:
-                    // MSVC 14.51 at /O1 /Ot without /GL read subblk_w from a stack temporary it had not written
-                    // yet when the declaration was in the innermost loop; docs/rust-port.md has the listing.)
-                    let subblk_w = 1 << txw;
-                    let subblk_h = 1 << txh;
-
-                    for unit_y in 0..=unit_y_log {
-                        for unit_x in 0..=unit_x_log {
-                            let x_start = unit_x * cnt_x;
-                            let x_end = (x_start + cnt_x).min(max_cnt_x);
-                            let y_start = unit_y * cnt_y;
-                            let y_end = (y_start + cnt_y).min(max_cnt_y);
-                            for y in y_start..y_end {
-                                for x in x_start..x_end {
-                                    let col_off = x << txw;
-                                    let row_off = y << txh;
-                                    let have_top = y != 0 || xd.up_available != 0;
-                                    let have_left = x != 0 || xd.left_available != 0;
-
-                                    // Units above the block that are decoded, with those to the right of it.
-                                    let mut above_available = c_int::from(have_top);
-                                    let mut have_top_right = 0;
-                                    if need_above {
-                                        let xr =
-                                            (xd.mb_to_right_edge >> 3) + ((4 << bw_log) - (col_off << 2) - (4 << txw));
-                                        if need_right {
-                                            let right_available = mi_col + (col_off + subblk_w) < xd.tile.mi_col_end;
-                                            have_top_right = has_top_right(
-                                                cm,
-                                                bsize,
-                                                mi_row,
-                                                mi_col,
-                                                c_int::from(have_top),
-                                                c_int::from(right_available),
-                                                mi.partition,
-                                                tx_sizes[0],
-                                                row_off,
-                                                col_off,
-                                                0,
-                                                0,
-                                            );
-                                        }
-                                        above_available =
-                                            (if have_top { subblk_w.min(subblk_w + (xr >> 2)) } else { 0 })
-                                                + (if have_top_right != 0 { subblk_w.min(xr >> 2) } else { 0 });
-                                    }
-
-                                    // The same to the left, with the units below.
-                                    let mut left_available = c_int::from(have_left);
-                                    let mut have_bottom_left = 0;
-                                    if need_left {
-                                        let yd =
-                                            (xd.mb_to_bottom_edge >> 3) + ((4 << bh_log) - (row_off << 2) - (4 << txh));
-                                        if need_bot {
-                                            let bottom_available =
-                                                yd > 0 && (mi_row + row_off + subblk_h) < xd.tile.mi_row_end;
-                                            have_bottom_left = has_bottom_left(
-                                                cm,
-                                                bsize,
-                                                mi_row,
-                                                mi_col,
-                                                c_int::from(bottom_available),
-                                                c_int::from(have_left),
-                                                mi.partition,
-                                                tx_sizes[0],
-                                                row_off,
-                                                col_off,
-                                                0,
-                                                0,
-                                            );
-                                        }
-                                        left_available =
-                                            (if have_left { subblk_h.min(subblk_h + (yd >> 2)) } else { 0 })
-                                                + (if have_bottom_left != 0 { subblk_h.min(yd >> 2) } else { 0 });
-                                    }
-
-                                    let (above_left, above_available, left_available) =
-                                        limits.dependencies(have_top, have_left, above_available, left_available);
-                                    let iter = wavefront_iteration(
-                                        &plane,
-                                        &mut edges.legacy[0],
-                                        mi_col + col_off,
-                                        mi_row + row_off,
-                                        above_left,
-                                        above_available,
-                                        left_available,
-                                        NO_ITERATION,
-                                        tile.intra_iter_max,
-                                    );
-                                    tile.gen_intra_iter_y = iter.max(tile.gen_intra_iter_y);
-                                    luma_under = luma_under.max(iter);
-
-                                    // Intra step timing (step_time.rs): the block's kind into its step.
-                                    if !tile.perf_steps.is_null() {
-                                        let kind = step_time::kind(
-                                            plane.mode,
-                                            mi.angle_delta[0],
-                                            use_filter,
-                                            is_intrabc,
-                                            is_inter_intra,
-                                        );
-                                        // Filter intra runs its 4x2 units in diagonals: columns + rows - 1.
-                                        let diagonals =
-                                            if use_filter { ((1 << txw) + (2 << txh) - 1) as u32 } else { 0 };
-                                        step_time::count(tile.perf_steps, iter, 0, kind, diagonals);
-                                    }
-                                    if iter > tile.gen_intra_iter_set {
-                                        map = more_iterations(tile, iter);
-                                    }
-
-                                    let type_index = iter * IntraTypeCount + type_idx_base;
-                                    let number = take(map.offset(type_index as isize), 1);
-                                    let corners = have_top_right | (have_bottom_left << 1);
-                                    push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, type_index);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // The luma of a palette block is not of the wavefront.
-                    edges.legacy[0].pass(mi_col, mi_row, bw, bh);
-                }
-
-                if !uv_use_palette && !is_chroma_ref {
-                    let mi_col_uv = mi_col >> 1;
-                    let mi_row_uv = mi_row >> 1;
-                    let txw = if is_intrabc || is_inter_intra {
-                        bw_log_uv
-                    } else {
-                        TX_SIZE_WIDE_LOG2[tx_sizes[1] as usize] - 2
-                    };
-                    let txh = if is_intrabc || is_inter_intra {
-                        bh_log_uv
-                    } else {
-                        TX_SIZE_HIGH_LOG2[tx_sizes[1] as usize] - 2
-                    };
-                    let plane = IntraPlane {
-                        mode: if is_inter_intra { interintra_mode } else { u32::from(mi.uv_mode) },
-                        txw,
-                        txh,
-                        is_intrabc,
-                    };
-
-                    let need_above = plane.need(NEED_ABOVE_LUT) && !is_intrabc;
-                    let need_left = plane.need(NEED_LEFT_LUT) && !is_intrabc;
-                    let need_right = plane.need(NEED_RIGHT_LUT);
-                    let need_bot = plane.need(NEED_BOT_LUT);
-                    let limits = plane.edge_limits(mi.angle_delta[1], false);
-                    let is_cfl = plane.mode == UV_CFL_PRED as u32;
-
-                    let cnt_y = 1 << (bh_log_uv - txh - unit_y_log);
-                    let cnt_x = 1 << (bw_log_uv - txw - unit_x_log);
-
-                    let type_size = txw + txh;
-                    let subblk_w = 1 << txw;
-                    let subblk_h = 1 << txh;
-
-                    for unit_y in 0..=unit_y_log {
-                        for unit_x in 0..=unit_x_log {
-                            for suby in 0..cnt_y {
-                                for subx in 0..cnt_x {
-                                    let x = subx + unit_x * cnt_x;
-                                    let y = suby + unit_y * cnt_y;
-                                    let col_off = x << txw;
-                                    let row_off = y << txh;
-                                    // None is outside the frame (AV1 5.11.35).
-                                    if mi_col_uv + col_off >= (*cm).mi_cols >> 1
-                                        || mi_row_uv + row_off >= (*cm).mi_rows >> 1
-                                    {
-                                        continue;
-                                    }
-                                    let have_top = y != 0 || xd.chroma_up_available != 0;
-                                    let have_left = x != 0 || xd.chroma_left_available != 0;
-                                    let mut above_available = c_int::from(have_top);
-                                    let mut have_top_right = 0;
-                                    if need_above {
-                                        let xr = (xd.mb_to_right_edge >> 4)
-                                            + ((4 << bw_log_uv) - (col_off << 2) - (4 << txw));
-                                        if need_right {
-                                            let right_available =
-                                                mi_col + ((col_off + subblk_w) << 1) < xd.tile.mi_col_end;
-                                            have_top_right = has_top_right(
-                                                cm,
-                                                bsize_uv,
-                                                mi_row,
-                                                mi_col,
-                                                c_int::from(have_top),
-                                                c_int::from(right_available),
-                                                mi.partition,
-                                                tx_sizes[1],
-                                                row_off,
-                                                col_off,
-                                                1,
-                                                1,
-                                            );
-                                        }
-                                        above_available =
-                                            (if have_top { subblk_w.min(subblk_w + (xr >> 2)) } else { 0 })
-                                                + (if have_top_right != 0 { subblk_w.min(xr >> 2) } else { 0 });
-                                    }
-
-                                    let mut left_available = c_int::from(have_left);
-                                    let mut have_bottom_left = 0;
-                                    if need_left {
-                                        let yd = (xd.mb_to_bottom_edge >> 4)
-                                            + ((4 << bh_log_uv) - (row_off << 2) - (4 << txh));
-                                        if need_bot {
-                                            let bottom_available =
-                                                yd > 0 && (mi_row + ((row_off + subblk_h) << 1)) < xd.tile.mi_row_end;
-                                            have_bottom_left = has_bottom_left(
-                                                cm,
-                                                bsize_uv,
-                                                mi_row,
-                                                mi_col,
-                                                c_int::from(bottom_available),
-                                                c_int::from(have_left),
-                                                mi.partition,
-                                                tx_sizes[1],
-                                                row_off,
-                                                col_off,
-                                                1,
-                                                1,
-                                            );
-                                        }
-                                        left_available =
-                                            (if have_left { subblk_h.min(subblk_h + (yd >> 2)) } else { 0 })
-                                                + (if have_bottom_left != 0 { subblk_h.min(yd >> 2) } else { 0 });
-                                    }
-
-                                    let (above_left, above_available, left_available) =
-                                        limits.dependencies(have_top, have_left, above_available, left_available);
-                                    let iter = wavefront_iteration(
-                                        &plane,
-                                        &mut edges.legacy[1],
-                                        mi_col_uv + col_off,
-                                        mi_row_uv + row_off,
-                                        above_left,
-                                        above_available,
-                                        left_available,
-                                        // A CFL block also reads the luma under it.
-                                        if is_cfl { luma_under } else { NO_ITERATION },
-                                        tile.intra_iter_max_uv,
-                                    );
-                                    tile.gen_intra_iter_uv = iter.max(tile.gen_intra_iter_uv);
-
-                                    // Intra step timing (step_time.rs): the block's kind into its step.
-                                    if !tile.perf_steps.is_null() {
-                                        let kind = step_time::kind(
-                                            plane.mode,
-                                            mi.angle_delta[1],
-                                            false,
-                                            is_intrabc,
-                                            is_inter_intra,
-                                        );
-                                        step_time::count(tile.perf_steps, iter, 1, kind, 0);
-                                    }
-                                    if iter > tile.gen_intra_iter_set {
-                                        map = more_iterations(tile, iter);
-                                    }
-
-                                    let kind = plane.kind(mi.angle_delta[1]);
-                                    let type_index = iter * IntraTypeCount + intra_list(false, type_size, kind);
-                                    let number = take(map.offset(type_index as isize), 2);
-                                    let corners = have_top_right | (have_bottom_left << 1);
-                                    push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, type_index);
-                                }
-                            }
-                        }
-                    }
-                } else if !is_chroma_ref {
-                    // The chroma of a palette block.
-                    edges.legacy[1].pass(mi_col >> 1, mi_row >> 1, 1 << bw_log_uv, 1 << bh_log_uv);
-                }
+                NO_ITERATION
+            };
+            let block = IntraBlock {
+                bsize,
+                bsize_uv,
+                bw_log,
+                bh_log,
+                is_inter_intra,
+                interintra_mode,
+                tx_sizes,
+                unit_x_log,
+                unit_y_log,
+                y_use_palette,
+                uv_use_palette,
+                is_chroma_ref,
+                luma_under,
+            };
+            if fast_txbs {
+                intra_block_edges(cm, xd, mi, tile, edges, &block);
+            } else {
+                intra_block_edges_legacy(cm, xd, mi, tile, edges, &block);
             }
+            map = tile.gen_block_map;
         } else if edges.idle == 0 {
             // An inter block is predicted before the wavefront: the intra blocks next to it do not wait
             // for it. (Nothing to enter while the tile is idle.)
@@ -1699,11 +1370,7 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
         }
 
         if intra_begin != 0 {
-            let took = intra_time_stamp().wrapping_sub(intra_begin);
-            INTRA_STAMPS.with(|stamps| {
-                let (count, sum) = stamps.get();
-                stamps.set((count, sum + took));
-            });
+            record_intra_stamp(intra_begin);
         }
 
         // Palette prediction is copied even when the block has no residual. OBMC needs this pass
@@ -1718,6 +1385,447 @@ unsafe fn push_block<const HAS_GRID: bool>(cm: *mut AV1_COMMON, xd: *mut MACROBL
             let type_index = ReconBlockOffset + bw_log_uv + 6 * bh_log_uv;
             *index_arr.offset(tile.gen_index_ptr as isize) = take(map.offset(type_index as isize), 2) as u32;
             tile.gen_index_ptr += 1;
+        }
+    }
+}
+
+/// Cold OBMC neighbour-list emission extracted from [`push_block`].
+///
+/// # Safety
+/// As for [`push_block`].
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "extracted cold OBMC path from push_block")]
+unsafe fn push_obmc<const HAS_GRID: bool>(
+    cm: *mut AV1_COMMON,
+    xd: &MACROBLOCKD,
+    mi: &MB_MODE_INFO,
+    tile: &mut av1_tile_data,
+    td: &av1_frame_thread_data,
+    map: *mut c_int,
+    mut pc: Option<&mut av1_perf_inter_tile>,
+    mi_row: c_int,
+    mi_col: c_int,
+    bsize: u8,
+    bw_log: c_int,
+    bh_log: c_int,
+    bw: c_int,
+    bh: c_int,
+) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let neighbour = |rows: c_int, cols: c_int| mi_neighbour::<HAS_GRID>(xd, mi, mi_row, rows, cols);
+        let index_arr = tile.gen_indexes;
+        let mut push = |value: c_int| {
+            *index_arr.offset(tile.gen_index_ptr as isize) = value as u32;
+            tile.gen_index_ptr += 1;
+        };
+        // The blocks above, then the blocks to the left, that the prediction is blended with: at most
+        // max_neighbor_obmc of each, one prediction block per neighbour and plane.
+        let mut count = 0;
+        if xd.up_available != 0 {
+            let x_mis = bw.min((*cm).mi_cols - mi_col);
+            let h = if bh_log > 4 { 3 } else { bh_log - 1 };
+            let huv = if h == 0 { 0 } else { h - 1 };
+            let obmc_chroma = bsize > BLOCK_16X8 as u8 && bsize != BLOCK_4X16 as u8 && bsize != BLOCK_16X4 as u8;
+            let mut col = 0;
+            while col < x_mis && count < MAX_NEIGHBOR_OBMC[bw_log as usize] {
+                let mut above = col;
+                let mut w = c_int::from(MI_SIZE_WIDE_LOG2[neighbour(-1, above).sb_type as usize]);
+                if w == 0 {
+                    w = 1;
+                    above += 1;
+                }
+                // AV1 spec 7.11.3.9 (Overlapped motion compensation process):
+                // step4 = Clip3(2, 16, Num_4x4_Blocks_Wide[candSz]), capping each OBMC
+                // neighbor block at 64 samples (w <= 4) so scaled motion resets every 64 px.
+                w = w.min(bw_log).min(4);
+                let above_mi = neighbour(-1, above);
+                if above_mi.ref_frame[0] > INTRA {
+                    count += 1;
+                    let type_index_y = (ObmcAbove - 1) * SIZES + ((w << 2) | h);
+                    push(take(map.offset(type_index_y as isize), 1));
+                    if let Some(pc) = pc.as_deref_mut() {
+                        perf_inter_count(pc, td, AV1_PERF_INTER_OBMC_ABOVE, false, 4 << w, 4 << h, 1, above_mi, false);
+                    }
+                    if obmc_chroma {
+                        let type_index_uv = (ObmcAbove - 1) * SIZES + (((w - 1) << 2) | huv);
+                        push(take(map.offset(type_index_uv as isize), 2));
+                        if let Some(pc) = pc.as_deref_mut() {
+                            perf_inter_count(
+                                pc,
+                                td,
+                                AV1_PERF_INTER_OBMC_ABOVE,
+                                true,
+                                4 << (w - 1),
+                                4 << huv,
+                                1,
+                                above_mi,
+                                false,
+                            );
+                        }
+                    }
+                }
+
+                assert!(above_mi.use_intrabc == 0);
+                col += 1 << w;
+            }
+        }
+        count = 0;
+        if xd.left_available != 0 {
+            let y_mis = bh.min((*cm).mi_rows - mi_row);
+            let w = if bw_log > 4 { 3 } else { bw_log - 1 };
+            let wuv = if w == 0 { 0 } else { w - 1 };
+            let mut row = 0;
+            while row < y_mis && count < MAX_NEIGHBOR_OBMC[bh_log as usize] {
+                let mut left = row;
+                let mut h = c_int::from(MI_SIZE_HIGH_LOG2[neighbour(left, -1).sb_type as usize]);
+                if h == 0 {
+                    h = 1;
+                    left += 1;
+                }
+                // AV1 spec 7.11.3.9: step4 = Clip3(2, 16, Num_4x4_Blocks_High[candSz]),
+                // capping each left OBMC neighbor block at 64 samples (h <= 4).
+                h = h.min(bh_log).min(4);
+                let left_mi = neighbour(left, -1);
+                if left_mi.ref_frame[0] > INTRA {
+                    count += 1;
+
+                    let type_index_y = (ObmcLeft - 1) * SIZES + ((h << 2) | w);
+                    let type_index_uv = (ObmcLeft - 1) * SIZES + (((h - 1) << 2) | wuv);
+                    push(take(map.offset(type_index_y as isize), 1));
+                    push(take(map.offset(type_index_uv as isize), 2));
+                    if let Some(pc) = pc.as_deref_mut() {
+                        perf_inter_count(pc, td, AV1_PERF_INTER_OBMC_LEFT, false, 4 << w, 4 << h, 1, left_mi, false);
+                        perf_inter_count(
+                            pc,
+                            td,
+                            AV1_PERF_INTER_OBMC_LEFT,
+                            true,
+                            4 << wuv,
+                            4 << (h - 1),
+                            1,
+                            left_mi,
+                            false,
+                        );
+                    }
+                }
+                assert!(left_mi.use_intrabc == 0);
+                row += 1 << h;
+            }
+        }
+    }
+}
+
+/// Legacy wavefront and intra-list loops extracted from [`push_block`] for intra step timing,
+/// `intra_push_loops`, `allow_intrabc`, or when [`WaveEdges::entries_fit`] is 0.
+///
+/// # Safety
+/// As for [`push_block`].
+#[cold]
+#[inline(never)]
+unsafe fn intra_block_edges_legacy(
+    cm: *mut AV1_COMMON,
+    xd: &MACROBLOCKD,
+    mi: &MB_MODE_INFO,
+    tile: &mut av1_tile_data,
+    edges: &mut WaveEdges,
+    b: &IntraBlock,
+) {
+    let mi_row = i32::from(mi.mi_row);
+    let mi_col = i32::from(mi.mi_col);
+    let (bw_log, bh_log) = (b.bw_log, b.bh_log);
+    let (bw, bh) = (1 << bw_log, 1 << bh_log);
+    let (bw_log_uv, bh_log_uv) = ((bw_log - 1).max(0), (bh_log - 1).max(0));
+    let is_intrabc = mi.use_intrabc != 0;
+    let index_arr = tile.gen_indexes;
+    let mut map = tile.gen_block_map;
+    let mut luma_under = b.luma_under;
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !b.y_use_palette {
+            let txw = if is_intrabc {
+                bw_log.min(4)
+            } else if b.is_inter_intra {
+                bw_log
+            } else {
+                TX_SIZE_WIDE_LOG2[b.tx_sizes[0] as usize] - 2
+            };
+            let txh = if is_intrabc {
+                bh_log.min(4)
+            } else if b.is_inter_intra {
+                bh_log
+            } else {
+                TX_SIZE_HIGH_LOG2[b.tx_sizes[0] as usize] - 2
+            };
+            let max_cnt_x = ((*cm).mi_cols - mi_col + (1 << txw) - 1) >> txw;
+            let max_cnt_y = ((*cm).mi_rows - mi_row + (1 << txh) - 1) >> txh;
+            let cnt_y = (1 << (bh_log - txh)) >> b.unit_y_log;
+            let cnt_x = (1 << (bw_log - txw)) >> b.unit_x_log;
+            let plane = IntraPlane {
+                mode: if b.is_inter_intra { b.interintra_mode } else { u32::from(mi.mode) },
+                txw,
+                txh,
+                is_intrabc,
+            };
+
+            let need_above = plane.need(NEED_ABOVE_LUT) && !is_intrabc;
+            let need_left = plane.need(NEED_LEFT_LUT) && !is_intrabc;
+            let need_right = plane.need(NEED_RIGHT_LUT);
+            let need_bot = plane.need(NEED_BOT_LUT);
+            let use_filter = mi.flags & MB_MODE_INFO::USE_FILTER_INTRA != 0;
+            let limits = plane.edge_limits(mi.angle_delta[0], use_filter);
+
+            let type_size = txw + txh;
+            let type_idx_base = intra_list(use_filter, type_size, plane.kind(mi.angle_delta[0]));
+            // The size of a transform block in 4x4 units. (The C++ had to declare these outside its loops:
+            // MSVC 14.51 at /O1 /Ot without /GL read subblk_w from a stack temporary it had not written
+            // yet when the declaration was in the innermost loop; docs/rust-port.md has the listing.)
+            let subblk_w = 1 << txw;
+            let subblk_h = 1 << txh;
+
+            for unit_y in 0..=b.unit_y_log {
+                for unit_x in 0..=b.unit_x_log {
+                    let x_start = unit_x * cnt_x;
+                    let x_end = (x_start + cnt_x).min(max_cnt_x);
+                    let y_start = unit_y * cnt_y;
+                    let y_end = (y_start + cnt_y).min(max_cnt_y);
+                    for y in y_start..y_end {
+                        for x in x_start..x_end {
+                            let col_off = x << txw;
+                            let row_off = y << txh;
+                            let have_top = y != 0 || xd.up_available != 0;
+                            let have_left = x != 0 || xd.left_available != 0;
+
+                            // Units above the block that are decoded, with those to the right of it.
+                            let mut above_available = c_int::from(have_top);
+                            let mut have_top_right = 0;
+                            if need_above {
+                                let xr = (xd.mb_to_right_edge >> 3) + ((4 << bw_log) - (col_off << 2) - (4 << txw));
+                                if need_right {
+                                    let right_available = mi_col + (col_off + subblk_w) < xd.tile.mi_col_end;
+                                    have_top_right = has_top_right(
+                                        cm,
+                                        b.bsize,
+                                        mi_row,
+                                        mi_col,
+                                        c_int::from(have_top),
+                                        c_int::from(right_available),
+                                        mi.partition,
+                                        b.tx_sizes[0],
+                                        row_off,
+                                        col_off,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                above_available = (if have_top { subblk_w.min(subblk_w + (xr >> 2)) } else { 0 })
+                                    + (if have_top_right != 0 { subblk_w.min(xr >> 2) } else { 0 });
+                            }
+
+                            // The same to the left, with the units below.
+                            let mut left_available = c_int::from(have_left);
+                            let mut have_bottom_left = 0;
+                            if need_left {
+                                let yd = (xd.mb_to_bottom_edge >> 3) + ((4 << bh_log) - (row_off << 2) - (4 << txh));
+                                if need_bot {
+                                    let bottom_available = yd > 0 && (mi_row + row_off + subblk_h) < xd.tile.mi_row_end;
+                                    have_bottom_left = has_bottom_left(
+                                        cm,
+                                        b.bsize,
+                                        mi_row,
+                                        mi_col,
+                                        c_int::from(bottom_available),
+                                        c_int::from(have_left),
+                                        mi.partition,
+                                        b.tx_sizes[0],
+                                        row_off,
+                                        col_off,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                left_available = (if have_left { subblk_h.min(subblk_h + (yd >> 2)) } else { 0 })
+                                    + (if have_bottom_left != 0 { subblk_h.min(yd >> 2) } else { 0 });
+                            }
+
+                            let (above_left, above_available, left_available) =
+                                limits.dependencies(have_top, have_left, above_available, left_available);
+                            let iter = wavefront_iteration(
+                                &plane,
+                                &mut edges.legacy[0],
+                                mi_col + col_off,
+                                mi_row + row_off,
+                                above_left,
+                                above_available,
+                                left_available,
+                                NO_ITERATION,
+                                tile.intra_iter_max,
+                            );
+                            tile.gen_intra_iter_y = iter.max(tile.gen_intra_iter_y);
+                            luma_under = luma_under.max(iter);
+
+                            // Intra step timing (step_time.rs): the block's kind into its step.
+                            if !tile.perf_steps.is_null() {
+                                let kind = step_time::kind(
+                                    plane.mode,
+                                    mi.angle_delta[0],
+                                    use_filter,
+                                    is_intrabc,
+                                    b.is_inter_intra,
+                                );
+                                // Filter intra runs its 4x2 units in diagonals: columns + rows - 1.
+                                let diagonals = if use_filter { ((1 << txw) + (2 << txh) - 1) as u32 } else { 0 };
+                                step_time::count(tile.perf_steps, iter, 0, kind, diagonals);
+                            }
+                            if iter > tile.gen_intra_iter_set {
+                                map = more_iterations(tile, iter);
+                            }
+
+                            let type_index = iter * IntraTypeCount + type_idx_base;
+                            let number = take(map.offset(type_index as isize), 1);
+                            let corners = have_top_right | (have_bottom_left << 1);
+                            push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, type_index);
+                        }
+                    }
+                }
+            }
+        } else {
+            // The luma of a palette block is not of the wavefront.
+            edges.legacy[0].pass(mi_col, mi_row, bw, bh);
+        }
+
+        if !b.uv_use_palette && !b.is_chroma_ref {
+            let mi_col_uv = mi_col >> 1;
+            let mi_row_uv = mi_row >> 1;
+            let txw =
+                if is_intrabc || b.is_inter_intra { bw_log_uv } else { TX_SIZE_WIDE_LOG2[b.tx_sizes[1] as usize] - 2 };
+            let txh =
+                if is_intrabc || b.is_inter_intra { bh_log_uv } else { TX_SIZE_HIGH_LOG2[b.tx_sizes[1] as usize] - 2 };
+            let plane = IntraPlane {
+                mode: if b.is_inter_intra { b.interintra_mode } else { u32::from(mi.uv_mode) },
+                txw,
+                txh,
+                is_intrabc,
+            };
+
+            let need_above = plane.need(NEED_ABOVE_LUT) && !is_intrabc;
+            let need_left = plane.need(NEED_LEFT_LUT) && !is_intrabc;
+            let need_right = plane.need(NEED_RIGHT_LUT);
+            let need_bot = plane.need(NEED_BOT_LUT);
+            let limits = plane.edge_limits(mi.angle_delta[1], false);
+            let is_cfl = plane.mode == UV_CFL_PRED as u32;
+
+            let cnt_y = 1 << (bh_log_uv - txh - b.unit_y_log);
+            let cnt_x = 1 << (bw_log_uv - txw - b.unit_x_log);
+
+            let type_size = txw + txh;
+            let subblk_w = 1 << txw;
+            let subblk_h = 1 << txh;
+
+            for unit_y in 0..=b.unit_y_log {
+                for unit_x in 0..=b.unit_x_log {
+                    for suby in 0..cnt_y {
+                        for subx in 0..cnt_x {
+                            let x = subx + unit_x * cnt_x;
+                            let y = suby + unit_y * cnt_y;
+                            let col_off = x << txw;
+                            let row_off = y << txh;
+                            // None is outside the frame (AV1 5.11.35).
+                            if mi_col_uv + col_off >= (*cm).mi_cols >> 1 || mi_row_uv + row_off >= (*cm).mi_rows >> 1 {
+                                continue;
+                            }
+                            let have_top = y != 0 || xd.chroma_up_available != 0;
+                            let have_left = x != 0 || xd.chroma_left_available != 0;
+                            let mut above_available = c_int::from(have_top);
+                            let mut have_top_right = 0;
+                            if need_above {
+                                let xr = (xd.mb_to_right_edge >> 4) + ((4 << bw_log_uv) - (col_off << 2) - (4 << txw));
+                                if need_right {
+                                    let right_available = mi_col + ((col_off + subblk_w) << 1) < xd.tile.mi_col_end;
+                                    have_top_right = has_top_right(
+                                        cm,
+                                        b.bsize_uv,
+                                        mi_row,
+                                        mi_col,
+                                        c_int::from(have_top),
+                                        c_int::from(right_available),
+                                        mi.partition,
+                                        b.tx_sizes[1],
+                                        row_off,
+                                        col_off,
+                                        1,
+                                        1,
+                                    );
+                                }
+                                above_available = (if have_top { subblk_w.min(subblk_w + (xr >> 2)) } else { 0 })
+                                    + (if have_top_right != 0 { subblk_w.min(xr >> 2) } else { 0 });
+                            }
+
+                            let mut left_available = c_int::from(have_left);
+                            let mut have_bottom_left = 0;
+                            if need_left {
+                                let yd = (xd.mb_to_bottom_edge >> 4) + ((4 << bh_log_uv) - (row_off << 2) - (4 << txh));
+                                if need_bot {
+                                    let bottom_available =
+                                        yd > 0 && (mi_row + ((row_off + subblk_h) << 1)) < xd.tile.mi_row_end;
+                                    have_bottom_left = has_bottom_left(
+                                        cm,
+                                        b.bsize_uv,
+                                        mi_row,
+                                        mi_col,
+                                        c_int::from(bottom_available),
+                                        c_int::from(have_left),
+                                        mi.partition,
+                                        b.tx_sizes[1],
+                                        row_off,
+                                        col_off,
+                                        1,
+                                        1,
+                                    );
+                                }
+                                left_available = (if have_left { subblk_h.min(subblk_h + (yd >> 2)) } else { 0 })
+                                    + (if have_bottom_left != 0 { subblk_h.min(yd >> 2) } else { 0 });
+                            }
+
+                            let (above_left, above_available, left_available) =
+                                limits.dependencies(have_top, have_left, above_available, left_available);
+                            let iter = wavefront_iteration(
+                                &plane,
+                                &mut edges.legacy[1],
+                                mi_col_uv + col_off,
+                                mi_row_uv + row_off,
+                                above_left,
+                                above_available,
+                                left_available,
+                                // A CFL block also reads the luma under it.
+                                if is_cfl { luma_under } else { NO_ITERATION },
+                                tile.intra_iter_max_uv,
+                            );
+                            tile.gen_intra_iter_uv = iter.max(tile.gen_intra_iter_uv);
+
+                            // Intra step timing (step_time.rs): the block's kind into its step.
+                            if !tile.perf_steps.is_null() {
+                                let kind =
+                                    step_time::kind(plane.mode, mi.angle_delta[1], false, is_intrabc, b.is_inter_intra);
+                                step_time::count(tile.perf_steps, iter, 1, kind, 0);
+                            }
+                            if iter > tile.gen_intra_iter_set {
+                                map = more_iterations(tile, iter);
+                            }
+
+                            let kind = plane.kind(mi.angle_delta[1]);
+                            let type_index = iter * IntraTypeCount + intra_list(false, type_size, kind);
+                            let number = take(map.offset(type_index as isize), 2);
+                            let corners = have_top_right | (have_bottom_left << 1);
+                            push_intra(index_arr, &mut tile.gen_index_ptr, number, corners, type_index);
+                        }
+                    }
+                }
+            }
+        } else if !b.is_chroma_ref {
+            // The chroma of a palette block.
+            edges.legacy[1].pass(mi_col >> 1, mi_row >> 1, 1 << bw_log_uv, 1 << bh_log_uv);
         }
     }
 }
@@ -1853,31 +1961,6 @@ const fn intra_rules() -> [u16; 15 * 8] {
     rules
 }
 
-/// `count` entries from `first` on become `value`, the others of the eight stay as they are.
-///
-/// # Safety
-/// `first` is valid for reading and writing `count` entries rounded up to eight.
-#[inline(always)]
-unsafe fn blend_entries(first: *mut u16, count: usize, value: std::arch::x86_64::__m128i) {
-    use std::arch::x86_64::*;
-    // SAFETY: the caller's contract; SSE2.
-    unsafe {
-        let mut at = 0;
-        loop {
-            let mask = _mm_loadu_si128(ENTRY_MASK.as_ptr().add(8 - (count - at).min(8)).cast());
-            let old = _mm_loadu_si128(first.add(at).cast());
-            _mm_storeu_si128(
-                first.add(at).cast(),
-                _mm_or_si128(_mm_and_si128(mask, old), _mm_andnot_si128(mask, value)),
-            );
-            at += 8;
-            if at >= count {
-                return;
-            }
-        }
-    }
-}
-
 /// [`intra_plane_edges`], with the way of its own for a block that is one transform block in the plane.
 ///
 /// # Safety
@@ -1893,7 +1976,7 @@ unsafe fn intra_plane<const CHROMA: bool>(
     b: &IntraBlock,
     luma_under: u16,
 ) -> u16 {
-    use std::arch::x86_64::{_mm_cvtsi128_si32, _mm_min_epu16, _mm_minpos_epu16, _mm_set1_epi16};
+    use std::arch::x86_64::{_mm_cvtsi128_si32, _mm_min_epu16, _mm_minpos_epu16};
     // SAFETY: the caller's contract.
     unsafe {
         let tx_size = b.tx_sizes[usize::from(CHROMA)];
@@ -1965,13 +2048,7 @@ unsafe fn intra_plane<const CHROMA: bool>(
         }
         // (An entry is never 0: `longest_chain`.)
         entry = entry.wrapping_sub(1);
-        // `WavePlane::commit`.
-        let value = _mm_set1_epi16(entry as i16);
-        let above_right = *columns.add(w as usize - 1);
-        blend_entries(columns, w as usize, value);
-        blend_entries(edges.left.as_mut_ptr().add(first), h as usize, value);
-        blend_entries(edges.corner.as_mut_ptr().add(first), h as usize, value);
-        *edges.corner.as_mut_ptr().add(first) = above_right;
+        edges.commit(col, row, w, h, entry);
         let iter = wave_iteration(entry);
         let map = if iter > tile.gen_intra_iter_set { more_iterations(tile, iter) } else { tile.gen_block_map };
         let type_base = intra_list(use_filter, txw + txh, c_int::from(rule >> RULE_KIND & 7));

@@ -68,8 +68,8 @@ use rav1d::parse::{
     ParseSkip, ParseSlot, ParseSuperblock, ParseTile, ParseTxb,
 };
 use rav1g_sys::{
-    AV1_COMMON, AV1Decoder, MACROBLOCKD, MB_MODE_INFO, MI_LEFT_EDGE, MiGridEntry, TileInfo, av1_tile_data,
-    mi_grid_entry, mi_grid_record_in_chunks, tx_block_info_gpu,
+    AV1_COMMON, MACROBLOCKD, MB_MODE_INFO, MI_LEFT_EDGE, MiGridEntry, TileInfo, av1_tile_data, mi_grid_entry,
+    mi_grid_record_in_chunks, tx_block_info_gpu,
 };
 
 /// [`SinkOptions::pipe_lists`]: the rows of a tile, in 4x4 luma units, whose lists a thread takes up at once.
@@ -86,9 +86,11 @@ use crate::record::{self, BLOCK_SIZE_OF, MI_SIZE_HIGH_LOG2, MI_SIZE_WIDE_LOG2, R
 // "C-unwind": a panic in them is a bug of the host that has to reach the parser's thread, which makes an error
 // of it; it would end the process at a border of the plain C ABI.
 unsafe extern "C-unwind" {
-    /// `dx/av1_core.h`: counts the prediction blocks of the block `xd` is at into the lists of its tile.
-    /// The host's function (`crates/rav1g/src/host/blocks.rs`).
-    fn av1_mi_push_block(pbi: *mut AV1Decoder, cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD);
+    /// `crates/rav1g/src/host/blocks.rs`: counts the prediction blocks of the block `xd` is at into
+    /// the lists of its tile without a mode info grid, with `time_intra` from the caller.
+    fn rav1g_mi_push_block_nogrid(cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD, time_intra: bool);
+    /// The same, with a mode info grid.
+    fn rav1g_mi_push_block_grid(cm: *mut AV1_COMMON, xd: *mut MACROBLOCKD, time_intra: bool);
     /// The same file: the time stamps the wavefront and intra part of `av1_mi_push_block` took on this
     /// thread since the last call, which starts the count again; `count` says whether the calls that
     /// follow are counted ([`SinkOptions::time_calls`]).
@@ -739,78 +741,73 @@ impl<H: SinkHost> Sink<H> {
             if time_intra {
                 rav1g_intra_list_stamps(true);
             }
-            // The function finds the frame's slot through the tile's data and does not look at the
-            // decoder.
-            let pbi: *mut AV1Decoder = std::ptr::null_mut();
             let cm: *mut AV1_COMMON = &raw mut **self.frames[frame_number].cm.get();
             let xd: *mut MACROBLOCKD = &raw mut *state.xd;
             let (row_start, col_start) = ((*xd).tile.mi_row_start, (*xd).tile.mi_col_start);
             // The records piece by piece, in the order they were written. A piece before the one of
             // `ready` is full.
-            loop {
-                if (piece, index) >= (ready_piece, ready_count) {
-                    break;
-                }
-                if piece >= state.pieces.len() {
-                    let shared = lists.pieces.lock().unwrap_or_else(PoisonError::into_inner);
-                    state.pieces.extend_from_slice(&shared[state.pieces.len()..]);
-                }
-                let (pool, max) = state.pieces[piece];
-                let end = if piece < ready_piece { max } else { ready_count };
-                if index >= end {
-                    piece += 1;
-                    index = 0;
-                    continue;
-                }
-                let record = pool.add(index as usize);
-                let mi = &*record;
-                index += 1;
-                let (mi_row, mi_col) = (i32::from(mi.mi_row), i32::from(mi.mi_col));
-                let bw = 1 << MI_SIZE_WIDE_LOG2[mi.sb_type as usize];
-                let bh = 1 << MI_SIZE_HIGH_LOG2[mi.sb_type as usize];
-                if GPU_GRID {
-                    (*xd).mi = std::ptr::null_mut();
-                    (*xd).mi_record = record;
-                    (*xd).mi_above = state.above.as_ptr().add((mi_col - col_start) as usize);
-                    (*xd).mi_left = state.left.as_ptr();
-                    (*xd).mi_above_left = state.above_left;
-                } else {
-                    (*xd).mi = frame.mi_grid.add((mi_row * frame.mi_stride + mi_col) as usize);
-                    (*xd).mi_chunks = frame.mi_chunks;
-                }
-                (*xd).mb_to_bottom_edge = (frame.mi_rows - bh - mi_row) * 4 * 8;
-                (*xd).mb_to_right_edge = (frame.mi_cols - bw - mi_col) * 4 * 8;
-                let up = mi_row > row_start;
-                let left = mi_col > col_start;
-                (*xd).up_available = up.into();
-                (*xd).left_available = left.into();
-                (*xd).chroma_up_available =
-                    if frame.ss_y != 0 && bh < 2 { (mi_row - 1 > row_start).into() } else { up.into() };
-                (*xd).chroma_left_available =
-                    if frame.ss_x != 0 && bw < 2 { (mi_col - 1 > col_start).into() } else { left.into() };
-                av1_mi_push_block(pbi, cm, xd);
-                if GPU_GRID {
-                    // The block is now the lowest of its columns and the rightmost of its rows. Plain
-                    // stores, a block's width and height of them (with the checks and the division of
-                    // slices they were twice the time): the columns are inside `above`, which has a
-                    // superblock more than the tile is wide, and a block lies at a multiple of its
-                    // height, so its rows do not pass the end of `left`.
-                    debug_assert!((mi_col - col_start + bw) as usize <= state.above.len());
-                    debug_assert!(mi_row as usize % MI_LEFT_EDGE + bh as usize <= MI_LEFT_EDGE);
-                    let above = state.above.as_mut_ptr().add((mi_col - col_start) as usize);
-                    for column in 0..bw as usize {
-                        above.add(column).write(record);
-                    }
-                    let left = state.left.as_mut_ptr().add(mi_row as usize % MI_LEFT_EDGE);
-                    for row in 0..bh as usize {
-                        left.add(row).write(record);
-                    }
-                    if bw == 1 && bh == 1 && (mi_row | mi_col) & 1 == 0 {
-                        state.above_left = record;
-                    }
-                }
+            if ready_piece >= state.pieces.len() {
+                let shared = lists.pieces.lock().unwrap_or_else(PoisonError::into_inner);
+                state.pieces.extend_from_slice(&shared[state.pieces.len()..]);
             }
-            state.listed = (piece, index);
+            for p in piece..=ready_piece {
+                let (pool, max) = state.pieces[p];
+                let end = if p < ready_piece { max } else { ready_count };
+                for idx in index..end {
+                    let record = pool.add(idx as usize);
+                    let mi = &*record;
+                    let (mi_row, mi_col) = (i32::from(mi.mi_row), i32::from(mi.mi_col));
+                    let bw = 1 << MI_SIZE_WIDE_LOG2[mi.sb_type as usize];
+                    let bh = 1 << MI_SIZE_HIGH_LOG2[mi.sb_type as usize];
+                    if GPU_GRID {
+                        (*xd).mi = std::ptr::null_mut();
+                        (*xd).mi_record = record;
+                        (*xd).mi_above = state.above.as_ptr().add((mi_col - col_start) as usize);
+                        (*xd).mi_left = state.left.as_ptr();
+                        (*xd).mi_above_left = state.above_left;
+                    } else {
+                        (*xd).mi = frame.mi_grid.add((mi_row * frame.mi_stride + mi_col) as usize);
+                        (*xd).mi_chunks = frame.mi_chunks;
+                    }
+                    (*xd).mb_to_bottom_edge = (frame.mi_rows - bh - mi_row) * 4 * 8;
+                    (*xd).mb_to_right_edge = (frame.mi_cols - bw - mi_col) * 4 * 8;
+                    let up = mi_row > row_start;
+                    let left = mi_col > col_start;
+                    (*xd).up_available = up.into();
+                    (*xd).left_available = left.into();
+                    (*xd).chroma_up_available =
+                        if frame.ss_y != 0 && bh < 2 { (mi_row - 1 > row_start).into() } else { up.into() };
+                    (*xd).chroma_left_available =
+                        if frame.ss_x != 0 && bw < 2 { (mi_col - 1 > col_start).into() } else { left.into() };
+                    if GPU_GRID {
+                        rav1g_mi_push_block_nogrid(cm, xd, time_intra);
+                    } else {
+                        rav1g_mi_push_block_grid(cm, xd, time_intra);
+                    }
+                    if GPU_GRID {
+                        // The block is now the lowest of its columns and the rightmost of its rows. Plain
+                        // stores, a block's width and height of them (with the checks and the division of
+                        // slices they were twice the time): the columns are inside `above`, which has a
+                        // superblock more than the tile is wide, and a block lies at a multiple of its
+                        // height, so its rows do not pass the end of `left`.
+                        debug_assert!((mi_col - col_start + bw) as usize <= state.above.len());
+                        debug_assert!(mi_row as usize % MI_LEFT_EDGE + bh as usize <= MI_LEFT_EDGE);
+                        let above = state.above.as_mut_ptr().add((mi_col - col_start) as usize);
+                        for column in 0..bw as usize {
+                            above.add(column).write(record);
+                        }
+                        let left = state.left.as_mut_ptr().add(mi_row as usize % MI_LEFT_EDGE);
+                        for row in 0..bh as usize {
+                            left.add(row).write(record);
+                        }
+                        if bw == 1 && bh == 1 && (mi_row | mi_col) & 1 == 0 {
+                            state.above_left = record;
+                        }
+                    }
+                }
+                index = 0;
+            }
+            state.listed = (ready_piece, ready_count);
             if stamp != 0 {
                 state.list_stamps += time_stamp().wrapping_sub(stamp);
             }
@@ -1574,13 +1571,18 @@ mod tests {
 
     use rav1d::include::dav1d::headers::{Dav1dSequenceHeader, Rav1dFrameHeader, Rav1dSequenceHeader};
     use rav1d::parse::{ParseFrame, ParseHdrMetadata, ParsePalette, ParseSink, ParseSlot, ParseSuperblock, ParseTile};
-    use rav1g_sys::{AV1_COMMON, AV1Decoder, MACROBLOCKD, av1_tile_data};
+    use rav1g_sys::{AV1_COMMON, MACROBLOCKD, av1_tile_data};
 
     use super::{FrameMemory, ModeInfoPiece, Sink, SinkHost, SinkOptions, TileMemory, ends_batch};
 
     // What the sink calls of the library: no tile of these tests has a block.
     #[unsafe(no_mangle)]
-    extern "C-unwind" fn av1_mi_push_block(_pbi: *mut AV1Decoder, _cm: *mut AV1_COMMON, _xd: *mut MACROBLOCKD) {
+    extern "C-unwind" fn rav1g_mi_push_block_nogrid(_cm: *mut AV1_COMMON, _xd: *mut MACROBLOCKD, _time_intra: bool) {
+        unreachable!("the tiles have no blocks");
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C-unwind" fn rav1g_mi_push_block_grid(_cm: *mut AV1_COMMON, _xd: *mut MACROBLOCKD, _time_intra: bool) {
         unreachable!("the tiles have no blocks");
     }
 
