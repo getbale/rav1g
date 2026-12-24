@@ -1180,21 +1180,21 @@ pub(crate) fn rav1d_refmvs_find(
     };
 
     // sorting (nearest, then "secondary")
-    // rav1g: upstream's bubble sort again (dav1d's `refmvs.c`), in place, instead of the call of the
-    // standard library's stable sort upstream moved to. Both are stable and sort by falling weight, so
-    // the order is the same; at most 8 candidates.
+    // rav1g: dav1d df3e7b9, an insertion sort in place, instead of the call of the standard library's stable
+    // sort. Both are stable and sort by falling weight, so the order is the same; at most 8 candidates.
     #[inline(always)]
     fn sort_by_weight(cands: &mut [RefMvsCandidate]) {
-        let mut len = cands.len();
-        while len != 0 {
-            let mut last = 0;
-            for n in 1..len {
-                if cands[n - 1].weight < cands[n].weight {
-                    cands.swap(n - 1, n);
-                    last = n;
-                }
+        for i in 1..cands.len() {
+            if cands[i].weight <= cands[i - 1].weight {
+                continue;
             }
-            len = last;
+            let cand = cands[i];
+            let mut to = i;
+            while to > 0 && cand.weight > cands[to - 1].weight {
+                cands[to] = cands[to - 1];
+                to -= 1;
+            }
+            cands[to] = cand;
         }
     }
     sort_by_weight(&mut mvstack[..nearest_cnt]);
