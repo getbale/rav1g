@@ -23,12 +23,9 @@ use std::ffi::{c_int, c_void};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
-
 use super::core::commands;
 use super::types::{Av1Core, av1_frame_thread_data};
-use crate::gpu::d3d12::com_ref;
-use crate::gpu::{Device, Queue, Readback, TimestampQueries};
+use crate::gpu::{Device, NativeDevice, NativeQueue, Queue, Readback, TimestampQueries, com_ref};
 use crate::sys;
 
 const KINDS: usize = sys::AV1_INTRA_KIND_COUNT as usize;
@@ -244,8 +241,8 @@ pub(crate) unsafe fn begin(dec: *mut Av1Core, step_count: c_int, show_frame: c_i
         if steps.capacity < needed && !steps.failed {
             // The heap and the buffer of the slot, for at least this frame's steps.
             let capacity = needed.next_power_of_two().max(1024);
-            let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device).map(Device::new);
-            let frequency = com_ref::<_, ID3D12CommandQueue>(&(*dec).compute.queue)
+            let device = com_ref::<_, NativeDevice>(&(*dec).compute.device).map(Device::new);
+            let frequency = com_ref::<_, NativeQueue>(&(*dec).compute.queue)
                 .and_then(|queue| Queue::new(queue).timestamp_frequency());
             let created = device.zip(frequency).and_then(|(device, frequency)| {
                 let queries = device.create_timestamp_queries(capacity).ok()?;

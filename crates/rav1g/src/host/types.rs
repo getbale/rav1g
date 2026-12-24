@@ -27,15 +27,11 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::thread::JoinHandle;
 
-use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandQueue, ID3D12Device, ID3D12PipelineState, ID3D12RootSignature,
-};
-
 use super::blocks::{WaveColumn, WaveEdges};
 use super::memory::Allocator;
 use super::pool::{KINDS, PoolChunks, Pools, SETS};
 use super::thread::{FramePool, Queue};
-use crate::gpu::{CommandAllocator, CommandList, Fence, PlaneViews, Readback, TimestampQueries};
+use crate::gpu::{CommandAllocator, CommandList, Fence, NativeDevice, NativeLayout, NativePipeline, NativeQueue, PlaneViews, Readback, TimestampQueries};
 use crate::sys::{
     HwFrameBuffer, HwOutputImage, aom_notify_frame_ready_cb_fn_t, av1_get_decoded_buffer_cb_fn_t,
     av1_perf_inter_blocks, av1_perf_inter_detail, av1_perf_inter_work, av1_release_decoded_buffer_cb_fn_t,
@@ -60,9 +56,9 @@ pub struct GpuBufferObject {
 
 #[repr(C)]
 pub struct dx_compute_context {
-    pub device: Option<ID3D12Device>,
-    pub queue: Option<ID3D12CommandQueue>,
-    pub queue_direct: Option<ID3D12CommandQueue>,
+    pub device: Option<NativeDevice>,
+    pub queue: Option<NativeQueue>,
+    pub queue_direct: Option<NativeQueue>,
     pub command_list: Option<CommandList>,
 }
 
@@ -72,8 +68,8 @@ pub struct dx_compute_context {
 /// waits for it when it does not yet.
 #[repr(C)]
 pub struct ComputeShader {
-    pub pso: Option<ID3D12PipelineState>,
-    pub signaturePtr: Option<ID3D12RootSignature>,
+    pub pso: Option<NativePipeline>,
+    pub signaturePtr: Option<NativeLayout>,
     pub bytecode: *const u8,
     pub size: usize,
     /// Set (release) behind `pso`; read (acquire) before it.
@@ -147,27 +143,27 @@ pub struct compute_shader_lib {
     pub shader_upscale_sp_tex: ComputeShader,
     pub shaders_8bit: bitdepth_dependent_shaders,
     pub shaders_hbd: bitdepth_dependent_shaders,
-    pub sig_idct: Option<ID3D12RootSignature>,
-    pub sig_copy_plane: Option<ID3D12RootSignature>,
-    pub sig_idct_front: Option<ID3D12RootSignature>,
-    pub sig_common0110: Option<ID3D12RootSignature>,
-    pub sig_pred_blocks: Option<ID3D12RootSignature>,
-    pub sig_intra_pred: Option<ID3D12RootSignature>,
-    pub sig_inter_pred: Option<ID3D12RootSignature>,
-    pub sig_lf: Option<ID3D12RootSignature>,
-    pub sig_lf_gen: Option<ID3D12RootSignature>,
-    pub sig_loop_rest: Option<ID3D12RootSignature>,
-    pub sig_loop_rest_sp_tex: Option<ID3D12RootSignature>,
-    pub sig_cdef_filter: Option<ID3D12RootSignature>,
-    pub sig_cdef_filter_sp_tex: Option<ID3D12RootSignature>,
-    pub sig_film_grain: Option<ID3D12RootSignature>,
-    pub sig_upscale: Option<ID3D12RootSignature>,
-    pub sig_upscale_sp_tex: Option<ID3D12RootSignature>,
-    pub sig_copy_plane_sp: Option<ID3D12RootSignature>,
-    pub sig_copy_plane_sp_tex: Option<ID3D12RootSignature>,
-    pub sig_film_grain_tex: Option<ID3D12RootSignature>,
-    pub sig_cdef_lists: Option<ID3D12RootSignature>,
-    pub sig_mi_grid_build: Option<ID3D12RootSignature>,
+    pub sig_idct: Option<NativeLayout>,
+    pub sig_copy_plane: Option<NativeLayout>,
+    pub sig_idct_front: Option<NativeLayout>,
+    pub sig_common0110: Option<NativeLayout>,
+    pub sig_pred_blocks: Option<NativeLayout>,
+    pub sig_intra_pred: Option<NativeLayout>,
+    pub sig_inter_pred: Option<NativeLayout>,
+    pub sig_lf: Option<NativeLayout>,
+    pub sig_lf_gen: Option<NativeLayout>,
+    pub sig_loop_rest: Option<NativeLayout>,
+    pub sig_loop_rest_sp_tex: Option<NativeLayout>,
+    pub sig_cdef_filter: Option<NativeLayout>,
+    pub sig_cdef_filter_sp_tex: Option<NativeLayout>,
+    pub sig_film_grain: Option<NativeLayout>,
+    pub sig_upscale: Option<NativeLayout>,
+    pub sig_upscale_sp_tex: Option<NativeLayout>,
+    pub sig_copy_plane_sp: Option<NativeLayout>,
+    pub sig_copy_plane_sp_tex: Option<NativeLayout>,
+    pub sig_film_grain_tex: Option<NativeLayout>,
+    pub sig_cdef_lists: Option<NativeLayout>,
+    pub sig_mi_grid_build: Option<NativeLayout>,
     pub compliled_: c_int,
     pub threads: c_int,
     pub create_shader_errors: c_int,

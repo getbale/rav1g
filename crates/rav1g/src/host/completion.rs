@@ -14,8 +14,10 @@
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+#[cfg(feature = "d3d12")]
 use windows::core::Interface;
+
+use crate::gpu::NativeFence;
 
 use super::frame::{
     commit_command_buffer, discard_command_buffer, give_back_unused_image, prepare_command_buffer,
@@ -89,11 +91,11 @@ thread_local! {
 /// For the frame-ready callback of the Rust interface (`crate::decoder`), which the completion thread
 /// calls: the fence of the command list that wrote the frame it is called for, and the value of the fence
 /// behind that list. The image description of the C interface has no room for them.
-pub(crate) fn frame_fence() -> Option<(ID3D12Fence, u64)> {
+pub(crate) fn frame_fence() -> Option<(NativeFence, u64)> {
     let (fence, value) = FRAME_FENCE.get();
     // SAFETY: set by the completion thread around the callback to the output fence of its decoder, which
     // lives as long as the decoder.
-    unsafe { ID3D12Fence::from_raw_borrowed(&fence) }.map(|fence| (fence.clone(), value))
+    unsafe { NativeFence::from_raw_borrowed(&fence) }.map(|fence| (fence.clone(), value))
 }
 
 /// The decoder for its completion thread.

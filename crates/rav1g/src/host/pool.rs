@@ -639,6 +639,15 @@ impl Pools {
         [0, 1, 2].map(|kind| Place { set, grown: grown & (1 << kind) != 0 })
     }
 
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    /// Visits every piece currently held by `slot`.
+    pub(crate) fn for_each_piece(&self, slot: usize, mut visit: impl FnMut(Kind, usize, usize)) {
+        let state = self.state();
+        for piece in &state.frames[slot].pieces {
+            visit(piece.kind, piece.first as usize, piece.chunks as usize);
+        }
+    }
+
     /// Up to `want` chunks that follow each other for the frame of the slot; waits until the frame may
     /// take a chunk and one is free (see the module). `grow` allocates what the pools need then, and says whether it
     /// did.

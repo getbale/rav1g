@@ -9,9 +9,11 @@
 //! The frames a decoder puts out: the images of the application they are written into, and the frame as
 //! the application gets it back.
 
+#[cfg(feature = "d3d12")]
 use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
 
 use crate::color::{ColorInfo, ContentLightLevel, MasteringDisplay};
+use crate::gpu;
 
 /// The samples of an output image.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -254,10 +256,10 @@ pub struct ImageRequest {
 /// the GPU), or both. The decoder keeps the image, and with it the references of its resources, from
 /// [`Output::image`] until it hands it back in [`Frame::image`] or through [`Output::unused`].
 pub struct OutputImage {
-    pub(crate) buffer: Option<ID3D12Resource>,
+    pub(crate) buffer: Option<gpu::NativeResource>,
     pub(crate) memory: *mut u8,
     pub(crate) buffer_size: usize,
-    pub(crate) textures: [Option<ID3D12Resource>; 3],
+    pub(crate) textures: [Option<gpu::NativeResource>; 3],
     /// The application's name for the image; the decoder only carries it.
     pub token: usize,
 }
@@ -267,6 +269,36 @@ pub struct OutputImage {
 unsafe impl Send for OutputImage {}
 
 impl OutputImage {
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    /// Allocates a CPU-readable output image buffer on `device`.
+    pub fn cpu_buffer(device: &crate::Device, size: usize, token: usize) -> Result<OutputImage, crate::Error> {
+        let buf = gpu::Device::new(device.native_device())
+            .create_buffer(size as u64, gpu::MemoryKind::ReadBack, false)
+            .map_err(|e| crate::Error::new(crate::ErrorCode::Error, format!("{} failed ({})", e.step, e.code)))?;
+        let memory = buf.mapped().map_or(std::ptr::null_mut(), |p| p.as_ptr());
+        // SAFETY: `into_raw` transfers ownership of one `NativeResource` reference.
+        let native = unsafe { gpu::NativeResource::from_raw(buf.into_raw()) };
+        Ok(OutputImage { buffer: Some(native), memory, buffer_size: size, textures: [None, None, None], token })
+    }
+
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    /// Allocates a GPU-only output image buffer on `device` (no CPU readback or mapping).
+    pub fn gpu_buffer(device: &crate::Device, size: usize, token: usize) -> Result<OutputImage, crate::Error> {
+        let buf = gpu::Device::new(device.native_device())
+            .create_buffer(size as u64, gpu::MemoryKind::DeviceOnly, true)
+            .map_err(|e| crate::Error::new(crate::ErrorCode::Error, format!("{} failed ({})", e.step, e.code)))?;
+        // SAFETY: `into_raw` transfers ownership of one `NativeResource` reference.
+        let native = unsafe { gpu::NativeResource::from_raw(buf.into_raw()) };
+        Ok(OutputImage {
+            buffer: Some(native),
+            memory: std::ptr::null_mut(),
+            buffer_size: size,
+            textures: [None, None, None],
+            token,
+        })
+    }
+
+    #[cfg(feature = "d3d12")]
     /// An image that is a buffer: the decoder copies the planes of the frame into it one behind the other
     /// ([`Frame::plane`] says where). `memory` is the mapping of the buffer, null for a buffer the
     /// application does not read on the CPU.
@@ -278,6 +310,7 @@ impl OutputImage {
         OutputImage { buffer: Some(buffer), memory, buffer_size: size, textures: [None, None, None], token }
     }
 
+    #[cfg(feature = "d3d12")]
     /// An image that is one texture per plane (luma, U, V) in the copy destination state, of the size and
     /// format of the request: R8 for 8-bit frames, R16 for 10-bit frames, R10G10B10A2 with a third of the
     /// width for [`ImageFormat::Packed10x3`]. A monochrome frame writes the first.
@@ -285,12 +318,14 @@ impl OutputImage {
         OutputImage { buffer: None, memory: std::ptr::null_mut(), buffer_size: 0, textures: textures.map(Some), token }
     }
 
+    #[cfg(feature = "d3d12")]
     /// Adds the textures to an image that is a buffer: the frame is written to both.
     pub fn with_textures(mut self, textures: [ID3D12Resource; 3]) -> OutputImage {
         self.textures = textures.map(Some);
         self
     }
 
+    #[cfg(feature = "d3d12")]
     /// An image of the semi-planar output ([`OutputKind::SemiPlanar`]): one texture of the format the
     /// request names, `DXGI_FORMAT_NV12` or `DXGI_FORMAT_P010`, of the size of the request with both
     /// rounded up to even, in the state `D3D12_RESOURCE_STATE_COMMON`. It is in that state again when the
@@ -308,6 +343,7 @@ impl OutputImage {
         }
     }
 
+    #[cfg(feature = "d3d12")]
     /// Adds the semi-planar texture to an image that is a buffer: the frame is written to both, the
     /// texture by copies.
     pub fn with_semi_planar_texture(mut self, texture: ID3D12Resource) -> OutputImage {
@@ -315,11 +351,13 @@ impl OutputImage {
         self
     }
 
+    #[cfg(feature = "d3d12")]
     /// The buffer of the image.
     pub fn d3d12_buffer(&self) -> Option<&ID3D12Resource> {
         self.buffer.as_ref()
     }
 
+    #[cfg(feature = "d3d12")]
     /// The texture of a plane.
     pub fn d3d12_texture(&self, plane: usize) -> Option<&ID3D12Resource> {
         self.textures.get(plane).and_then(Option::as_ref)
@@ -385,7 +423,8 @@ pub struct Frame {
     pub display_source_peak_nits: f32,
     pub(crate) offsets: [usize; 3],
     pub(crate) strides: [usize; 3],
-    pub(crate) fence: Option<(ID3D12Fence, u64)>,
+    #[allow(dead_code)]
+    pub(crate) fence: Option<(gpu::NativeFence, u64)>,
 }
 
 impl Frame {
@@ -420,6 +459,7 @@ impl Frame {
         Some(Plane { data, stride, width, height })
     }
 
+    #[cfg(feature = "d3d12")]
     /// The output fence of the decoder ([`crate::Decoder::output_fence`]), and the value it has when the
     /// command list that wrote the frame into its image has run on the device's queue. The fence is the
     /// same for every frame of a decoder, and the value of a frame is larger than that of the frame

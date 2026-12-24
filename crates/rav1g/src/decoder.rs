@@ -12,7 +12,9 @@ use std::ffi::{c_int, c_void};
 use std::ops::BitOr;
 use std::sync::Arc;
 
+#[cfg(feature = "d3d12")]
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+#[cfg(feature = "d3d12")]
 use windows::core::Interface;
 
 use crate::color::{
@@ -357,7 +359,9 @@ unsafe extern "C" fn get_image(
         shared.output.unused(image);
         return -1;
     }
-    let raw = |resource: &Option<_>| resource.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw);
+    let raw = |resource: &Option<crate::gpu::NativeResource>| {
+        resource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw())
+    };
     fb.dx12_buffer = raw(&image.buffer);
     fb.buffer_host_ptr = image.memory.cast();
     fb.buffer_size = image.buffer_size as _;
@@ -532,8 +536,8 @@ impl Decoder {
             cfg.memory_available_priv = context;
         }
         cfg.memory_headroom = usize::try_from(settings.memory_headroom).unwrap_or(usize::MAX);
-        cfg.dx12device = device.d3d12_device().as_raw();
-        cfg.dx12command_queue = device.d3d12_queue().as_raw();
+        cfg.dx12device = device.native_device().as_raw();
+        cfg.dx12command_queue = device.native_queue().as_raw();
         cfg.dxPsos = device.pipelines_ptr();
         let mut core = std::ptr::null_mut();
         // SAFETY: cfg is valid; the device, the queue and the pipeline states are kept by the decoder's
@@ -660,6 +664,7 @@ impl Decoder {
         if code == sys::AOM_CODEC_OK { Ok(()) } else { Err(failed(code, detail)) }
     }
 
+    #[cfg(feature = "d3d12")]
     /// The output fence of the decoder: the queue signals it behind every command list of the decoder,
     /// and [`Frame::d3d12_fence`] has the value it has when a frame is written. One fence for as long as
     /// the decoder lives; shareable with [`Settings::shared_fence`].

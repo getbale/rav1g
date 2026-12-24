@@ -29,8 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::time::Instant;
 
-use windows::Win32::Foundation::E_POINTER;
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
+#[cfg(feature = "d3d12")]
 use windows::core::Interface;
 
 use super::libaom::{II_SIZE_SCALES, II_WEIGHTS1D, WARPED_FILTER, WedgeMasks};
@@ -39,8 +38,10 @@ use super::pipeline_schedule::{Priority, Report, Scheduler};
 use super::shader_pick::{self, Set};
 use super::tables::{BLOCK_SIZE_HIGH, BLOCK_SIZE_WIDE, SS_SIZE_420};
 use super::types::{Av1Core, ComputeShader, GpuBufferObject, compute_shader_lib};
-use crate::gpu::d3d12::{com_ref, com_release, com_store};
-use crate::gpu::{self, BufferRef, Device, Layout, LayoutDesc, Queue, Upload};
+use crate::gpu::{
+    self, BufferRef, Device, E_POINTER_CODE, Layout, LayoutDesc, NativeDevice, NativeQueue, Queue, Upload, com_ref,
+    com_release, com_store,
+};
 use crate::sys::shaders::Shader;
 use crate::sys::{
     BLOCK_SIZES_ALL, TX_4X4, TX_4X8, TX_4X16, TX_8X4, TX_8X8, TX_8X16, TX_8X32, TX_16X4, TX_16X8, TX_16X16, TX_16X32,
@@ -816,7 +817,7 @@ pub(crate) unsafe fn create_pipeline_library(
     first: u32,
 ) -> *mut c_void {
     // SAFETY: the caller's contract.
-    let Some(device) = (unsafe { ID3D12Device::from_raw_borrowed(&d3d12device) }) else {
+    let Some(device) = (unsafe { NativeDevice::from_raw_borrowed(&d3d12device) }) else {
         return std::ptr::null_mut();
     };
     let device = Device::new(device);
@@ -1048,10 +1049,10 @@ pub(crate) unsafe fn upload_luts(dec: *mut Av1Core) -> i32 {
     let dec = unsafe { &mut *dec };
     // SAFETY: the COM pointers of the decoder's context.
     let (device, queue) = unsafe {
-        (com_ref::<_, ID3D12Device>(&dec.compute.device), com_ref::<_, ID3D12CommandQueue>(&dec.compute.queue_direct))
+        (com_ref::<_, NativeDevice>(&dec.compute.device), com_ref::<_, NativeQueue>(&dec.compute.queue_direct))
     };
     let (Some(device), Some(queue)) = (device, queue) else {
-        return E_POINTER.0;
+        return E_POINTER_CODE;
     };
     // SAFETY: the buffers of the decoder (the caller's contract).
     let buffer = |object: *mut GpuBufferObject| unsafe {
@@ -1060,7 +1061,7 @@ pub(crate) unsafe fn upload_luts(dec: *mut Av1Core) -> i32 {
     let (Some(masks), Some(warp), Some(scans)) =
         (buffer(dec.inter_mask_lut), buffer(dec.inter_warp_filter), buffer(dec.idct_scans))
     else {
-        return E_POINTER.0;
+        return E_POINTER_CODE;
     };
 
     let mut fill_warp = |bytes: &mut [u8]| {

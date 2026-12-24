@@ -13,7 +13,9 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+#[cfg(all(windows, feature = "d3d12"))]
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringA;
+#[cfg(all(windows, feature = "d3d12"))]
 use windows::core::{PCSTR, s};
 
 use crate::sys;
@@ -55,10 +57,16 @@ pub extern "C" fn av1_last_create_error() -> *const c_char {
 unsafe fn log_line(is_error: c_int, line: *const c_char) {
     let cb = LOG_CB.load(Ordering::Relaxed);
     if cb.is_null() {
+        #[cfg(all(windows, feature = "d3d12"))]
         // SAFETY: `line` is a C string.
         unsafe {
             OutputDebugStringA(PCSTR(line.cast()));
             OutputDebugStringA(s!("\n"));
+        }
+        #[cfg(not(all(windows, feature = "d3d12")))]
+        // SAFETY: `line` is a C string.
+        if let Ok(s) = unsafe { std::ffi::CStr::from_ptr(line) }.to_str() {
+            eprintln!("{s}");
         }
     } else {
         // SAFETY: the pointer was stored from a callback of this type by av1_set_log_callback, whose

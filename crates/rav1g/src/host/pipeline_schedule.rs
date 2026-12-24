@@ -19,12 +19,14 @@
 //! Every thread of the schedule exits when there is nothing left for it: no thread waits idle while
 //! decoders run. Threads are started again by the next request.
 
+#[cfg(all(windows, feature = "d3d12"))]
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::Instant;
+#[cfg(all(windows, feature = "d3d12"))]
 use windows::Win32::Foundation::HANDLE;
-
+#[cfg(all(windows, feature = "d3d12"))]
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_LOWEST,
 };
@@ -105,8 +107,11 @@ pub(crate) struct Scheduler {
 }
 
 fn raise(worker: &JoinHandle<()>) {
+    #[cfg(all(windows, feature = "d3d12"))]
     // SAFETY: the join handle owns this thread handle throughout the call.
     let _ = unsafe { SetThreadPriority(HANDLE(worker.as_raw_handle()), THREAD_PRIORITY_ABOVE_NORMAL) };
+    #[cfg(not(all(windows, feature = "d3d12")))]
+    let _ = worker;
 }
 
 impl Scheduler {
@@ -366,9 +371,14 @@ impl Scheduler {
             // A waiter can raise this worker while it compiles. Reset even between two batch states,
             // under the same lock as the raise, so it applies to exactly the intended state.
             state.slots[slot] = Slot::Compiling(Some(id));
-            let level = if taken == Priority::Needed { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_LOWEST };
-            // SAFETY: the pseudo handle of this thread.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), level) };
+            #[cfg(not(all(windows, feature = "d3d12")))]
+            let _ = taken;
+            #[cfg(all(windows, feature = "d3d12"))]
+            {
+                let level = if taken == Priority::Needed { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_LOWEST };
+                // SAFETY: the pseudo handle of this thread.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), level) };
+            }
             drop(state);
             self.run(slot);
         }

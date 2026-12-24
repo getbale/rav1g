@@ -85,6 +85,19 @@ pub mod capi;
 #[doc(hidden)]
 pub use rav1g_sys as sys;
 
+#[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+#[doc(hidden)]
+pub use gpu::wgpu::{
+    WgpuStats, wgpu_adapter_summary, wgpu_set_lazy_pipelines, wgpu_set_pipeline_cache_path, wgpu_stats_reset,
+    wgpu_stats_snapshot,
+};
+
+#[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+#[doc(hidden)]
+pub fn wgpu_save_pipeline_cache(device: &Device, path: &std::path::Path) -> std::io::Result<usize> {
+    gpu::wgpu::wgpu_save_pipeline_cache(device.native_device(), path)
+}
+
 /// The parser of phase 2 on a stream, without a decoder: rav1d's parse pass, and what it reads folded
 /// into one number (docs/phase2-rav1d.md). `rav1g-dec -parsedigest` prints it.
 pub use rav1g_parse::digest as parse_digest;

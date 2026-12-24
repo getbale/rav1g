@@ -17,14 +17,12 @@
 use std::ffi::CStr;
 use std::sync::{PoisonError, atomic::Ordering};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
-
 use super::create::to_mib;
 use super::log::log;
 use super::pool::{CHUNK_ITEMS, Growth, KINDS, Kind, Place, PoolChunks, Pools};
 use super::stage_buffers::MEMORY_GUARD_MARGIN_BUFFER;
 use super::types::{Av1Core, GpuBufferObject, av1_frame_thread_data};
-use crate::gpu::d3d12::com_ref;
+use crate::gpu::{NativeDevice, com_ref};
 use crate::sys::{MB_MODE_INFO, tx_block_info_gpu};
 
 pub(crate) const fn chunk_bytes(kind: Kind) -> usize {
@@ -172,8 +170,12 @@ unsafe fn make_second_set(dec: *mut Av1Core, why: &str) -> bool {
             let (memtype, name) = ((*first).memtype, CStr::from_ptr((*first).name));
             let memory = &mut *(*dec).memory;
             if fits_budget(dec, &what, bytes[k..].iter().sum()) {
-                let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device);
+                let device = com_ref::<_, NativeDevice>(&(*dec).compute.device);
                 made[k] = memory.create_buffer(device, bytes[k], memtype, name, -1, false);
+                #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+                if !made[k].is_null() {
+                    super::core::buffer(made[k]).enable_dirty_tracking();
+                }
             }
             if made[k].is_null() {
                 for &buffer in &made[..k] {
@@ -222,7 +224,7 @@ unsafe fn grow_pool(dec: *mut Av1Core, frame: i32, set: usize, kind: Kind, chunk
             return false;
         }
         let memory = &mut *(*dec).memory;
-        let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device);
+        let device = com_ref::<_, NativeDevice>(&(*dec).compute.device);
         let new = memory.create_buffer(device, bytes, old.memtype, name, -1, false);
         if new.is_null() {
             return false;
@@ -230,6 +232,8 @@ unsafe fn grow_pool(dec: *mut Av1Core, frame: i32, set: usize, kind: Kind, chunk
         if kind == Kind::Coefs {
             (*new).host_ptr.cast::<u8>().write_bytes(0, (*new).size);
         }
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        super::core::buffer(new).enable_dirty_tracking();
         (*dec).grown_pools[set][kind as usize].store(new, Ordering::Release);
         log(
             false,
@@ -265,6 +269,14 @@ pub(crate) unsafe fn parsed(dec: *mut Av1Core, td: *mut av1_frame_thread_data, o
         });
         if ok {
             (*td).parse_buffers = Kind::ALL.map(|kind| backing(dec, kind, places[kind as usize]));
+            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+            pools.for_each_piece((*td).slot_index as usize, |kind, first, chunks| {
+                let bytes = chunk_bytes(kind) as u64;
+                let buf = (*td).parse_buffers[kind as usize];
+                if !buf.is_null() {
+                    super::core::buffer(buf).mark_dirty_range(first as u64 * bytes, chunks as u64 * bytes);
+                }
+            });
         }
     }
 }
@@ -283,8 +295,9 @@ pub(crate) unsafe fn release(dec: *mut Av1Core, td: &av1_frame_thread_data, subm
         pools.release_with(
             td.slot_index as usize,
             |kind, first, chunks, place| {
-                // Normally the transform shader clears the coefficients it reads.
-                if !submitted && kind == Kind::Coefs {
+                // Normally the transform shader clears the coefficients it reads; on wgpu the CPU
+                // shadow buffer does not see GPU writes, so clear the released chunks here too.
+                if (!submitted || cfg!(feature = "wgpu")) && kind == Kind::Coefs {
                     let base = (*backing(dec, kind, place)).host_ptr.cast::<u8>();
                     let bytes = chunk_bytes(kind);
                     base.add(first * bytes).write_bytes(0, chunks * bytes);

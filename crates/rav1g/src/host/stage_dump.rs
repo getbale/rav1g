@@ -15,15 +15,12 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt::Write as _;
 use std::sync::RwLock;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
-
 use super::core::commands;
 use super::log::log;
 use super::types::{
     Av1Core, Av1StageDumpMax, ID3D12Resource, av1_frame_thread_data, av1_stage_dump_entry, av1_stage_dump_region,
 };
-use crate::gpu::d3d12::{com_ref, com_release, com_store, wrapped_ref};
-use crate::gpu::{BufferRef, BufferState, Device, Readback};
+use crate::gpu::{BufferRef, BufferState, Device, NativeDevice, Readback, com_ref, com_release, com_store, wrapped_ref};
 use crate::sys;
 use crate::sys::{AV1_COMMON, HwFrameBuffer, HwOutputImage, MB_MODE_INFO};
 
@@ -123,7 +120,7 @@ unsafe fn new_entry<'a>(dec: *mut Av1Core, stage: &'static CStr, size: usize) ->
             log(true, &format!("DUMPSTAGES frame {}: no room for the dump of stage {stage_text}", td.frame_number));
             return None;
         }
-        let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device)?;
+        let device = com_ref::<_, NativeDevice>(&(*dec).compute.device)?;
         let readback = match Device::new(device).create_readback(size as u64) {
             Ok(readback) => readback,
             Err(error) => {

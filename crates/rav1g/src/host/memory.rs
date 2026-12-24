@@ -15,13 +15,12 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use windows::Win32::Foundation::E_POINTER;
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+#[cfg(feature = "d3d12")]
 use windows::core::Interface;
 
 use super::log::{log, log_create_error};
 use super::types::{DevMemPoolSize, GpuBufferObject, MemoryTypeCount};
-use crate::gpu::{self, BufferRef, Device, MemoryKind, MemorySegment, VideoMemory};
+use crate::gpu::{self, BufferRef, Device, E_POINTER_CODE, MemoryKind, MemorySegment, NativeDevice, VideoMemory};
 use crate::sys::{AV1_POISON_BUFFERS, AV1_POISON_MODE_INFO, AV1_POISON_OFF};
 
 const HOST_MEM_ALIGN: usize = 32;
@@ -96,7 +95,7 @@ fn label_text(label: *const c_char) -> String {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av1_log_video_memory_now(d3d12device: *mut c_void, label: *const c_char) {
     // SAFETY: the caller's contract.
-    let memory = Device::video_memory(unsafe { ID3D12Device::from_raw_borrowed(&d3d12device) });
+    let memory = Device::video_memory(unsafe { NativeDevice::from_raw_borrowed(&d3d12device) });
     log_video_memory(false, &label_text(label), &memory);
 }
 
@@ -233,7 +232,7 @@ impl Allocator {
     /// `device` is the device of the decoder, or none.
     pub(crate) unsafe fn create_buffer(
         &mut self,
-        device: Option<&ID3D12Device>,
+        device: Option<&NativeDevice>,
         size: usize,
         mem: c_int,
         name: &'static CStr,
@@ -273,7 +272,7 @@ impl Allocator {
         let kind = MemoryKind::from_raw(mem);
         let created = match (kind, device) {
             (Some(kind), Some(device)) => Device::new(device).create_buffer(aligned_size as u64, kind, gpu_writable),
-            _ => Err(gpu::Error { step: "CreateCommittedResource", code: E_POINTER.0 }),
+            _ => Err(gpu::Error { step: "CreateCommittedResource", code: E_POINTER_CODE }),
         };
         let buffer = match created {
             Ok(buffer) => buffer,
@@ -320,7 +319,7 @@ impl Allocator {
     /// `device` is the device of the decoder, or none.
     pub(crate) unsafe fn resize_buffer(
         &mut self,
-        device: Option<&ID3D12Device>,
+        device: Option<&NativeDevice>,
         obj: *mut GpuBufferObject,
         size: usize,
     ) -> bool {
@@ -346,7 +345,7 @@ impl Allocator {
         obj.size = 0;
         let created = match (kind, device) {
             (Some(kind), Some(device)) => Device::new(device).create_buffer(aligned_size as u64, kind, false),
-            _ => Err(gpu::Error { step: "CreateCommittedResource", code: E_POINTER.0 }),
+            _ => Err(gpu::Error { step: "CreateCommittedResource", code: E_POINTER_CODE }),
         };
         match created {
             Ok(buffer) => {

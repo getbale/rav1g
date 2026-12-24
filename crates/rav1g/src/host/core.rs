@@ -15,12 +15,14 @@
 use std::ffi::{CStr, c_int};
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "d3d12")]
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 
 use super::memory::poison_constants;
 use super::types::{Av1Core, ComputeCommandBuffer, ComputeShader, GpuBufferObject, av1_stage_dump_region};
 use super::{perf, stage_dump};
-use crate::gpu::d3d12::com_ref;
+#[cfg(feature = "d3d12")]
+use crate::gpu::com_ref;
 use crate::gpu::{BufferLocation, BufferRef, Commands, LayoutRef, MAX_GROUPS, PipelineRef};
 use crate::sys::{AV1_COMMON, HwFrameBuffer, HwOutputImage, av1_perf_inter_detail};
 
@@ -29,8 +31,12 @@ use crate::sys::{AV1_COMMON, HwFrameBuffer, HwOutputImage, av1_perf_inter_detail
 /// # Safety
 /// `dec` is the decoder while it records a frame; its command list outlives the result.
 pub(crate) unsafe fn commands<'a>(dec: *const Av1Core) -> Commands<'a> {
+    #[cfg(feature = "d3d12")]
     // SAFETY: the COM pointer of the decoder's command list (the caller's contract).
     let list = unsafe { com_ref::<_, ID3D12GraphicsCommandList>(&(*dec).compute.command_list) };
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    // SAFETY: the caller's contract.
+    let list = unsafe { (*dec).compute.command_list.as_ref() };
     Commands::new(list.expect("the decoder has a command list"))
 }
 

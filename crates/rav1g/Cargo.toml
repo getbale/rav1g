@@ -14,8 +14,11 @@ publish.workspace = true
 crate-type = ["rlib", "staticlib"]
 
 [features]
+default = ["d3d12"]
+d3d12 = ["dep:windows"]
+wgpu = ["dep:wgpu", "rav1g-sys/wgpu"]
 # The interface for C: the functions of include/rav1g.h (src/capi.rs).
-capi = []
+capi = ["d3d12"]
 # For an application in an app container (a UWP app). It chose that family of the Windows API for the
 # C of the library, which has none any more; kept for the builds that name it. The DLL runtime such an
 # application links is chosen with the target feature (RUSTFLAGS=-Ctarget-feature=-crt-static), not here.
@@ -30,8 +33,13 @@ rav1g-sys = { workspace = true }
 # of a stream (`parse_digest`, `rav1g_parse_digest_*` of rav1g.h).
 rav1g-parse = { workspace = true }
 
+[dependencies.wgpu]
+version = "31.0.1"
+optional = true
+
 [dependencies.windows]
 version = "0.62"
+optional = true
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -44,3 +52,7 @@ features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ]
+
+[[example]]
+name = "wgpu_decode"
+required-features = ["wgpu"]

@@ -80,10 +80,9 @@ fn display_format(display: &crate::sys::av1_display_cfg) -> SemiPlanar {
     if display.depth > 8 { SemiPlanar::P010 } else { SemiPlanar::Nv12 }
 }
 
-use crate::gpu::d3d12::{com_ref, wrapped_ref};
 use crate::gpu::{
-    BufferRef, BufferState, Commands, Device, PlaneViews, SemiPlanar, TextureFormat, TextureRef, TextureSource,
-    TextureState,
+    BufferRef, BufferState, Commands, Device, NativeDevice, PlaneViews, SemiPlanar, TextureFormat, TextureRef,
+    TextureSource, TextureState, com_ref, wrapped_ref,
 };
 use crate::sys::{
     AV1_COMMON, AV1_PERF_CPU_WAIT_IMAGE, AV1_PERF_CPU_WAIT_OUTPUT, AV1_PERF_GPU_COPY_PLANE, AV1_PERF_GPU_DISPLAY,
@@ -91,7 +90,6 @@ use crate::sys::{
     AV1_PERF_OUTPUT_DISPLAY, AV1_PERF_OUTPUT_FUSED, AV1_PERF_OUTPUT_GRAIN, HwFrameBuffer, HwOutputImage,
     av1_decoded_frame_buffer_t, fbt8bit, fbt10bit, fbt10x3, fbtNV12, fbtP010,
 };
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
 /// The planes of an output image.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -356,7 +354,7 @@ pub(crate) unsafe fn prepare_fused_output(
             return None;
         }
         let views = wrapped_ref::<_, PlaneViews>(&(*dec).plane_views)?;
-        let device = Device::new(com_ref::<_, ID3D12Device>(&(*dec).compute.device)?);
+        let device = Device::new(com_ref::<_, NativeDevice>(&(*dec).compute.device)?);
 
         let is_monochrome = (*(*cm).cur_frame).buf.monochrome != 0;
         let grain = &(*cm).film_grain_params;
@@ -604,7 +602,7 @@ unsafe fn copy_semi_planar(
         // Direct: a texture alone, which shaders may write on this device.
         let texture = TextureRef::from_raw(&fb.dx12_texture[0]);
         let views = wrapped_ref::<_, PlaneViews>(&(*dec).plane_views);
-        let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device).map(Device::new);
+        let device = com_ref::<_, NativeDevice>(&(*dec).compute.device).map(Device::new);
         let direct = match (texture, views, device) {
             (Some(texture), Some(views), Some(device)) if already_fused => Some((texture, views, device, fused_pair)),
             (Some(texture), Some(views), Some(device))

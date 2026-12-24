@@ -202,11 +202,83 @@ fn shader_table(text: &mut String, table: &str, directory: &Path, names: &[Strin
     );
 }
 
+/// The directory with `dx/shaders/wgsl/<shader>.wgsl`, from `RAV1G_WGSL_DIR`.
+fn wgsl_dir() -> PathBuf {
+    println!("cargo:rerun-if-env-changed=RAV1G_WGSL_DIR");
+    let how = "set it to the directory with WGSL shaders \
+               (testing/shader_cache/wgpu_shaders.py --dxc <dxc> --naga <naga> --out <dir>)";
+    let Some(value) = env::var_os("RAV1G_WGSL_DIR").filter(|value| !value.is_empty()) else {
+        fail(&format!("RAV1G_WGSL_DIR is not set: {how}"));
+    };
+    let dir = PathBuf::from(value);
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    let wgsl = dir.join("dx").join("shaders").join("wgsl");
+    if !wgsl.is_dir() {
+        fail(&format!("RAV1G_WGSL_DIR={}: there is no {} : {how}", dir.display(), wgsl.display()));
+    }
+    let count = fs::read_dir(&wgsl)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "wgsl"))
+                .count()
+        })
+        .unwrap_or(0);
+    if count < 80 {
+        fail(&format!("RAV1G_WGSL_DIR={}: {} has only {count} shaders (.wgsl): {how}", dir.display(), wgsl.display()));
+    }
+    println!("cargo:rerun-if-changed={}", wgsl.display());
+    dir
+}
+
+/// The compiler line of the WGSL build, for the version text of the library.
+fn wgsl_shader_set(shaders: &Path) -> String {
+    let file = shaders.join("shader_set.txt");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let line = fs::read_to_string(&file).unwrap_or_else(|error| {
+        fail(&format!(
+            "cannot read {}: {error}; build the WGSL shaders with testing/shader_cache/wgpu_shaders.py",
+            file.display()
+        ))
+    });
+    let line = line.trim();
+    if !line.starts_with("WGSL ") || !line.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        fail(&format!("{}: expected the compiler line of a WGSL build, got {line:?}", file.display()));
+    }
+    line.to_owned()
+}
+
+/// One set of the WGSL table as Rust: `pub static <table>: &[Shader]` with `include_bytes!`.
+fn wgsl_shader_table(text: &mut String, table: &str, directory: &Path, names: &[String], what: &str) {
+    println!("cargo:rerun-if-changed={}", directory.display());
+    let (mut entries, mut read) = (String::new(), String::new());
+    for name in names {
+        let file = directory.join(format!("{name}.wgsl"));
+        println!("cargo:rerun-if-changed={}", file.display());
+        let data =
+            fs::read(&file).unwrap_or_else(|error| fail(&format!("{what}: missing {}: {error}", file.display())));
+        if data.is_empty() || std::str::from_utf8(&data).is_err() {
+            fail(&format!("{what}: {} is empty or not valid UTF-8 WGSL", file.display()));
+        }
+        let path = file.to_str().unwrap_or_else(|| fail(&format!("{}: the path is not UTF-8", file.display())));
+        let _ = writeln!(entries, "    Shader {{ name: {name:?}, code: include_bytes!({path:?}) }},");
+        let _ = writeln!(read, "    ({}, {:#018x}),", data.len(), fnv1a(&data));
+    }
+    let _ =
+        writeln!(text, "/// {what}, in the order of `shaders.txt`.\npub static {table}: &[Shader] = &[\n{entries}];\n");
+    let _ = writeln!(
+        text,
+        "/// The length and the FNV-1a hash of each file of `{table}` as the build script read it.\n\
+         #[cfg(test)]\nstatic {table}_READ: &[(usize, u64)] = &[\n{read}];\n"
+    );
+}
+
 fn main() {
     let target = env::var("TARGET").unwrap_or_default();
-    // The decoder is for Windows. Elsewhere the crate is its Rust alone (see the top).
-    let windows = target.ends_with("-windows-msvc");
-    if !windows && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    let wgpu = env::var_os("CARGO_FEATURE_WGPU").is_some();
+    // The decoder is for Windows (unless using the portable wgpu backend). Elsewhere the crate is its Rust alone.
+    let windows = !wgpu && target.ends_with("-windows-msvc");
+    if !wgpu && !windows && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         fail(&format!("target {target}: of the Windows targets the decoder builds for *-windows-msvc only"));
     }
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -216,18 +288,26 @@ fn main() {
     if pick && env::var_os("CARGO_FEATURE_UAVSYNC").is_some() {
         fail("shader-pick and uavsync require different shader builds");
     }
-    let shaders = windows.then(shader_dir);
+    let shaders = if wgpu {
+        Some(wgsl_dir())
+    } else {
+        windows.then(shader_dir)
+    };
     let shaders = shaders.as_deref();
     // What compiled the shaders, for the version text of the library.
-    println!("cargo:rustc-env=RAV1G_SHADER_SET={}", shader_set(shaders));
+    println!("cargo:rustc-env=RAV1G_SHADER_SET={}", if wgpu { wgsl_shader_set(shaders.unwrap()) } else { shader_set(shaders) });
 
     // The table of the bytecode (src/shaders.rs includes it). The shader-pick feature embeds the alternate
     // -Od set as well.
     let names = shader_names(&manifest.join("shaders.txt"));
     let mut table = String::from("// Written by crates/rav1g-sys/build.rs from shaders.txt and RAV1G_SHADER_DIR.\n\n");
     let mut sets: [String; 2] = Default::default();
-    match shaders {
-        Some(shaders) => {
+    match (wgpu, shaders) {
+        (true, Some(shaders)) => {
+            let wgsl = shaders.join("dx").join("shaders").join("wgsl");
+            wgsl_shader_table(&mut table, "SHADERS", &wgsl, &names, "The WGSL shaders");
+        }
+        (false, Some(shaders)) => {
             let bytecode = shaders.join("dx").join("shaders");
             shader_table(&mut table, "SHADERS", &bytecode.join("dxil"), &names, "The DXC bytecode of the shaders");
             if pick {
@@ -236,7 +316,7 @@ fn main() {
                 shader_table(&mut table, "SHADERS_OD", &bytecode.join("dxil_od"), &names, what);
             }
         }
-        None => {
+        (_, None) => {
             table += "/// No shaders: not a Windows target.\npub static SHADERS: &[Shader] = &[];\n\
                       #[cfg(test)]\nstatic SHADERS_READ: &[(usize, u64)] = &[];\n"
         }

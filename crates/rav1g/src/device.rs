@@ -14,7 +14,9 @@ use std::ops::BitOr;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+#[cfg(feature = "d3d12")]
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
+#[cfg(feature = "d3d12")]
 use windows::core::Interface;
 
 use crate::error::{Error, ErrorCode};
@@ -133,8 +135,8 @@ impl Drop for Pipelines {
 struct Inner {
     // Dropped in this order: the states, then the queue, then the device.
     pipelines: Pipelines,
-    queue: ID3D12CommandQueue,
-    device: ID3D12Device,
+    queue: gpu::NativeQueue,
+    device: gpu::NativeDevice,
 }
 
 /// A GPU device for decoders: the D3D12 device, the direct queue the decoders submit their command lists
@@ -161,12 +163,36 @@ impl Device {
 
     /// [`Device::new`] with the states of `settings` prepared.
     pub fn new_with(settings: &DeviceSettings) -> Result<Device, Error> {
-        let device = gpu::create_hardware_device().map_err(device_error)?;
-        // SAFETY: a reference the call hands over.
-        let device = unsafe { ID3D12Device::from_raw(device.into_raw()) };
-        Device::with_d3d12_settings(&device, None, settings)
+        #[cfg(feature = "d3d12")]
+        {
+            let device = gpu::create_hardware_device().map_err(device_error)?;
+            // SAFETY: a reference the call hands over.
+            let device = unsafe { ID3D12Device::from_raw(device.into_raw()) };
+            Device::with_d3d12_settings(&device, None, settings)
+        }
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        {
+            if settings.prepare.0 & !Prepare::KNOWN != 0 {
+                return Err(Error::new(
+                    ErrorCode::InvalidParam,
+                    format!("prepare {:#x}: bits that are not RAV1G_PREPARE_*", settings.prepare.0),
+                ));
+            }
+            let (device, queue) = gpu::wgpu::create_hardware_device_and_queue().map_err(device_error)?;
+            let threads = settings.pipeline_threads.min(64) as i32;
+            // SAFETY: a valid device, which `Inner` keeps for as long as the states live.
+            let pipelines = unsafe {
+                let (prepare, first) = (settings.prepare.classes(), settings.prepare.named());
+                crate::host::create_pipeline_library(device.as_raw(), threads, prepare, first)
+            };
+            let Some(pipelines) = NonNull::new(pipelines) else {
+                return Err(Error::new(ErrorCode::Error, "the compute pipeline states could not be created"));
+            };
+            Ok(Device { inner: Arc::new(Inner { pipelines: Pipelines(pipelines), queue, device }) })
+        }
     }
 
+    #[cfg(feature = "d3d12")]
     /// The application's D3D12 device. `queue` is the direct command queue the decoders submit to; without
     /// one the decoders get a direct queue of their own. The decoder's frames reach the application's
     /// resources through command lists on this queue, so an application that uses the frames on the GPU
@@ -182,6 +208,7 @@ impl Device {
         Device::with_d3d12_settings(device, queue, &DeviceSettings { pipeline_threads, prepare: Prepare::ALL })
     }
 
+    #[cfg(feature = "d3d12")]
     /// [`Device::with_d3d12`] with the states of `settings` prepared: an [`ErrorCode::InvalidParam`]
     /// for a [`Prepare`] with a bit it does not know.
     pub fn with_d3d12_settings(
@@ -225,6 +252,7 @@ impl Device {
         Ok(Device { inner: Arc::new(Inner { pipelines: Pipelines(pipelines), queue, device: device.clone() }) })
     }
 
+    #[cfg(feature = "d3d12")]
     /// As [`Device::with_d3d12`], from the pointers of a C interface.
     ///
     /// # Safety
@@ -235,6 +263,7 @@ impl Device {
         unsafe { Device::from_raw_settings(device, queue, &DeviceSettings { pipeline_threads, prepare: Prepare::ALL }) }
     }
 
+    #[cfg(feature = "d3d12")]
     /// As [`Device::with_d3d12_settings`], from the pointers of a C interface.
     ///
     /// # Safety
@@ -266,13 +295,23 @@ impl Device {
         }
     }
 
+    #[cfg(feature = "d3d12")]
     /// The D3D12 device.
     pub fn d3d12_device(&self) -> &ID3D12Device {
         &self.inner.device
     }
 
+    #[cfg(feature = "d3d12")]
     /// The direct queue the decoders submit to.
     pub fn d3d12_queue(&self) -> &ID3D12CommandQueue {
+        &self.inner.queue
+    }
+
+    pub(crate) fn native_device(&self) -> &gpu::NativeDevice {
+        &self.inner.device
+    }
+
+    pub(crate) fn native_queue(&self) -> &gpu::NativeQueue {
         &self.inner.queue
     }
 

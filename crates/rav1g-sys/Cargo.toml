@@ -19,3 +19,5 @@ shader-pick = []
 # For an application in an app container. It chose WINAPI_FAMILY_APP for the C this crate compiled; the
 # crate has no C any more and the feature changes nothing in it (crates/rav1g hands it on).
 app-container = []
+# Embed WGSL shaders for the portable wgpu backend (RAV1G_WGSL_DIR).
+wgpu = []

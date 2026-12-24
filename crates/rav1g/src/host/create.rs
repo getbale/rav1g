@@ -22,8 +22,7 @@ use std::ffi::{CStr, c_int, c_void};
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use windows::Win32::Foundation::E_POINTER;
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
+#[cfg(feature = "d3d12")]
 use windows::core::Interface;
 
 use super::blocks::block_map_len;
@@ -41,8 +40,10 @@ use super::types::{
     HostRW, ImagePoolSize, IntraTypeCount, MemoryType, OutputCbSize, OutputThreadDataCount, ReadBack,
     RefFrameBufferCount, RefFrameBufferCountSharedBack, UploadUAV, av1_frame_thread_data,
 };
-use crate::gpu::d3d12::{com_ref, com_release, com_store, wrapped_ref};
-use crate::gpu::{self, CommandAllocator, Device, Event, SemiPlanar, VideoMemory, create_hardware_device};
+use crate::gpu::{
+    self, CommandAllocator, Device, E_POINTER_CODE, Event, NativeDevice, NativeQueue, SemiPlanar, VideoMemory,
+    com_ref, com_release, com_store, create_hardware_device, wrapped_ref,
+};
 use crate::sys::{
     AV1_LOW_MEMORY_COEFS, AV1_LOW_MEMORY_DEFAULT, AV1_LOW_MEMORY_LATE_FRAME_BUFFER, AV1_LOW_MEMORY_MODE_INFO,
     AV1_LOW_MEMORY_PARTS, AV1_LOW_MEMORY_SHARED_BACK_BUFFER, AV1_MEMORY_GUARD_SETTLE_MS, AV1_MEMORY_GUARD_WAIT_MS,
@@ -364,7 +365,7 @@ impl ResourceConfig {
 /// device, or the plan that only counts what the requests would take (`av1_memory_manager_base` of the
 /// C++).
 enum Requests {
-    Allocator(*mut Allocator, ID3D12Device),
+    Allocator(*mut Allocator, NativeDevice),
     Plan(Plan),
 }
 
@@ -703,6 +704,30 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         );
     }
     dec.palette_size = fb_size as usize;
+
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    if assign {
+        for ptr in [dec.mode_info_pool, dec.idct_coefs, dec.idct_blocks_pool] {
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was just allocated by `mem.buffer` in this function.
+                unsafe { super::core::buffer(ptr) }.enable_dirty_tracking();
+            }
+        }
+        for i in 0..cfg.gpu_pipeline_depth as usize {
+            let ptr = dec.frame_thread_data[i].command_buffer.cb_alloc;
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was just allocated by `mem.buffer` in this function.
+                unsafe { super::core::buffer(ptr) }.enable_dirty_tracking();
+            }
+        }
+        for i in 0..OutputThreadDataCount as usize {
+            let ptr = dec.output_thread_data[i].command_buffer.cb_alloc;
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was just allocated by `mem.buffer` in this function.
+                unsafe { super::core::buffer(ptr) }.enable_dirty_tracking();
+            }
+        }
+    }
 
     true
 }
@@ -1144,9 +1169,9 @@ unsafe fn log_memory_summary(is_error: bool, label: &str, dec: &Av1Core, rcfg: &
 ///
 /// # Safety
 /// `dec` is a decoder; its device field is null or holds a device.
-unsafe fn device_of(dec: *const Av1Core) -> Option<ID3D12Device> {
+unsafe fn device_of(dec: *const Av1Core) -> Option<NativeDevice> {
     // SAFETY: the caller's contract.
-    unsafe { com_ref::<_, ID3D12Device>(&(*dec).compute.device).cloned() }
+    unsafe { com_ref::<_, NativeDevice>(&(*dec).compute.device).cloned() }
 }
 
 /// A step of the decoder creation failed. Says which one, what was allocated up to there and what the
@@ -1198,14 +1223,14 @@ unsafe fn create_failed(
 unsafe fn create_device(dec: &mut Av1Core) -> Result<(), gpu::Error> {
     // SAFETY: the caller's contract; an empty field gets the reference of what was created.
     unsafe {
-        if com_ref::<_, ID3D12Device>(&dec.compute.device).is_none() {
+        if com_ref::<_, NativeDevice>(&dec.compute.device).is_none() {
             com_store(&raw mut dec.compute.device, create_hardware_device()?.into_raw());
         }
-        let device = com_ref::<_, ID3D12Device>(&dec.compute.device).expect("the device was stored");
-        if com_ref::<_, ID3D12CommandQueue>(&dec.compute.queue).is_none() {
+        let device = com_ref::<_, NativeDevice>(&dec.compute.device).expect("the device was stored");
+        if com_ref::<_, NativeQueue>(&dec.compute.queue).is_none() {
             com_store(&raw mut dec.compute.queue, Device::new(device).create_queue()?.into_raw());
         }
-        let queue = com_ref::<_, ID3D12CommandQueue>(&dec.compute.queue).expect("the queue was stored");
+        let queue = com_ref::<_, NativeQueue>(&dec.compute.queue).expect("the queue was stored");
         com_store(&raw mut dec.compute.queue_direct, queue.clone().into_raw());
     }
     Ok(())
@@ -1269,10 +1294,10 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
         (*dec).frame_slots = rcfg.gpu_pipeline_depth;
 
         // The decoder takes a reference of the device and of the queue the application gave.
-        if let Some(device) = ID3D12Device::from_raw_borrowed(&cfg.dx12device) {
+        if let Some(device) = NativeDevice::from_raw_borrowed(&cfg.dx12device) {
             com_store(&raw mut (*dec).compute.device, device.clone().into_raw());
         }
-        if let Some(queue) = ID3D12CommandQueue::from_raw_borrowed(&cfg.dx12command_queue) {
+        if let Some(queue) = NativeQueue::from_raw_borrowed(&cfg.dx12command_queue) {
             com_store(&raw mut (*dec).compute.queue, queue.clone().into_raw());
         }
         if let Err(error) = create_device(&mut *dec) {
@@ -1290,7 +1315,7 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
 
         (*dec).shader_lib = cfg.dxPsos.cast();
         if (*dec).shader_lib.is_null() {
-            return create_failed(dec, &rcfg, Some(&vm_before), "no pipeline cache (dxPsos) given", E_POINTER.0);
+            return create_failed(dec, &rcfg, Some(&vm_before), "no pipeline cache (dxPsos) given", E_POINTER_CODE);
         }
         // The stream's required states exist before the budget check. Reserve space for the rest
         // as long as they are queued or compiling.
@@ -1662,7 +1687,7 @@ pub(crate) unsafe extern "C" fn av1_create_gpu_decoder(
 /// budget callback) at a step of the release of a decoder. The differences between the lines say which
 /// step gave how much back, to the video memory and to the application.
 fn log_destroy_step(
-    device: &ID3D12Device,
+    device: &NativeDevice,
     available_cb: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
     available_priv: *mut c_void,
     step: &str,

@@ -44,7 +44,7 @@ mod tests {
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .collect();
-        if cfg!(windows) {
+        if cfg!(any(windows, feature = "wgpu")) {
             assert_eq!(table.iter().map(|shader| shader.name).collect::<Vec<_>>(), names);
         } else {
             assert!(table.is_empty());
@@ -54,9 +54,19 @@ mod tests {
             let code = shader.code;
             assert_eq!(code.len(), *size, "{}: length", shader.name);
             assert_eq!(fnv1a(code), *hash, "{}: bytes", shader.name);
-            assert_eq!(&code[..4], b"DXBC", "{}", shader.name);
-            assert_eq!(u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize, code.len(), "{}", shader.name);
-            assert!(code[4..20].iter().any(|byte| *byte != 0), "{}: no validation hash", shader.name);
+            #[cfg(not(feature = "wgpu"))]
+            {
+                assert_eq!(&code[..4], b"DXBC", "{}", shader.name);
+                assert_eq!(
+                    u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize,
+                    code.len(),
+                    "{}",
+                    shader.name
+                );
+                assert!(code[4..20].iter().any(|byte| *byte != 0), "{}: no validation hash", shader.name);
+            }
+            #[cfg(feature = "wgpu")]
+            assert!(std::str::from_utf8(code).is_ok(), "{}: not valid UTF-8 WGSL", shader.name);
         }
     }
 

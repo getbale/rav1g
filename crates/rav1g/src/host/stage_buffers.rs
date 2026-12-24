@@ -34,8 +34,6 @@
 
 use std::ffi::c_int;
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
-
 use super::blocks::block_map_used;
 use super::create::to_mib;
 use super::log::log;
@@ -43,8 +41,7 @@ use super::pool::{Kind, Place};
 use super::pool_buffers::backing;
 use super::prediction::pred_block_counts;
 use super::types::{Av1Core, GpuBufferObject, av1_frame_thread_data};
-use crate::gpu::d3d12::com_ref;
-use crate::gpu::{Device, Event, Queue};
+use crate::gpu::{Device, Event, NativeDevice, NativeQueue, Queue, com_ref};
 
 /// The buffers that grow, in the order of `Av1Core::stage_worst`.
 pub(crate) const STAGE_BUFFERS: usize = 6;
@@ -121,8 +118,8 @@ unsafe fn wait_for_queue(dec: *mut Av1Core) -> bool {
     // SAFETY: the caller's contract.
     unsafe {
         let (Some(device), Some(queue)) = (
-            com_ref::<_, ID3D12Device>(&(*dec).compute.device),
-            com_ref::<_, ID3D12CommandQueue>(&(*dec).compute.queue),
+            com_ref::<_, NativeDevice>(&(*dec).compute.device),
+            com_ref::<_, NativeQueue>(&(*dec).compute.queue),
         ) else {
             return false;
         };
@@ -215,7 +212,7 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
                 waited = true;
             }
             let memory = &mut *(*dec).memory;
-            let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device);
+            let device = com_ref::<_, NativeDevice>(&(*dec).compute.device);
             // A failure is logged by the allocator as "MEMORY FAILED buffer <name>, grown for a frame".
             if !memory.resize_buffer(device, object, size) {
                 return false;

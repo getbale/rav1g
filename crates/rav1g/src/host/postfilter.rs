@@ -16,13 +16,11 @@ use super::core::{
     alloc_constants, buffer, commands, perf_gpu_mark, pipeline, stage_dump_active, stage_dump_data, stage_dump_fb,
 };
 use super::types::{Av1Core, DeviceUpload, HostRW, av1_frame_thread_data, av1_stage_dump_region};
-use crate::gpu::d3d12::{com_ref, wrapped_ref};
-use crate::gpu::{BufferState, Device, PlaneViews};
+use crate::gpu::{BufferState, Device, NativeDevice, PlaneViews, com_ref, wrapped_ref};
 use crate::sys::{
     AV1_COMMON, AV1_PERF_GPU_CDEF, AV1_PERF_GPU_LOOP_REST, AV1_PERF_GPU_SUPERRES, AV1LrStruct, HwFrameBuffer,
     MI_SIZE_64X64, RESTORE_NONE, RESTORE_WIENER,
 };
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
 /// Direct semi-planar (NV12/P010) texture target fused into the last postfilter stage (CDEF, superres,
 /// or loop restoration), avoiding a separate full-frame `copy_plane_sp_tex_v2` pass.
@@ -50,7 +48,7 @@ unsafe fn bind_fused_planes(dec: *mut Av1Core, root: u32, pair: u32) {
         let commands = commands(dec);
         let views = wrapped_ref::<_, PlaneViews>(&(*dec).plane_views).expect("direct semi-planar has plane views");
         let device =
-            Device::new(com_ref::<_, ID3D12Device>(&(*dec).compute.device).expect("decoder has a D3D12 device"));
+            Device::new(com_ref::<_, NativeDevice>(&(*dec).compute.device).expect("decoder has a D3D12 device"));
         commands.bind_write_planes(root, device, views, pair);
     }
 }
@@ -211,7 +209,7 @@ unsafe fn cdef_skips_for_dump(dec: *mut Av1Core, td: &mut av1_frame_thread_data)
         let by_gpu = (*dec).gpu_cdef_lists != 0;
         let kind = if by_gpu { HostRW } else { DeviceUpload };
         let _memory = (*dec).memory_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device);
+        let device = com_ref::<_, NativeDevice>(&(*dec).compute.device);
         td.cdef_skips = (*(*dec).memory).create_buffer(
             device,
             size_of::<c_int>() * flags,

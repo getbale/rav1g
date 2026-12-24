@@ -15,13 +15,12 @@ use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
+#[cfg(all(windows, feature = "d3d12"))]
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 use super::core::commands;
 use super::types::{Av1Core, Av1PerfMaxMarks, av1_frame_thread_data, av1_perf_accum};
-use crate::gpu::d3d12::{com_ref, com_release, com_store, wrapped_ref};
-use crate::gpu::{Device, Queue, Readback, TimestampQueries};
+use crate::gpu::{Device, NativeDevice, NativeQueue, Queue, Readback, TimestampQueries, com_ref, com_release, com_store, wrapped_ref};
 use crate::sys;
 use crate::sys::{AV1Decoder, av1_perf_inter_detail};
 
@@ -79,20 +78,36 @@ pub(crate) fn perf_detail_mode() -> c_int {
     if perf_enabled() { PERF_DETAIL.load(Ordering::Relaxed) } else { 0 }
 }
 
-/// The clock of the timers: `QueryPerformanceCounter`.
+/// The clock of the timers: `QueryPerformanceCounter` on Windows, nanoseconds since start elsewhere.
 pub(crate) fn perf_now() -> i64 {
-    let mut ticks = 0i64;
-    // SAFETY: a valid out pointer; the call does not fail on the systems the decoder runs on.
-    let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
-    ticks
+    #[cfg(all(windows, feature = "d3d12"))]
+    {
+        let mut ticks = 0i64;
+        // SAFETY: a valid out pointer; the call does not fail on the systems the decoder runs on.
+        let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+        ticks
+    }
+    #[cfg(not(all(windows, feature = "d3d12")))]
+    {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = EPOCH.get_or_init(std::time::Instant::now);
+        start.elapsed().as_nanos() as i64
+    }
 }
 
 /// Milliseconds per tick of [`perf_now`].
 pub(crate) fn ticks_to_ms() -> f64 {
-    let mut frequency = 0i64;
-    // SAFETY: a valid out pointer.
-    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
-    1000.0 / frequency as f64
+    #[cfg(all(windows, feature = "d3d12"))]
+    {
+        let mut frequency = 0i64;
+        // SAFETY: a valid out pointer.
+        let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+        1000.0 / frequency as f64
+    }
+    #[cfg(not(all(windows, feature = "d3d12")))]
+    {
+        1e-6
+    }
 }
 
 /// `av1_perf_ticks` (`dx/av1_core.h`): the start of a CPU timer; 0 while timing is off, and a start of 0
@@ -343,8 +358,8 @@ pub(crate) unsafe fn perf_begin_command_buffer(dec: *mut Av1Core, td: *mut av1_f
         if queries(&*td).is_none() && p.gpu_failed == 0 {
             // Timestamp queries need a direct or compute queue; the frequency must come from the queue
             // the decoder's lists execute on.
-            let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device).map(Device::new);
-            let frequency = com_ref::<_, ID3D12CommandQueue>(&(*dec).compute.queue)
+            let device = com_ref::<_, NativeDevice>(&(*dec).compute.device).map(Device::new);
+            let frequency = com_ref::<_, NativeQueue>(&(*dec).compute.queue)
                 .and_then(|queue| Queue::new(queue).timestamp_frequency());
             let created = device.zip(frequency).and_then(|(device, frequency)| {
                 let heap = device.create_timestamp_queries(MAX_MARKS as u32).ok()?;
@@ -481,7 +496,11 @@ pub(crate) unsafe fn perf_collect(
         for i in 1..marks {
             let stage = usize::from(p.mark_stage[i]);
             let sub = i32::from(p.mark_sub[i]);
-            let ms = if ts[i] > ts[i - 1] { (ts[i] - ts[i - 1]) as f64 * gpu_to_ms } else { 0.0 };
+            let ms = if ts[i - 1] != 0 && ts[i] > ts[i - 1] {
+                (ts[i] - ts[i - 1]) as f64 * gpu_to_ms
+            } else {
+                0.0
+            };
             if stage < GPU_STAGE_COUNT {
                 rec.gpu_stage_ms[stage] += ms;
                 if sub == 0 {
@@ -512,14 +531,16 @@ pub(crate) unsafe fn perf_collect(
                 }
             }
         }
-        let first = ts[0];
-        let last = ts[marks - 1];
-        rec.gpu_span_ms = if last > first { (last - first) as f64 * gpu_to_ms } else { 0.0 };
+        let first = ts[..marks].iter().copied().find(|&t| t != 0).unwrap_or(0);
+        let last = ts[..marks].iter().rev().copied().find(|&t| t != 0).unwrap_or(0);
+        rec.gpu_span_ms = if first != 0 && last > first { (last - first) as f64 * gpu_to_ms } else { 0.0 };
         let last_end = (*dec).perf_gpu_last_end;
-        if last_end != 0 {
+        if last_end != 0 && first != 0 {
             rec.gpu_gap_ms = if first > last_end { (first - last_end) as f64 * gpu_to_ms } else { 0.0 };
         }
-        (*dec).perf_gpu_last_end = last;
+        if last != 0 {
+            (*dec).perf_gpu_last_end = last;
+        }
         rec.gpu_marks = p.mark_count;
         rec.gpu_valid = 1;
     }

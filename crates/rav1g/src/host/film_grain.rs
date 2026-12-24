@@ -24,18 +24,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::core::{alloc_constants, buffer, commands, perf_add, perf_gpu_mark, perf_ticks, pipeline};
 use super::grain_template::{CHROMA_OFFSET_INTS, GRAIN_HEIGHT, GRAIN_WIDTH, TEMPLATE_BYTES, Templates};
 use super::types::Av1Core;
-use crate::gpu::d3d12::{com_ref, wrapped_ref};
-use crate::gpu::{Device, PlaneViews};
+use crate::gpu::{Device, NativeDevice, PlaneViews, com_ref, wrapped_ref};
 use crate::sys::{
     AOM_CICP_MC_IDENTITY, AV1_COMMON, AV1_PERF_CPU_GRAIN_TEMPLATE, AV1_PERF_GPU_FILM_GRAIN, HwFrameBuffer,
 };
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
 pub(super) static SKIP_FILM_GRAIN: AtomicBool = AtomicBool::new(false);
 
 /// The bytes of a frame's grain buffer (`filmgrain_rand_offset` of a slot or output context) that come
 /// before its random offsets: the grain templates.
-pub(super) const GRAIN_BUFFER_TEMPLATE_BYTES: usize = TEMPLATE_BYTES;
+pub(super) const GRAIN_BUFFER_TEMPLATE_BYTES: usize = (TEMPLATE_BYTES + 255) & !255;
 
 /// `av1_set_skip_film_grain` (`dx/av1_perf.h`).
 #[unsafe(no_mangle)]
@@ -363,7 +361,7 @@ pub(crate) unsafe fn filmgrain_run(dec: *mut Av1Core, cm: &AV1_COMMON, enable_ch
         if let GrainTarget::SemiPlanarTexture(pair) = target {
             // The layout without a buffer to write: the constants, then the planes of the texture.
             let views = wrapped_ref::<_, PlaneViews>(&(*dec).plane_views).expect("a direct frame has its views");
-            let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device).expect("the decoder has its device");
+            let device = com_ref::<_, NativeDevice>(&(*dec).compute.device).expect("the decoder has its device");
             commands.bind_constants(3, constants.location);
             commands.bind_write_planes(4, Device::new(device), views, pair);
         } else {

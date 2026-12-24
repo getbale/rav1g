@@ -18,8 +18,6 @@
 
 use std::ffi::{c_int, c_void};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
-
 use super::blocks::{WaveColumn, WaveEdges, ensure_list_len};
 use super::completion::start_completion_thread;
 use super::create::to_mib;
@@ -39,8 +37,7 @@ use super::transform::{idct_front, idct_run};
 use super::types::{
     Av1Core, DeviceUpload, EntropyThreadCount, GpuBufferObject, GpuWorkItem, Run, TilePieces, av1_frame_thread_data,
 };
-use crate::gpu::d3d12::{com_ref, wrapped_ref};
-use crate::gpu::{CommandAllocator, CommandList, Event, Fence, Queue};
+use crate::gpu::{CommandAllocator, CommandList, Event, Fence, NativeDevice, NativeQueue, Queue, com_ref, wrapped_ref};
 use crate::sys;
 use crate::sys::{
     ALTREF_FRAME, AV1_COMMON, AV1Decoder, HwFrameBuffer, HwOutputImage, INVALID_IDX, LAST_FRAME, MB_MODE_INFO,
@@ -184,11 +181,15 @@ pub(crate) unsafe fn commit_command_buffer(dec: *mut Av1Core) {
         }
 
         let list = wrapped_ref::<_, CommandList>(&(*dec).compute.command_list).expect("the decoder has its list");
-        let queue = com_ref::<_, ID3D12CommandQueue>(&(*dec).compute.queue).expect("the decoder has its queue");
+        let queue = com_ref::<_, NativeQueue>(&(*dec).compute.queue).expect("the decoder has its queue");
         let cb = &mut (*td).command_buffer;
         let fence = wrapped_ref::<_, Fence>(&cb.fence).expect("a slot has its fence");
         list.close_quietly();
         cb.fence_value += 1;
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        if !cb.cb_alloc.is_null() && cb.cb_ptr > 0 {
+            super::core::buffer(cb.cb_alloc).mark_dirty_range(0, cb.cb_ptr as u64);
+        }
         let queue = Queue::new(queue);
         queue.execute(list);
         // The output fence first: when the slot's fence, which the completion thread waits for, has its
@@ -505,7 +506,7 @@ unsafe fn palette_buffer_for_frame(dec: *mut Av1Core, cm: &AV1_COMMON, td: &mut 
         }
         // A failure is logged by the allocator as "MEMORY FAILED buffer palette_buffer of slot n".
         let memory = &mut *(*dec).memory;
-        let device = com_ref::<_, ID3D12Device>(&(*dec).compute.device);
+        let device = com_ref::<_, NativeDevice>(&(*dec).compute.device);
         td.palette_buffer =
             memory.create_buffer(device, size as usize, DeviceUpload, c"palette_buffer", td.slot_index, false);
         if td.palette_buffer.is_null() {

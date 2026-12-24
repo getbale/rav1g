@@ -35,13 +35,44 @@
 //! its queue, buffers, layouts and pipelines, the command list with its allocators, fences and their
 //! events, timestamp queries, and readback.
 
+#[cfg(feature = "d3d12")]
 pub(crate) mod d3d12;
 
+#[cfg(feature = "d3d12")]
 pub use d3d12::{
     BufferLocation, BufferRef, CommandAllocator, CommandList, Commands, Device, Event, Fence, Layout, LayoutRef,
-    MAX_GROUPS, OwnedDevice, PipelineRef, PlaneViews, Queue, Readback, TextureRef, TimestampQueries, Upload,
-    create_hardware_device,
+    MAX_GROUPS, OwnedDevice, PipelineRef, PlaneViews, Queue, Readback, TextureRef, TimestampQueries, Upload, com_ref,
+    com_release, com_store, create_hardware_device, wrapped_ref,
 };
+
+#[cfg(feature = "d3d12")]
+pub type NativeDevice = windows::Win32::Graphics::Direct3D12::ID3D12Device;
+#[cfg(feature = "d3d12")]
+pub type NativeQueue = windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
+#[cfg(feature = "d3d12")]
+pub type NativePipeline = windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
+#[cfg(feature = "d3d12")]
+pub type NativeLayout = windows::Win32::Graphics::Direct3D12::ID3D12RootSignature;
+#[cfg(feature = "d3d12")]
+pub type NativeFence = windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+#[cfg(feature = "d3d12")]
+pub type NativeResource = windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+#[cfg(feature = "d3d12")]
+pub const E_POINTER_CODE: i32 = windows::Win32::Foundation::E_POINTER.0;
+
+#[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+pub(crate) mod wgpu;
+
+#[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+pub use wgpu::{
+    BufferLocation, BufferRef, CommandAllocator, CommandList, Commands, Device, Event, Fence, Layout, LayoutRef,
+    MAX_GROUPS, NativeDevice, NativeFence, NativeLayout, NativePipeline, NativeQueue, NativeResource, OwnedDevice,
+    PipelineRef, PlaneViews, Queue, Readback, TextureRef, TimestampQueries, Upload, com_ref, com_release, com_store,
+    create_hardware_device, wrapped_ref,
+};
+
+#[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+pub const E_POINTER_CODE: i32 = -2147467261i32; // E_POINTER (0x80004003)
 
 /// Who reads and writes a buffer. The numbers are the `MemoryType` of the C++ host.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,6 +208,7 @@ pub enum TextureState {
 }
 
 /// A plane of an image in a buffer, as the source of a copy into a texture.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct TextureSource {
     /// Where the plane starts in the buffer, in bytes.
@@ -195,6 +227,12 @@ pub struct TextureSource {
 pub struct Error {
     pub step: &'static str,
     pub code: i32,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed ({:#010x})", self.step, self.code)
+    }
 }
 
 /// One segment of the adapter's video memory.
