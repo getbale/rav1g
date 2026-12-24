@@ -3602,17 +3602,18 @@ more than that.)
 ### The block lists behind the entropy decoder (2026-11-21)
 
 The lists of a tile need its records, in order, and nothing the entropy decoder reads back. So with
-more than one parse thread they are counted a superblock row behind it, by a thread that has no task
+more than one parse thread they are counted some rows behind it, by a thread that has nothing to parse
 (`-parselistslegacy`, `av1_set_parse_lists_legacy`, for the previous way: the tile's thread counts them
 superblock by superblock). Sized for the console's CPU (no thread more than the four parse threads; on
 one-tile 4K with two frames in parse two of them often have nothing to do, and the frame behind a key
-frame waits for the key frame's whole parse for its CDFs).
+frame waits for the key frame's whole parse for its CDFs). Since 2026-12-23 they are handed over 256 luma
+rows at a time and not row by row: [The block lists in batches](#the-block-lists-in-batches-2026-12-23).
 
-- **Threads.** No new thread and no new task of the scheduler. A worker of rav1d that finds no task asks
-  the sink for work before it waits (`ParseSink::idle_work_pending`, `idle_work`), and takes one tile's
-  published rows at a time, so that it looks for tasks again behind them. The thread of a tile that has
-  parsed a row wakes a waiting worker when there is such work, under the lock the worker waits with;
-  the worker says first that it waits (`cond_signaled`), so no wake-up is lost.
+- **Threads.** No new thread and nothing new in the queue of the parser. A worker of rav1d that finds no
+  work there asks the sink for some before it waits (`ParseSink::idle_work_pending`, `idle_work`), and
+  takes one tile's published rows at a time, so that it looks into the queue again behind them. The thread
+  of a tile that has parsed a row wakes a waiting worker when there is such work, under the lock the
+  worker waits with; the worker says first that it waits (`Workers::free`), so no wake-up is lost.
 - **Per tile** (`rav1g_parse::sink::TileLists`): a claim (one thread counts a tile's lists at a time), a
   mark that it has rows nobody took up, how far the entropy decoder is (one 64-bit word: the piece of
   records and the records of it), and the list of the pieces of records, under a mutex the entropy
@@ -3637,14 +3638,14 @@ frame waits for the key frame's whole parse for its CDFs).
   `*const`), the records (the lists read finished rows and write their `index_base`; the entropy
   decoder writes the row in parse), and memory of the tile's own (block map, edges, index list, the
   block context), which only the lists touch.
-- **The entropy decoder** publishes a row at the end of its last superblock (a store and a swap). When
-  the row before is still unclaimed (no thread took it up a row long), it counts both itself, so the
-  lists lag a row at most and their records are still in the caches.
+- **The entropy decoder** publishes its rows at the end of the last superblock of a batch (a store and a
+  swap). When the batch before is still unclaimed (no thread took it up all that time), it counts both
+  itself, so the lists lag two batches at most and their records are still in the caches.
 - **The end of a tile.** `tile_end` only marks it. The thread of the tile's last row saves the frame's
-  CDFs (AV1 7.20), wakes a thread for what waited for them (the next frame's `InitCdf`), and then,
-  without the scheduler's lock, finishes the tile (`ParseSink::tile_finish`): it waits for the claim,
-  counts what is left and calls the host's `tile_end`. The frame's task count goes down behind it, so
-  `frame_end` and the GPU submission come after every tile's lists. A tile that failed or did not begin
+  CDFs (AV1 7.20), wakes a thread for what waited for them (the next frame's tiles), and then, without
+  the lock of the queue, finishes the tile (`ParseSink::tile_finish`): it waits for the claim, counts
+  what is left and calls the host's `tile_end`. The frame's count of unfinished tiles goes down behind it,
+  so `frame_end` and the GPU submission come after every tile's lists. A tile that failed or did not begin
   is finished too (nothing is counted); a frame that fails ends as before.
 - **One thread** (no workers): unchanged, the lists are counted on the thread superblock by superblock.
 
@@ -3678,7 +3679,8 @@ parse, `-listslegacy` against the default of the same build:
   threads that count their lists run next to the two entropy decoders on the same cores (SMT). Whether
   that holds on the console, where the system places the threads, is for the A/B to say.
 - The lists take more CPU time in all (j4k40 2.5 → 2.9 ms a frame of all threads): their records come
-  from another core's cache. With one worker nothing changes (d2: 18.71 and 18.69 ms a frame).
+  from another core's cache. (Not so on the console, measured on 2026-12-23: they cost as much on the
+  tile's own thread or 10 to 20 % more.) With one worker nothing changes (d2: 18.71 and 18.69 ms a frame).
 - Checked: `rav1g-parse-check` holds the default (4 threads, 1 and 2 frames in parse) against the
   reference with one thread, whose lists are counted superblock by superblock: equal on the 244 public
   streams and on five local 4K and 1080p clips.
@@ -3970,3 +3972,46 @@ No frame was late with either, and the checksums of the 17 streams of the consol
   for those of one tile of it, with a frame that does not wait for its CDFs, a frame that is sent without waking
   a thread, a flush that does not wait for the threads, and a parser that is closed without the end of its
   threads; and it hung with upstream's scheduler until `575af25` was in it.
+
+### The block lists in batches (2026-12-23)
+
+The lists of a tile, which a thread with nothing to parse counts [behind the entropy
+decoder](#the-block-lists-behind-the-entropy-decoder-2026-11-21), are handed over every 256 luma rows
+(`LIST_BATCH` of `rav1g_parse::sink`) and not every superblock row.
+
+A hand-over wakes a thread, and that costs 10 to 13 us of processor time on the console, as much as the lists of
+a row of 64 themselves in a 4K frame with few bits (0.35 ms a frame of the 4K50 8-bit stream, 34 rows; 1.7 ms of
+the one with 40 Mbit/s, 50 us a row). The batches are counted from the end of the tile, whose thread counts the
+last one itself, behind the CDFs it saves: the thread that took up the one before has had the time of a whole
+batch for it. A batch that nobody took up by the next is counted with it by the tile's thread, so the lists lag
+two batches at most. That is what the size is for: the records of two batches of the 40 Mbit/s stream are 270 KB
+and fit the second level cache of a core of the console (512 KB).
+
+**Result.** The first 150 frames of the 40 Mbit/s stream on a laptop, as fast as they go: how often a thread slept.
+
+| Threads / frames in parse | Upstream's scheduler | The queue, a hand-over a row | In batches |
+| --- | --- | --- | --- |
+| 4 / 4 | 4,143 | 2,078 to 2,383 | 822 to 894 |
+| 4 / 2 | 11,002 | 4,887 to 4,956 | 1,802 to 1,823 |
+| 4 / 1 | 11,394 | 5,135 to 5,200 | 1,591 to 1,660 |
+
+On the console, as in the section before (two launches with the batches), ms a decoded frame:
+
+| Stream | Worker threads: a hand-over a row | in batches | The decoder: a hand-over a row | in batches | with upstream's scheduler |
+| --- | --- | --- | --- | --- | --- |
+| 4K60 10-bit, 40 Mbit/s | 20.6 | 20.3, 20.5 | 23.9 | 23.7, 24.0 | 25.2 |
+| 4K50 10-bit, 46 Mbit/s | 20.8 | 20.4, 20.1 | 24.1 | 23.9, 23.5 | 25.9 |
+| 4K50 8-bit | 5.9 | 5.6, 5.6 | 8.2 | 7.9, 7.9 | 9.6 |
+| a 4K film, 24 frames a second, 8 tiles | 21.3 | 21.0, 20.9 | 24.8 | 24.5, 24.3 | 25.1 |
+| another one, 1 tile | 10.5 | 9.9, 10.0 | 13.2 | 12.6, 12.7 | 14.3 |
+| 4K25 10-bit, 8 tiles | 14.8 | 14.4, 14.5 | 17.6 | 16.9, 17.0 | 17.9 |
+
+No frame was late, and the checksums of the 17 streams are right.
+
+**Tried and not kept.** The lists on the tile's own thread, superblock by superblock, which needs no hand-over at
+all: 0.2 to 0.5 ms more processor time a frame on the console, not less, and the parse of a frame took 0.3 to
+2.2 ms longer, which the frames that load its CDFs wait for.
+
+**Checks.** Two unit tests of the sink: at which rows a tile hands its lists over, for superblocks of 64 and 128
+and tiles that are cut, and that a batch nobody takes up is counted with the next. The lists of the 255 streams of
+the conformance set are the same.
