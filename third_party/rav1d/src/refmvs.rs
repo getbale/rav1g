@@ -469,11 +469,6 @@ fn add_spatial_candidate(
     have_newmv_match: &mut i32,
     have_refmv_match: &mut i32,
 ) {
-    if b.mv.mv[0].is_invalid() {
-        // intra block, no intrabc
-        return;
-    }
-
     let mf_odd = b.mf & 1 != 0;
     if r#ref.r#ref[1] == -1 {
         for n in 0..2 {
@@ -483,6 +478,11 @@ fn add_spatial_candidate(
                 } else {
                     b.mv.mv[n]
                 };
+                // rav1g: dav1d 705f3cc. An intra block has the references (0, -1), which only the search for intra
+                // block copy asks for: there it is told apart by its vector, elsewhere its references differ.
+                if cand_mv.is_invalid() {
+                    return;
+                }
 
                 *have_refmv_match = 1;
                 *have_newmv_match |= b.mf as i32 >> 1;
