@@ -34,7 +34,7 @@
 //!
 //! `-threads`, `-frames` and `-parseopt` are those of the run that is checked; the reference always has
 //! one thread, one frame in parse and the sink-written grid. `-listslegacy` counts the block lists of a
-//! tile on its thread superblock by superblock, not a superblock row behind it on threads without a task
+//! tile on its thread superblock by superblock, not some rows behind it on threads with nothing to parse
 //! (what the decoder's retired -parselistslegacy did, and what it does with one parse thread; the
 //! reference, with one thread, counts them on its thread).
 //! `-intralistslegacy` gives the run that is checked or timed the loops of `av1_mi_push_block` for the intra

@@ -275,9 +275,9 @@ pub struct Legacy {
     /// `intra_block_edges` (`av1_frame_thread_data::intra_push_loops`), as the decoder's intra step timing
     /// takes them.
     pub intra_lists: bool,
-    /// The block lists of a tile counted on its thread superblock by superblock, not a superblock row
-    /// behind it by threads without a task (`SinkOptions::pipe_lists` off; the decoder's
-    /// retired -parselistslegacy).
+    /// The block lists of a tile counted on its thread superblock by superblock, not some rows behind it by
+    /// threads with nothing to parse (`SinkOptions::pipe_lists` off; the decoder's retired
+    /// -parselistslegacy).
     pub lists: bool,
 }
 
