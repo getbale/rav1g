@@ -44,7 +44,7 @@ use crate::parse::{
     ParseSlot, ParseSuperblock, ParseTile,
 };
 use crate::parse_tasks::{
-    parse_tiles, send_frame, EntropyReferences, CDFS_FAILED, CDFS_SAVED, FRAME_ERROR,
+    parse_tiles, send_frame, EntropyReferences, CDFS_FAILED, CDFS_SAVED, FRAME_ERROR, FRAME_PARSED,
 };
 use crate::internal::{
     Bxy, Rav1dContext, Rav1dFrameContext, Rav1dFrameContextBdFn, Rav1dFrameData, Rav1dState,
@@ -3910,9 +3910,18 @@ pub(crate) fn rav1d_decode_frame_exit(
                 && rf.progress.as_ref().unwrap().load(Ordering::SeqCst) == FRAME_ERROR
         }) {
             retval = Err(Rav1dError::InvalidArgument);
-            let progress = f.sr_cur.progress.as_ref().unwrap();
-            progress.store(FRAME_ERROR, Ordering::SeqCst);
         }
+    }
+    // rav1g: how the frame has ended, for those that refer to it.
+    if let Some(progress) = &f.sr_cur.progress {
+        progress.store(
+            if retval.is_ok() {
+                FRAME_PARSED
+            } else {
+                FRAME_ERROR
+            },
+            Ordering::SeqCst,
+        );
     }
 
     let _ = mem::take(&mut f.refp);
