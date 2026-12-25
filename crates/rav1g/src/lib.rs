@@ -88,8 +88,8 @@ pub use rav1g_sys as sys;
 #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
 #[doc(hidden)]
 pub use gpu::wgpu::{
-    WgpuStats, wgpu_adapter_summary, wgpu_set_lazy_pipelines, wgpu_set_pipeline_cache_path, wgpu_stats_reset,
-    wgpu_stats_snapshot,
+    WgpuStats, wgpu_adapter_summary, wgpu_set_lazy_pipelines, wgpu_set_pipeline_cache_path, wgpu_set_timestamps,
+    wgpu_stats_reset, wgpu_stats_snapshot,
 };
 
 #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]

@@ -269,6 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut inter_detail = false;
     let mut gpu_only = false;
     let mut lazy_pipelines = false;
+    let mut no_timestamps = false;
     let mut pipeline_cache: Option<std::path::PathBuf> = None;
     let mut threads: u32 = 1;
     let mut frames_in_parse: u32 = 1;
@@ -285,6 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--gpu-only" => gpu_only = true,
             "--lazy-pipelines" => lazy_pipelines = true,
+            "--no-timestamps" => no_timestamps = true,
             "--pipeline-cache" => {
                 pipeline_cache = Some(std::path::PathBuf::from(
                     args.next().ok_or("--pipeline-cache requires a path")?,
@@ -338,6 +340,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     rav1g::wgpu_set_lazy_pipelines(lazy_pipelines);
+    if no_timestamps {
+        rav1g::wgpu_set_timestamps(false);
+    }
     if let Some(cache_path) = &pipeline_cache {
         rav1g::wgpu_set_pipeline_cache_path(Some(cache_path.clone()));
     }
@@ -433,17 +438,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let upload_ms = stats.upload_ns as f64 / 1e6 / n;
         let encode_ms = stats.encode_ns.saturating_sub(stats.pipeline_compile_ns) as f64 / 1e6 / n;
+        let enc_inline_ms = stats.encode_inline_ns as f64 / 1e6 / n;
+        let enc_prep_ms = stats.encode_prep_ns as f64 / 1e6 / n;
+        let enc_pass_ms = stats.encode_pass_ns.saturating_sub(stats.pipeline_compile_ns) as f64 / 1e6 / n;
+        let enc_finish_ms = stats.encode_finish_ns as f64 / 1e6 / n;
+        let enc_submit_ms = stats.encode_submit_ns as f64 / 1e6 / n;
         let poll_ms = stats.poll_ns as f64 / 1e6 / n;
         let readback_ms = stats.readback_ns as f64 / 1e6 / n;
         let upload_mb = stats.upload_bytes as f64 / (1024.0 * 1024.0) / n;
         let readback_mb = stats.readback_bytes as f64 / (1024.0 * 1024.0) / n;
         println!(
-            "wgpu/sub: upload={:.2} ms ({:.2} MiB, {:.1} calls) encode={:.2} ms (bg_new={}) poll={:.2} ms \
+            "wgpu/sub: upload={:.2} ms ({:.2} MiB, {:.1} calls) encode={:.2} ms [inline={:.2} prep={:.2} pass={:.2} finish={:.2} submit={:.2}] (bg_new={}) poll={:.2} ms \
              readback={:.2} ms ({:.2} MiB) passes={:.1} dispatches={:.1}",
             upload_ms,
             upload_mb,
             stats.upload_calls as f64 / n,
             encode_ms,
+            enc_inline_ms,
+            enc_prep_ms,
+            enc_pass_ms,
+            enc_finish_ms,
+            enc_submit_ms,
             stats.bind_groups_created,
             poll_ms,
             readback_ms,

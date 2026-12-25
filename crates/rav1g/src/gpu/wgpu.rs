@@ -193,6 +193,11 @@ pub struct WgpuStats {
     pub upload_calls: u64,
     pub upload_ns: u64,
     pub encode_ns: u64,
+    pub encode_inline_ns: u64,
+    pub encode_prep_ns: u64,
+    pub encode_pass_ns: u64,
+    pub encode_finish_ns: u64,
+    pub encode_submit_ns: u64,
     pub poll_ns: u64,
     pub readback_ns: u64,
     pub readback_bytes: u64,
@@ -207,6 +212,11 @@ static STAT_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAT_UPLOAD_CALLS: AtomicU64 = AtomicU64::new(0);
 static STAT_UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 static STAT_ENCODE_NS: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCODE_INLINE_NS: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCODE_PREP_NS: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCODE_PASS_NS: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCODE_FINISH_NS: AtomicU64 = AtomicU64::new(0);
+static STAT_ENCODE_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
 static STAT_POLL_NS: AtomicU64 = AtomicU64::new(0);
 static STAT_READBACK_NS: AtomicU64 = AtomicU64::new(0);
 static STAT_READBACK_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -217,11 +227,16 @@ static STAT_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static STAT_PASSES: AtomicU64 = AtomicU64::new(0);
 static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 static LAZY_PIPELINES: AtomicBool = AtomicBool::new(false);
+static ENABLE_TIMESTAMPS: AtomicBool = AtomicBool::new(true);
 static PIPELINE_CACHE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ADAPTER_SUMMARY: OnceLock<String> = OnceLock::new();
 
 pub fn wgpu_set_lazy_pipelines(lazy: bool) {
     LAZY_PIPELINES.store(lazy, Ordering::Relaxed);
+}
+
+pub fn wgpu_set_timestamps(enable: bool) {
+    ENABLE_TIMESTAMPS.store(enable, Ordering::Relaxed);
 }
 
 pub fn wgpu_set_pipeline_cache_path(path: Option<PathBuf>) {
@@ -252,6 +267,11 @@ pub fn wgpu_stats_snapshot() -> WgpuStats {
         upload_calls: STAT_UPLOAD_CALLS.load(Ordering::Relaxed),
         upload_ns: STAT_UPLOAD_NS.load(Ordering::Relaxed),
         encode_ns: STAT_ENCODE_NS.load(Ordering::Relaxed),
+        encode_inline_ns: STAT_ENCODE_INLINE_NS.load(Ordering::Relaxed),
+        encode_prep_ns: STAT_ENCODE_PREP_NS.load(Ordering::Relaxed),
+        encode_pass_ns: STAT_ENCODE_PASS_NS.load(Ordering::Relaxed),
+        encode_finish_ns: STAT_ENCODE_FINISH_NS.load(Ordering::Relaxed),
+        encode_submit_ns: STAT_ENCODE_SUBMIT_NS.load(Ordering::Relaxed),
         poll_ns: STAT_POLL_NS.load(Ordering::Relaxed),
         readback_ns: STAT_READBACK_NS.load(Ordering::Relaxed),
         readback_bytes: STAT_READBACK_BYTES.load(Ordering::Relaxed),
@@ -268,6 +288,11 @@ pub fn wgpu_stats_reset() {
     STAT_UPLOAD_CALLS.store(0, Ordering::Relaxed);
     STAT_UPLOAD_NS.store(0, Ordering::Relaxed);
     STAT_ENCODE_NS.store(0, Ordering::Relaxed);
+    STAT_ENCODE_INLINE_NS.store(0, Ordering::Relaxed);
+    STAT_ENCODE_PREP_NS.store(0, Ordering::Relaxed);
+    STAT_ENCODE_PASS_NS.store(0, Ordering::Relaxed);
+    STAT_ENCODE_FINISH_NS.store(0, Ordering::Relaxed);
+    STAT_ENCODE_SUBMIT_NS.store(0, Ordering::Relaxed);
     STAT_POLL_NS.store(0, Ordering::Relaxed);
     STAT_READBACK_NS.store(0, Ordering::Relaxed);
     STAT_READBACK_BYTES.store(0, Ordering::Relaxed);
@@ -301,12 +326,32 @@ pub struct WgpuQueue {
 
 const MAX_BG_BINDINGS: usize = 16;
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 struct BindGroupKey {
     layout_id: u64,
     inline_gen: u64,
     len: u8,
     bindings: [(u32, u64, u64, u64); MAX_BG_BINDINGS],
+}
+
+impl PartialEq for BindGroupKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.layout_id == other.layout_id
+            && self.inline_gen == other.inline_gen
+            && self.len == other.len
+            && self.bindings[..self.len as usize] == other.bindings[..other.len as usize]
+    }
+}
+
+impl std::hash::Hash for BindGroupKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.layout_id.hash(state);
+        self.inline_gen.hash(state);
+        self.len.hash(state);
+        self.bindings[..self.len as usize].hash(state);
+    }
 }
 
 #[derive(Default)]
@@ -427,7 +472,6 @@ enum RecordedCmd {
     BindConstants { slot: u32, buffer: NativeBuffer, offset: u64 },
     SetInlineConstants { offset: u32, len: u8, words: [u32; 16] },
     Dispatch { x: u32, y: u32, z: u32 },
-    WriteBarrier(u64),
     CopyBuffer { dst: NativeBuffer, dst_offset: u64, src: NativeBuffer, src_offset: u64, size: u64 },
     WriteTimestamp { queries: TimestampQueries, index: u32 },
     ResolveTimestamps { queries: TimestampQueries, count: u32, readback: NativeBuffer },
@@ -828,42 +872,67 @@ impl<'a> Queue<'a> {
         } else {
             (None, 0)
         };
+        STAT_ENCODE_INLINE_NS.fetch_add(t_encode.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let t_prep_start = Instant::now();
+        let mut pass_ns: u64 = 0;
 
         // 3. Encode commands into a wgpu::CommandEncoder.
-        struct PendingDispatch {
-            pipeline: NativePipeline,
-            bind_group: wgpu::BindGroup,
-            inline_offset: Option<u32>,
-            x: u32,
-            y: u32,
-            z: u32,
+        // WebGPU / wgpu synchronizes storage buffer accesses per-dispatch inside a single
+        // ComputePass (every dispatch has its own usage scope and emits barriers before it),
+        // so WriteBarrier does not need to end and restart the ComputePass. Keeping all
+        // dispatches in one pass avoids closing/reopening a Vulkan VkCommandBuffer per barrier.
+        enum PendingOp {
+            Dispatch {
+                pipeline: NativePipeline,
+                bind_group: wgpu::BindGroup,
+                inline_offset: Option<u32>,
+                x: u32,
+                y: u32,
+                z: u32,
+            },
+            WriteTimestamp {
+                queries: TimestampQueries,
+                index: u32,
+            },
         }
-        let flush_pass = |encoder: &mut wgpu::CommandEncoder, dispatches: &mut Vec<PendingDispatch>| {
-            if dispatches.is_empty() {
+        let mut flush_pass = |encoder: &mut wgpu::CommandEncoder, ops: &mut Vec<PendingOp>| {
+            if ops.is_empty() {
                 return;
             }
+            let t_pass = Instant::now();
             STAT_PASSES.fetch_add(1, Ordering::Relaxed);
-            STAT_DISPATCHES.fetch_add(dispatches.len() as u64, Ordering::Relaxed);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: None,
                 timestamp_writes: None,
             });
             let mut last_pipeline: usize = 0;
-            for d in dispatches.drain(..) {
-                if let Some(compute_pipeline) = d.pipeline.get_or_compile() {
-                    let p_ptr = std::ptr::from_ref(compute_pipeline) as usize;
-                    if p_ptr != last_pipeline {
-                        pass.set_pipeline(compute_pipeline);
-                        last_pipeline = p_ptr;
+            let mut dispatch_count: u64 = 0;
+            for op in ops.drain(..) {
+                match op {
+                    PendingOp::Dispatch { pipeline, bind_group, inline_offset, x, y, z } => {
+                        dispatch_count += 1;
+                        if let Some(compute_pipeline) = pipeline.get_or_compile() {
+                            let p_ptr = std::ptr::from_ref(compute_pipeline) as usize;
+                            if p_ptr != last_pipeline {
+                                pass.set_pipeline(compute_pipeline);
+                                last_pipeline = p_ptr;
+                            }
+                            if let Some(off) = inline_offset {
+                                pass.set_bind_group(0, &bind_group, &[off]);
+                            } else {
+                                pass.set_bind_group(0, &bind_group, &[]);
+                            }
+                            pass.dispatch_workgroups(x, y, z);
+                        }
                     }
-                    if let Some(off) = d.inline_offset {
-                        pass.set_bind_group(0, &d.bind_group, &[off]);
-                    } else {
-                        pass.set_bind_group(0, &d.bind_group, &[]);
+                    PendingOp::WriteTimestamp { queries, index } => {
+                        pass.write_timestamp(&queries.query_set, index);
                     }
-                    pass.dispatch_workgroups(d.x, d.y, d.z);
                 }
             }
+            STAT_DISPATCHES.fetch_add(dispatch_count, Ordering::Relaxed);
+            drop(pass);
+            pass_ns += t_pass.elapsed().as_nanos() as u64;
         };
 
         let mut encoder = list.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -874,10 +943,10 @@ impl<'a> Queue<'a> {
         let mut active_pipeline: Option<NativePipeline> = None;
         let mut dispatch_idx = 0usize;
         let mut readbacks: Vec<NativeBuffer> = Vec::new();
-        let mut pending_dispatches: Vec<PendingDispatch> = Vec::new();
-        let mut pending_barriers: Vec<u64> = Vec::with_capacity(8);
+        let mut pending_ops: Vec<PendingOp> = Vec::with_capacity(128);
         let mut last_bg: Option<(BindGroupKey, wgpu::BindGroup)> = None;
         let max_ubo = list.limits.max_uniform_buffer_binding_size as u64;
+        let ts_in_passes = list.device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
 
         for cmd in cmds {
             match cmd {
@@ -926,14 +995,10 @@ impl<'a> Queue<'a> {
                         continue;
                     }
 
-                    let mut need_flush = false;
                     let mut key_bindings = [(0u32, 0u64, 0u64, 0u64); MAX_BG_BINDINGS];
                     let mut key_len = 0usize;
                     for i in 0..layout.desc.read_buffers {
                         if let Some((buf, off)) = &read_slots[i as usize] {
-                            if pending_barriers.contains(&buf.id) {
-                                need_flush = true;
-                            }
                             if key_len < MAX_BG_BINDINGS {
                                 key_bindings[key_len] = (i, buf.id, *off, 0);
                                 key_len += 1;
@@ -942,9 +1007,6 @@ impl<'a> Queue<'a> {
                     }
                     for i in 0..layout.desc.write_buffers {
                         if let Some((buf, off)) = &write_slots[i as usize] {
-                            if pending_barriers.contains(&buf.id) {
-                                need_flush = true;
-                            }
                             if key_len < MAX_BG_BINDINGS {
                                 key_bindings[key_len] = (32 + i, buf.id, *off, 0);
                                 key_len += 1;
@@ -953,19 +1015,12 @@ impl<'a> Queue<'a> {
                     }
                     for i in 0..layout.desc.constant_blocks {
                         if let Some((buf, off)) = &const_slots[i as usize] {
-                            if pending_barriers.contains(&buf.id) {
-                                need_flush = true;
-                            }
                             let avail = buf.size.saturating_sub(*off).min(max_ubo).max(16);
                             if key_len < MAX_BG_BINDINGS {
                                 key_bindings[key_len] = (64 + i, buf.id, *off, avail);
                                 key_len += 1;
                             }
                         }
-                    }
-                    if need_flush {
-                        flush_pass(&mut encoder, &mut pending_dispatches);
-                        pending_barriers.clear();
                     }
                     let has_inline = layout.desc.inline_constants > 0 && inline_buf.is_some() && inline_off.is_some();
                     let bg_key = BindGroupKey {
@@ -1042,7 +1097,7 @@ impl<'a> Queue<'a> {
                             });
                             STAT_BIND_GROUPS_CREATED.fetch_add(1, Ordering::Relaxed);
                             let mut state = self.inner.state.lock().unwrap();
-                            if state.bind_groups.len() >= 512 {
+                            if state.bind_groups.len() >= 4096 {
                                 state.bind_groups.clear();
                             }
                             state.bind_groups.insert(bg_key, bg.clone());
@@ -1052,7 +1107,7 @@ impl<'a> Queue<'a> {
                         bg
                     };
 
-                    pending_dispatches.push(PendingDispatch {
+                    pending_ops.push(PendingOp::Dispatch {
                         pipeline: pipeline.clone(),
                         bind_group,
                         inline_offset: if has_inline { inline_off.map(|o| o as u32) } else { None },
@@ -1061,14 +1116,8 @@ impl<'a> Queue<'a> {
                         z,
                     });
                 }
-                RecordedCmd::WriteBarrier(buf_id) => {
-                    if !pending_dispatches.is_empty() && !pending_barriers.contains(&buf_id) {
-                        pending_barriers.push(buf_id);
-                    }
-                }
                 RecordedCmd::CopyBuffer { dst, dst_offset, src, src_offset, size } => {
-                    flush_pass(&mut encoder, &mut pending_dispatches);
-                    pending_barriers.clear();
+                    flush_pass(&mut encoder, &mut pending_ops);
                     if size > 0 {
                         encoder.copy_buffer_to_buffer(&src.buffer, src_offset, &dst.buffer, dst_offset, size);
                     }
@@ -1077,8 +1126,6 @@ impl<'a> Queue<'a> {
                     }
                 }
                 RecordedCmd::WriteTimestamp { queries, index } => {
-                    flush_pass(&mut encoder, &mut pending_dispatches);
-                    pending_barriers.clear();
                     // Prime a newly created QuerySet once in a prior submission so drivers that
                     // lazily initialize VkQueryPool memory (e.g. Mali Vulkan on short output-only
                     // command buffers) never resolve stale bytes on the first use.
@@ -1092,12 +1139,16 @@ impl<'a> Queue<'a> {
                         self.inner.queue.submit(std::iter::once(prime.finish()));
                     }
                     if index < queries.count {
-                        encoder.write_timestamp(&queries.query_set, index);
+                        if ts_in_passes && !pending_ops.is_empty() {
+                            pending_ops.push(PendingOp::WriteTimestamp { queries, index });
+                        } else {
+                            flush_pass(&mut encoder, &mut pending_ops);
+                            encoder.write_timestamp(&queries.query_set, index);
+                        }
                     }
                 }
                 RecordedCmd::ResolveTimestamps { queries, count, readback } => {
-                    flush_pass(&mut encoder, &mut pending_dispatches);
-                    pending_barriers.clear();
+                    flush_pass(&mut encoder, &mut pending_ops);
                     let n = count.min(queries.count);
                     if n > 0 {
                         encoder.resolve_query_set(&queries.query_set, 0..n, &queries.resolve_buf, 0);
@@ -1107,9 +1158,18 @@ impl<'a> Queue<'a> {
                 }
             }
         }
-        flush_pass(&mut encoder, &mut pending_dispatches);
+        flush_pass(&mut encoder, &mut pending_ops);
+        let prep_total_ns = t_prep_start.elapsed().as_nanos() as u64;
+        STAT_ENCODE_PASS_NS.fetch_add(pass_ns, Ordering::Relaxed);
+        STAT_ENCODE_PREP_NS.fetch_add(prep_total_ns.saturating_sub(pass_ns), Ordering::Relaxed);
 
-        let sub = self.inner.queue.submit(std::iter::once(encoder.finish()));
+        let t_finish = Instant::now();
+        let cmd_buf = encoder.finish();
+        STAT_ENCODE_FINISH_NS.fetch_add(t_finish.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+        let t_submit = Instant::now();
+        let sub = self.inner.queue.submit(std::iter::once(cmd_buf));
+        STAT_ENCODE_SUBMIT_NS.fetch_add(t_submit.elapsed().as_nanos() as u64, Ordering::Relaxed);
         STAT_ENCODE_NS.fetch_add(t_encode.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut state = self.inner.state.lock().unwrap();
         state.last_submission = sub;
@@ -1357,20 +1417,13 @@ impl<'a> Commands<'a> {
     }
 
     #[inline]
-    pub fn write_barrier(&self, buffer: BufferRef<'_>) {
-        self.push(RecordedCmd::WriteBarrier(buffer.inner.id));
-    }
+    pub fn write_barrier(&self, _buffer: BufferRef<'_>) {}
 
     #[inline]
-    pub fn write_barrier2(&self, first: BufferRef<'_>, second: BufferRef<'_>) {
-        self.push(RecordedCmd::WriteBarrier(first.inner.id));
-        self.push(RecordedCmd::WriteBarrier(second.inner.id));
-    }
+    pub fn write_barrier2(&self, _first: BufferRef<'_>, _second: BufferRef<'_>) {}
 
     #[inline]
-    pub fn transition(&self, buffer: BufferRef<'_>, _before: BufferState, _after: BufferState) {
-        self.push(RecordedCmd::WriteBarrier(buffer.inner.id));
-    }
+    pub fn transition(&self, _buffer: BufferRef<'_>, _before: BufferState, _after: BufferState) {}
 
     #[inline]
     pub fn copy_buffer(&self, dst: BufferRef<'_>, dst_offset: u64, src: BufferRef<'_>, src_offset: u64, size: u64) {
@@ -1654,11 +1707,14 @@ pub fn create_hardware_device_and_queue() -> Result<(NativeDevice, NativeQueue),
     let info = adapter.get_info();
     let supported = adapter.features();
     let want_ts = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-    let timestamps_enabled = supported.contains(want_ts);
+    let timestamps_enabled = ENABLE_TIMESTAMPS.load(Ordering::Relaxed) && supported.contains(want_ts);
     let pipeline_cache_enabled = supported.contains(wgpu::Features::PIPELINE_CACHE);
     let mut required_features = supported & wgpu::Features::SUBGROUP;
     if timestamps_enabled {
         required_features |= want_ts;
+        if supported.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        }
     }
     if pipeline_cache_enabled {
         required_features |= wgpu::Features::PIPELINE_CACHE;
