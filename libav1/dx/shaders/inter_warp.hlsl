@@ -24,7 +24,9 @@
 #define FilterSize 32
 #define BlockSize 48
 
-groupshared int4 mem[11 * 64];
+groupshared uint2 mem[11 * 64];
+
+uint2 pack_warp4(int4 v) { return uint2((uint)v.x | ((uint)v.y << 16), (uint)v.z | ((uint)v.w << 16)); }
 
 [numthreads(64, 1, 1)] void main(uint3 thread
                                  : SV_DispatchThreadID) {
@@ -97,28 +99,28 @@ groupshared int4 mem[11 * 64];
   const int4 rows_c = ref_offset + ref_stride * i24(clamp(iy4 + int4(7, 8, 9, 10), 0, dims.y));
 
   int local_ofs = (thread.x & 63) * 11;
-  mem[local_ofs + 0] = filter_line_warp(dst_frame, rows_a.x, warp_filter,
-                                        sx4 + info2.y * 0, info2.x);
-  mem[local_ofs + 1] = filter_line_warp(dst_frame, rows_a.y, warp_filter,
-                                        sx4 + info2.y * 1, info2.x);
-  mem[local_ofs + 2] = filter_line_warp(dst_frame, rows_a.z, warp_filter,
-                                        sx4 + info2.y * 2, info2.x);
-  mem[local_ofs + 3] = filter_line_warp(dst_frame, rows_a.w, warp_filter,
-                                        sx4 + info2.y * 3, info2.x);
-  mem[local_ofs + 4] = filter_line_warp(dst_frame, rows_b.x, warp_filter,
-                                        sx4 + info2.y * 4, info2.x);
-  mem[local_ofs + 5] = filter_line_warp(dst_frame, rows_b.y, warp_filter,
-                                        sx4 + info2.y * 5, info2.x);
-  mem[local_ofs + 6] = filter_line_warp(dst_frame, rows_b.z, warp_filter,
-                                        sx4 + info2.y * 6, info2.x);
-  mem[local_ofs + 7] = filter_line_warp(dst_frame, rows_c.x, warp_filter,
-                                        sx4 + info2.y * 7, info2.x);
-  mem[local_ofs + 8] = filter_line_warp(dst_frame, rows_c.y, warp_filter,
-                                        sx4 + info2.y * 8, info2.x);
-  mem[local_ofs + 9] = filter_line_warp(dst_frame, rows_c.z, warp_filter,
-                                        sx4 + info2.y * 9, info2.x);
-  mem[local_ofs + 10] = filter_line_warp(dst_frame, rows_c.w, warp_filter,
-                                         sx4 + info2.y * 10, info2.x);
+  mem[local_ofs + 0] = pack_warp4(filter_line_warp(dst_frame, rows_a.x, warp_filter,
+                                                   sx4 + info2.y * 0, info2.x));
+  mem[local_ofs + 1] = pack_warp4(filter_line_warp(dst_frame, rows_a.y, warp_filter,
+                                                   sx4 + info2.y * 1, info2.x));
+  mem[local_ofs + 2] = pack_warp4(filter_line_warp(dst_frame, rows_a.z, warp_filter,
+                                                   sx4 + info2.y * 2, info2.x));
+  mem[local_ofs + 3] = pack_warp4(filter_line_warp(dst_frame, rows_a.w, warp_filter,
+                                                   sx4 + info2.y * 3, info2.x));
+  mem[local_ofs + 4] = pack_warp4(filter_line_warp(dst_frame, rows_b.x, warp_filter,
+                                                   sx4 + info2.y * 4, info2.x));
+  mem[local_ofs + 5] = pack_warp4(filter_line_warp(dst_frame, rows_b.y, warp_filter,
+                                                   sx4 + info2.y * 5, info2.x));
+  mem[local_ofs + 6] = pack_warp4(filter_line_warp(dst_frame, rows_b.z, warp_filter,
+                                                   sx4 + info2.y * 6, info2.x));
+  mem[local_ofs + 7] = pack_warp4(filter_line_warp(dst_frame, rows_c.x, warp_filter,
+                                                   sx4 + info2.y * 7, info2.x));
+  mem[local_ofs + 8] = pack_warp4(filter_line_warp(dst_frame, rows_c.y, warp_filter,
+                                                   sx4 + info2.y * 8, info2.x));
+  mem[local_ofs + 9] = pack_warp4(filter_line_warp(dst_frame, rows_c.z, warp_filter,
+                                                   sx4 + info2.y * 9, info2.x));
+  mem[local_ofs + 10] = pack_warp4(filter_line_warp(dst_frame, rows_c.w, warp_filter,
+                                                    sx4 + info2.y * 10, info2.x));
 
   const int output_stride = cb_planes[plane].x;
   const int output_offset = cb_planes[plane].y + x + y * output_stride;
@@ -134,34 +136,50 @@ groupshared int4 mem[11 * 64];
     filter_addr = FilterSize * (((sy + 0 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
     filter0 = i24((int4)warp_filter.Load4(filter_addr));
     filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
-    output.x = i24(mem[local_ofs + l + 0].x) * filter0.x + i24(mem[local_ofs + l + 1].x) * filter0.y +
-               i24(mem[local_ofs + l + 2].x) * filter0.z + i24(mem[local_ofs + l + 3].x) * filter0.w +
-               i24(mem[local_ofs + l + 4].x) * filter1.x + i24(mem[local_ofs + l + 5].x) * filter1.y +
-               i24(mem[local_ofs + l + 6].x) * filter1.z + i24(mem[local_ofs + l + 7].x) * filter1.w;
+    output.x = i24((int)((mem[local_ofs + l + 0].x << 16) >> 16)) * filter0.x +
+               i24((int)((mem[local_ofs + l + 1].x << 16) >> 16)) * filter0.y +
+               i24((int)((mem[local_ofs + l + 2].x << 16) >> 16)) * filter0.z +
+               i24((int)((mem[local_ofs + l + 3].x << 16) >> 16)) * filter0.w +
+               i24((int)((mem[local_ofs + l + 4].x << 16) >> 16)) * filter1.x +
+               i24((int)((mem[local_ofs + l + 5].x << 16) >> 16)) * filter1.y +
+               i24((int)((mem[local_ofs + l + 6].x << 16) >> 16)) * filter1.z +
+               i24((int)((mem[local_ofs + l + 7].x << 16) >> 16)) * filter1.w;
 
     filter_addr = FilterSize * (((sy + 1 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
     filter0 = i24((int4)warp_filter.Load4(filter_addr));
     filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
-    output.y = i24(mem[local_ofs + l + 0].y) * filter0.x + i24(mem[local_ofs + l + 1].y) * filter0.y +
-               i24(mem[local_ofs + l + 2].y) * filter0.z + i24(mem[local_ofs + l + 3].y) * filter0.w +
-               i24(mem[local_ofs + l + 4].y) * filter1.x + i24(mem[local_ofs + l + 5].y) * filter1.y +
-               i24(mem[local_ofs + l + 6].y) * filter1.z + i24(mem[local_ofs + l + 7].y) * filter1.w;
+    output.y = i24((int)(mem[local_ofs + l + 0].x >> 16)) * filter0.x +
+               i24((int)(mem[local_ofs + l + 1].x >> 16)) * filter0.y +
+               i24((int)(mem[local_ofs + l + 2].x >> 16)) * filter0.z +
+               i24((int)(mem[local_ofs + l + 3].x >> 16)) * filter0.w +
+               i24((int)(mem[local_ofs + l + 4].x >> 16)) * filter1.x +
+               i24((int)(mem[local_ofs + l + 5].x >> 16)) * filter1.y +
+               i24((int)(mem[local_ofs + l + 6].x >> 16)) * filter1.z +
+               i24((int)(mem[local_ofs + l + 7].x >> 16)) * filter1.w;
 
     filter_addr = FilterSize * (((sy + 2 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
     filter0 = i24((int4)warp_filter.Load4(filter_addr));
     filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
-    output.z = i24(mem[local_ofs + l + 0].z) * filter0.x + i24(mem[local_ofs + l + 1].z) * filter0.y +
-               i24(mem[local_ofs + l + 2].z) * filter0.z + i24(mem[local_ofs + l + 3].z) * filter0.w +
-               i24(mem[local_ofs + l + 4].z) * filter1.x + i24(mem[local_ofs + l + 5].z) * filter1.y +
-               i24(mem[local_ofs + l + 6].z) * filter1.z + i24(mem[local_ofs + l + 7].z) * filter1.w;
+    output.z = i24((int)((mem[local_ofs + l + 0].y << 16) >> 16)) * filter0.x +
+               i24((int)((mem[local_ofs + l + 1].y << 16) >> 16)) * filter0.y +
+               i24((int)((mem[local_ofs + l + 2].y << 16) >> 16)) * filter0.z +
+               i24((int)((mem[local_ofs + l + 3].y << 16) >> 16)) * filter0.w +
+               i24((int)((mem[local_ofs + l + 4].y << 16) >> 16)) * filter1.x +
+               i24((int)((mem[local_ofs + l + 5].y << 16) >> 16)) * filter1.y +
+               i24((int)((mem[local_ofs + l + 6].y << 16) >> 16)) * filter1.z +
+               i24((int)((mem[local_ofs + l + 7].y << 16) >> 16)) * filter1.w;
 
     filter_addr = FilterSize * (((sy + 3 * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
     filter0 = i24((int4)warp_filter.Load4(filter_addr));
     filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
-    output.w = i24(mem[local_ofs + l + 0].w) * filter0.x + i24(mem[local_ofs + l + 1].w) * filter0.y +
-               i24(mem[local_ofs + l + 2].w) * filter0.z + i24(mem[local_ofs + l + 3].w) * filter0.w +
-               i24(mem[local_ofs + l + 4].w) * filter1.x + i24(mem[local_ofs + l + 5].w) * filter1.y +
-               i24(mem[local_ofs + l + 6].w) * filter1.z + i24(mem[local_ofs + l + 7].w) * filter1.w;
+    output.w = i24((int)(mem[local_ofs + l + 0].y >> 16)) * filter0.x +
+               i24((int)(mem[local_ofs + l + 1].y >> 16)) * filter0.y +
+               i24((int)(mem[local_ofs + l + 2].y >> 16)) * filter0.z +
+               i24((int)(mem[local_ofs + l + 3].y >> 16)) * filter0.w +
+               i24((int)(mem[local_ofs + l + 4].y >> 16)) * filter1.x +
+               i24((int)(mem[local_ofs + l + 5].y >> 16)) * filter1.y +
+               i24((int)(mem[local_ofs + l + 6].y >> 16)) * filter1.z +
+               i24((int)(mem[local_ofs + l + 7].y >> 16)) * filter1.w;
 
     output.x = clamp((int)(((output.x + VertSumAdd) >> VertBits) - VertSub), 0, 255);
     output.y = clamp((int)(((output.y + VertSumAdd) >> VertBits) - VertSub), 0, 255);
