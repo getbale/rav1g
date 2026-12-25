@@ -551,6 +551,9 @@ void store_unit(uint address, uint4 predicted, int2 residual) {
   const uint flags = record.z >> 15;
   const uint address = block.pixel + block.y * u24(block.stride) + block.x * UNIT_BYTES;
 
+#ifdef RAV1G_WGSL
+#include "intra_pred_wgsl.h"
+#else
   uint4 pixels;
   int2 residual;
   [branch] if (kind == INTRA_ANGLE) {
@@ -574,6 +577,7 @@ void store_unit(uint address, uint4 predicted, int2 residual) {
       pixels = ((pixels & 0xffff) * mask + inter * (64 - mask) + 32) >> 6;
     }
   }
+#endif
 
   if (number < behind_list) store_unit(address, pixels, residual);
 }

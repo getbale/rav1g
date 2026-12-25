@@ -134,6 +134,9 @@ void predict_filter(uint4 record, uint lane) {
   const uint column = lane >> 3;
   uint at = FILTER_FIRST_ROW * FILTER_ROW + FILTER_UNIT - column * (FILTER_ROW - FILTER_UNIT);
   const uint diagonals = columns + rows - 1;
+#ifdef RAV1G_WGSL
+#include "intra_filter_wgsl.h"
+#else
   [loop] for (uint diagonal = 0; diagonal < diagonals; ++diagonal) {
     GroupMemoryBarrierWithGroupSync();
     const int above0 = (int)gs_words[at - FILTER_ROW + 4];
@@ -150,6 +153,7 @@ void predict_filter(uint4 record, uint lane) {
     corner = left1;
     at += FILTER_ROW;
   }
+#endif
   GroupMemoryBarrierWithGroupSync();
 
   [unroll] for (uint n = 0; n < 4; ++n) {
