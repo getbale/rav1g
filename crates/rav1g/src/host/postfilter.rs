@@ -728,7 +728,7 @@ unsafe fn looprestoration(
             if target.write_fb_y || target.out_luma {
                 let flags = c_int::from(target.write_fb_y) | (c_int::from(target.out_luma) << 1);
                 commands.set_inline_constants(6, &[c_int::from(restored[0]), 0, flags], 0);
-                commands.dispatch(((pl_width[0] + 15) >> 4) as u32, ((pl_height[0] + 3) >> 2) as u32, 1);
+                commands.dispatch(((pl_width[0] + 15) >> 4) as u32, ((pl_height[0] + 7) >> 3) as u32, 1);
             }
             if target.write_fb_uv || target.out_chroma {
                 if chroma_shader != bound {
@@ -773,7 +773,12 @@ unsafe fn looprestoration(
                 }
                 // do_restoration, plane
                 commands.set_inline_constants(6, &[c_int::from(restored[p]), p as c_int], 0);
-                commands.dispatch(((pl_width[p] + 15) >> 4) as u32, ((pl_height[p] + 3) >> 2) as u32, 1);
+                let tile_h = if p == 0 { 8 } else { 4 };
+                commands.dispatch(
+                    ((pl_width[p] + 15) >> 4) as u32,
+                    ((pl_height[p] + tile_h - 1) / tile_h) as u32,
+                    1,
+                );
             }
 
             commands.write_barrier(frame_buffers);

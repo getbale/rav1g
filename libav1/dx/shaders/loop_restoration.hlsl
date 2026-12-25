@@ -92,34 +92,36 @@ cbuffer cb_loop_rest_data : register(b2) {
 #define WG_WIDTH 16
 #define WG_HEIGHT 4
 #define WG_THREADS (WG_WIDTH * WG_HEIGHT)
+#define MAX_TILE_H 8
 #define INPUT_WIDTH (WG_WIDTH + 8)
-#define INPUT_HEIGHT (WG_HEIGHT + 6)
-#define INPUT_WORDS (INPUT_WIDTH * INPUT_HEIGHT)
+#define INPUT_W_PAIRS (INPUT_WIDTH / 2)
+#define INPUT_W_QUADS (INPUT_WIDTH / 4)
+#define MAX_INPUT_HEIGHT (MAX_TILE_H + 6)
+#define INPUT_WORDS (INPUT_W_PAIRS * MAX_INPUT_HEIGHT)
 
 #ifdef LR_WIENER_ONLY
-#define WORK_WORDS (INPUT_WORDS + WG_WIDTH * INPUT_HEIGHT)
+#define WORK_WORDS (INPUT_WORDS + WG_WIDTH * MAX_INPUT_HEIGHT)
 #else
 #define BOX_WIDTH (WG_WIDTH + 2)
-#define BOX_HEIGHT (WG_HEIGHT + 2)
+#define MAX_BOX_HEIGHT (MAX_TILE_H + 2)
 #define COLUMN5_WIDTH (BOX_WIDTH + 4)
-#define COLUMN3_WIDTH (BOX_WIDTH + 2)
-#define COLUMN5_COUNT (BOX_HEIGHT / 2 * COLUMN5_WIDTH)
-#define COLUMN3_COUNT (BOX_HEIGHT * COLUMN3_WIDTH)
+#define MAX_COLUMN5_COUNT ((MAX_BOX_HEIGHT / 2) * COLUMN5_WIDTH)
+#define MAX_BOX3_COUNT (MAX_BOX_HEIGHT * BOX_WIDTH)
+#define MAX_BOX5_COUNT ((MAX_BOX_HEIGHT / 2) * BOX_WIDTH)
 #define COLUMN5_BASE INPUT_WORDS
-#define COLUMN3_BASE (COLUMN5_BASE + 2 * COLUMN5_COUNT)
-#define A2_BASE (COLUMN3_BASE + 2 * COLUMN3_COUNT)
+#define BOX3_BASE (COLUMN5_BASE + 2 * MAX_COLUMN5_COUNT)
+#define BOX5_BASE (BOX3_BASE + MAX_BOX3_COUNT)
+#define A2_BASE (BOX5_BASE + MAX_BOX5_COUNT)
 #define WORK_WORDS (A2_BASE + 64)
-#define BOX3_COUNT (BOX_HEIGHT * BOX_WIDTH)
 #endif
 
-// The first region holds the input tile. The space after it holds the Wiener intermediate
-// or the SGR column sums and lookup table. SGR can recycle the input once all columns are ready.
+// Packed 16-bit input tile [0..INPUT_WORDS), followed by Wiener H intermediates or SGR
+// column5 sums, box3/box5 coefficients, and the a2 table. Output packing reuses [0..127].
 groupshared uint work[WORK_WORDS];
-groupshared int output[WG_HEIGHT][WG_WIDTH];
 #undef WORK_WORDS
 
 int input_sample(uint x, uint y) {
-  return int(work[y * INPUT_WIDTH + x]);
+  return int((work[u24(y) * INPUT_W_PAIRS + (x >> 1)] >> ((x & 1u) << 4u)) & 0xffffu);
 }
 
 uint wiener_index(uint x, uint y) {
@@ -130,14 +132,15 @@ int wiener_sample(uint x, uint y) {
   return int(work[wiener_index(x, y)]);
 }
 
-int wiener_filter(uint lx, uint ly, int unit_id, int bit_depth) {
+int2 wiener_filter(uint lx, uint ly, int unit_id, int bit_depth, uint tile_h) {
+  const uint input_h = tile_h + 6;
   const int limit = (1 << (bit_depth + 1 + FILTER_BITS - InterRound0)) - 1;
   const int horizontal_bias = 1 << (bit_depth + FILTER_BITS - 1);
   const int offset = unit_id * 64;
   // AV1 7.17.4: the 7-tap Wiener filter is symmetric (f[6]==f[0], f[5]==f[1], f[4]==f[2]).
   const int4 hfilter = i24((int4)LrWiener.Load4(offset + 0));
 
-  for (uint r = ly; r < INPUT_HEIGHT; r += WG_HEIGHT) {
+  for (uint r = ly; r < input_h; r += WG_HEIGHT) {
     const int center = input_sample(lx + 4, r);
     int s = (center << 7) + horizontal_bias;
     s += hfilter.x * i24(input_sample(lx + 1, r) + input_sample(lx + 7, r));
@@ -150,13 +153,34 @@ int wiener_filter(uint lx, uint ly, int unit_id, int bit_depth) {
   GroupMemoryBarrierWithGroupSync();
 
   const int4 vfilter = i24((int4)LrWiener.Load4(offset + 32));
-  const int vcenter = wiener_sample(lx, ly + 3);
-  int s = (vcenter << 7) - (1 << (bit_depth + InterRound1 - 1));
-  s += vfilter.x * i24(wiener_sample(lx, ly + 0) + wiener_sample(lx, ly + 6));
-  s += vfilter.y * i24(wiener_sample(lx, ly + 1) + wiener_sample(lx, ly + 5));
-  s += vfilter.z * i24(wiener_sample(lx, ly + 2) + wiener_sample(lx, ly + 4));
-  s += vfilter.w * i24(vcenter);
-  return Round2(s, InterRound1);
+  const int vbias = 1 << (bit_depth + InterRound1 - 1);
+  const int r0 = wiener_sample(lx, ly + 0);
+  const int r1 = wiener_sample(lx, ly + 1);
+  const int r2 = wiener_sample(lx, ly + 2);
+  const int r3 = wiener_sample(lx, ly + 3);
+  const int r4 = wiener_sample(lx, ly + 4);
+  const int r5 = wiener_sample(lx, ly + 5);
+  const int r6 = wiener_sample(lx, ly + 6);
+  int s0 = (r3 << 7) - vbias;
+  s0 += vfilter.x * i24(r0 + r6);
+  s0 += vfilter.y * i24(r1 + r5);
+  s0 += vfilter.z * i24(r2 + r4);
+  s0 += vfilter.w * i24(r3);
+  int out0 = Round2(s0, InterRound1);
+  int out1 = 0;
+  if (tile_h > WG_HEIGHT) {
+    const int r7 = wiener_sample(lx, ly + 7);
+    const int r8 = wiener_sample(lx, ly + 8);
+    const int r9 = wiener_sample(lx, ly + 9);
+    const int r10 = wiener_sample(lx, ly + 10);
+    int s1 = (r7 << 7) - vbias;
+    s1 += vfilter.x * i24(r4 + r10);
+    s1 += vfilter.y * i24(r5 + r9);
+    s1 += vfilter.z * i24(r6 + r8);
+    s1 += vfilter.w * i24(r7);
+    out1 = Round2(s1, InterRound1);
+  }
+  return int2(out0, out1);
 }
 
 #ifdef RAV1G_WGSL
@@ -190,28 +214,17 @@ uint2 load_column(uint at, uint count) {
   return uint2(work[at], work[at + count]);
 }
 
-void vertical_sums(uint id, bool use3) {
-  // The radius-two filter consumes only coefficient rows centered at -1, 1 and 3.
-  // Build their five-row column sums and reuse the middle three rows for radius one.
-  for (uint idx = id; idx < COLUMN5_COUNT; idx += WG_THREADS) {
+void vertical_sums5(uint id, uint col5_count) {
+  // The radius-two filter consumes only coefficient rows centered at -1, 1, 3, ...
+  for (uint idx = id; idx < col5_count; idx += WG_THREADS) {
     const uint row = idx / COLUMN5_WIDTH;
-    const uint x = idx - row * COLUMN5_WIDTH;
+    const uint x = idx - u24(row) * COLUMN5_WIDTH;
     const uint y = 2 * row;
     const uint2 middle = source_column3(x + 1, y + 1);
     const uint above = input_sample(x + 1, y);
     const uint below = input_sample(x + 1, y + 4);
     const uint2 outer = uint2(above + below, u24(above) * u24(above) + u24(below) * u24(below));
-    store_column(COLUMN5_BASE + idx, COLUMN5_COUNT, middle + outer);
-    if (use3 && x > 0 && x < COLUMN5_WIDTH - 1) {
-      store_column(COLUMN3_BASE + y * COLUMN3_WIDTH + x - 1, COLUMN3_COUNT, middle);
-    }
-  }
-  // The remaining radius-one centers are 0, 2 and 4. Their tile has one less halo column on each side.
-  if (use3 && id < COLUMN3_COUNT / 2) {
-    const uint row = id / COLUMN3_WIDTH;
-    const uint x = id - row * COLUMN3_WIDTH;
-    const uint y = 2 * row + 1;
-    store_column(COLUMN3_BASE + y * COLUMN3_WIDTH + x, COLUMN3_COUNT, source_column3(x + 2, y + 1));
+    store_column(COLUMN5_BASE + idx, MAX_COLUMN5_COUNT, middle + outer);
   }
 }
 
@@ -232,40 +245,33 @@ uint2 load_box(uint at) {
   return uint2(packed & 511, packed >> 9);
 }
 
-void box_sums5(uint id, uint strength, uint2 shifts, uint2 rounding) {
-  if (id < BOX3_COUNT / 2) {
-    const uint y = id / BOX_WIDTH;
-    const uint x = id - y * BOX_WIDTH;
-    const uint column = COLUMN5_BASE + y * COLUMN5_WIDTH + x;
+void box_sums5(uint id, uint box5_count, uint strength, uint2 shifts, uint2 rounding) {
+  for (uint idx = id; idx < box5_count; idx += WG_THREADS) {
+    const uint y = idx / BOX_WIDTH;
+    const uint x = idx - u24(y) * BOX_WIDTH;
+    const uint column = COLUMN5_BASE + u24(y) * COLUMN5_WIDTH + x;
     uint2 sums = uint2(0, 0);
     [unroll] for (uint dx = 0; dx < 5; ++dx) {
-      sums += load_column(column + dx, COLUMN5_COUNT);
+      sums += load_column(column + dx, MAX_COLUMN5_COUNT);
     }
-    work[BOX3_COUNT + id] = pack_box(sums, 25u, SGR_RECIP_5X5, strength, shifts, rounding);
+    work[BOX5_BASE + idx] = pack_box(sums, 25u, SGR_RECIP_5X5, strength, shifts, rounding);
   }
 }
 
-void box_sums3(uint id, bool reuse_columns, uint box_base, uint strength, uint2 shifts, uint2 rounding) {
-  for (uint idx = id; idx < BOX3_COUNT; idx += WG_THREADS) {
+void box_sums3(uint id, uint box3_count, uint strength, uint2 shifts, uint2 rounding) {
+  for (uint idx = id; idx < box3_count; idx += WG_THREADS) {
     const uint y = idx / BOX_WIDTH;
-    const uint x = idx - y * BOX_WIDTH;
+    const uint x = idx - u24(y) * BOX_WIDTH;
     uint2 sums = uint2(0, 0);
-    [branch] if (reuse_columns) {
-      const uint column = COLUMN3_BASE + y * COLUMN3_WIDTH + x;
-      [unroll] for (uint dx = 0; dx < 3; ++dx) {
-        sums += load_column(column + dx, COLUMN3_COUNT);
-      }
-    } else {
-      [unroll] for (uint dx = 0; dx < 3; ++dx) {
-        sums += source_column3(x + dx + 2, y + 1);
-      }
+    [unroll] for (uint dx = 0; dx < 3; ++dx) {
+      sums += source_column3(x + dx + 2, y + 1);
     }
-    work[box_base + idx] = pack_box(sums, 9u, SGR_RECIP_3X3, strength, shifts, rounding);
+    work[BOX3_BASE + idx] = pack_box(sums, 9u, SGR_RECIP_3X3, strength, shifts, rounding);
   }
 }
 
 uint2 filter5_row(uint row, uint x) {
-  const uint at = BOX3_COUNT + row * BOX_WIDTH + x;
+  const uint at = BOX5_BASE + u24(row) * BOX_WIDTH + x;
   return 5u * (load_box(at) + load_box(at + 2)) + 6u * load_box(at + 1);
 }
 
@@ -281,11 +287,11 @@ int box_filter5(uint x, uint y, uint sample) {
   return Round2(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS);
 }
 
-int box_filter3(uint x, uint y, uint sample, uint box_base) {
+int box_filter3(uint x, uint y, uint sample) {
   uint2 coefficients = uint2(0, 0);
   [unroll] for (uint dy = 0; dy < 3; ++dy) {
     [unroll] for (uint dx = 0; dx < 3; ++dx) {
-      const uint2 box = load_box(box_base + (y + dy) * BOX_WIDTH + x + dx);
+      const uint2 box = load_box(BOX3_BASE + u24(y + dy) * BOX_WIDTH + x + dx);
       coefficients += (dx == 1 || dy == 1 ? 4u : 3u) * box;
     }
   }
@@ -293,7 +299,7 @@ int box_filter3(uint x, uint y, uint sample, uint box_base) {
   return Round2(v, SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS);
 }
 
-int sgr_filter(uint lx, uint ly, uint id, int4 rType, int bit_depth) {
+int2 sgr_filter(uint lx, uint ly, uint id, int4 rType, int bit_depth, uint tile_h) {
   const int4 params = data.Sgr_Params[rType.w];
   const int sample_shift = bit_depth - 8;
   const uint2 shifts = uint2(sample_shift, 2 * sample_shift);
@@ -301,35 +307,45 @@ int sgr_filter(uint lx, uint ly, uint id, int4 rType, int bit_depth) {
 
   const bool use5 = params.x != 0;
   const bool use3 = params.y != 0;
-  const int sample = input_sample(lx + 4, ly + 3);
-  const int u = sample << SGRPROJ_RST_BITS;
+  const bool two_rows = tile_h > WG_HEIGHT;
+  const int sample0 = input_sample(lx + 4, ly + 3);
+  const int sample1 = two_rows ? input_sample(lx + 4, ly + WG_HEIGHT + 3) : 0;
+  const int u0 = sample0 << SGRPROJ_RST_BITS;
+  const int u1 = sample1 << SGRPROJ_RST_BITS;
 
-  // With radius two, the column barrier also ends all input reads. Without it,
-  // write radius-one coefficients into the unused column area.
-  const uint box_base = use5 ? 0 : COLUMN5_BASE;
   if (use5) {
-    vertical_sums(id, use3);
+    vertical_sums5(id, two_rows ? (5u * COLUMN5_WIDTH) : (3u * COLUMN5_WIDTH));
     GroupMemoryBarrierWithGroupSync();
-    box_sums5(id, params.z, shifts, rounding);
+    box_sums5(id, two_rows ? (5u * BOX_WIDTH) : (3u * BOX_WIDTH), params.z, shifts, rounding);
   }
   if (use3) {
-    box_sums3(id, use5, box_base, params.w, shifts, rounding);
+    box_sums3(id, two_rows ? (10u * BOX_WIDTH) : (6u * BOX_WIDTH), params.w, shifts, rounding);
   }
   GroupMemoryBarrierWithGroupSync();
 
-  int filtered5 = u;
-  int filtered3 = u;
+  int filtered5_0 = u0;
+  int filtered3_0 = u0;
+  int filtered5_1 = u1;
+  int filtered3_1 = u1;
   [branch] if (use5) {
-    filtered5 = box_filter5(lx, ly, sample);
+    filtered5_0 = box_filter5(lx, ly, sample0);
+    if (two_rows) filtered5_1 = box_filter5(lx, ly + WG_HEIGHT, sample1);
   }
   [branch] if (use3) {
-    filtered3 = box_filter3(lx, ly, sample, box_base);
+    filtered3_0 = box_filter3(lx, ly, sample0);
+    if (two_rows) filtered3_1 = box_filter3(lx, ly + WG_HEIGHT, sample1);
   }
   const int w0 = rType.y;
   const int w1 = rType.z;
   const int w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
-  const int v = i24(w1) * i24(u) + i24(w0) * i24(filtered5) + i24(w2) * i24(filtered3);
-  return Round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+  const int v0 = ((i24(w1) * i24(sample0)) << SGRPROJ_RST_BITS) + i24(w0) * i24(filtered5_0) + i24(w2) * i24(filtered3_0);
+  int out0 = Round2(v0, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+  int out1 = 0;
+  if (two_rows) {
+    const int v1 = ((i24(w1) * i24(sample1)) << SGRPROJ_RST_BITS) + i24(w0) * i24(filtered5_1) + i24(w2) * i24(filtered3_1);
+    out1 = Round2(v1, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+  }
+  return int2(out0, out1);
 }
 
 #ifdef RAV1G_WGSL
@@ -347,8 +363,8 @@ int4 unpack_src4(uint2 w_hbd, uint w_8, bool hbd) {
   return int4((int)(w_8 & 255u), (int)((w_8 >> 8) & 255u), (int)((w_8 >> 16) & 255u), (int)(w_8 >> 24));
 }
 
-// Loads the 24x10 input halo for plane `pid` into `work[0..INPUT_WORDS)` and, for SGR, populates
-// the a2 lookup table at `work[A2_BASE..A2_BASE+63]`. Must be followed by a group sync.
+// Loads the 24x10 chroma input halo for plane `pid` (packed 2 samples/uint) into `work[0..120)`
+// and, for SGR, populates the a2 lookup table at `work[A2_BASE..A2_BASE+63]`. Must be followed by a sync.
 void load_plane_input(int pid, int gx, int gy, int lx, int ly, int rtype_x) {
   const int subsampling = pl[pid].subsampling;
   const PlaneInfo plane = pl[pid].plane;
@@ -359,14 +375,14 @@ void load_plane_input(int pid, int gx, int gy, int lx, int ly, int rtype_x) {
 
   // Load all 6 x 10 = 60 four-sample quads of the 24x10 halo in parallel (one load per thread).
   const uint id = (uint)(ly * WG_WIDTH + lx);
-  if (id < (INPUT_WIDTH / 4) * INPUT_HEIGHT) {
-    const uint qy = id / (INPUT_WIDTH / 4);
-    const uint qx = id - qy * (INPUT_WIDTH / 4);
+  if (id < INPUT_W_QUADS * (WG_HEIGHT + 6)) {
+    const uint qy = id / INPUT_W_QUADS;
+    const uint qx = id - qy * INPUT_W_QUADS;
     const int nc_x = (int)(qx << 2) + gx - 4;
     const int c_x = clamp(nc_x, 0, plane.width - 1) & ~3;
     const int last_sample = nc_x < 0 ? 0 : plane.width - c_x - 1;
     const int first_sample = nc_x - c_x >= 4 ? last_sample : 0;
-    const int at = (int)(qy * INPUT_WIDTH + (qx << 2));
+    const uint at = qy * INPUT_W_PAIRS + (qx << 1);
     int c_y = clamp((int)qy + gy - 3, StripeStartY - 2, StripeEndY + 2);
     c_y = clamp(c_y, 0, plane.height - 1);
     int offset = (c_y < StripeStartY || c_y > StripeEndY) ? pp_offset : plane.offset;
@@ -378,18 +394,22 @@ void load_plane_input(int pid, int gx, int gy, int lx, int ly, int rtype_x) {
       uint2 input_char = src.Load2(offset + (c_x << 1));
       uint4 shift = uint4(clamp(0, shift_min, shift_max), clamp(16, shift_min, shift_max),
                           clamp(32, shift_min, shift_max), clamp(48, shift_min, shift_max));
-      work[at + 0] = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffff;
-      work[at + 1] = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffff;
-      work[at + 2] = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffff;
-      work[at + 3] = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffff;
+      uint s0 = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffffu;
+      uint s1 = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffffu;
+      uint s2 = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffffu;
+      uint s3 = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffffu;
+      work[at + 0] = s0 | (s1 << 16);
+      work[at + 1] = s2 | (s3 << 16);
     } else {
       int shift_max = last_sample * 8;
       int shift_min = first_sample * 8;
       uint input_char = src.Load(offset + c_x);
-      work[at + 0] = (input_char >> clamp(0, shift_min, shift_max)) & 255;
-      work[at + 1] = (input_char >> clamp(8, shift_min, shift_max)) & 255;
-      work[at + 2] = (input_char >> clamp(16, shift_min, shift_max)) & 255;
-      work[at + 3] = (input_char >> clamp(24, shift_min, shift_max)) & 255;
+      uint s0 = (input_char >> clamp(0, shift_min, shift_max)) & 255u;
+      uint s1 = (input_char >> clamp(8, shift_min, shift_max)) & 255u;
+      uint s2 = (input_char >> clamp(16, shift_min, shift_max)) & 255u;
+      uint s3 = (input_char >> clamp(24, shift_min, shift_max)) & 255u;
+      work[at + 0] = s0 | (s1 << 16);
+      work[at + 1] = s2 | (s3 << 16);
     }
   }
 
@@ -458,28 +478,28 @@ int restore_chroma_plane(int pid, bool do_rst, int gx, int gy, int lx, int ly, u
 #ifndef RAV1G_WGSL
   (void)id;
 #endif
-  const int filtered = wiener_filter(lx, ly, unitId, bit_depth);
+  const int filtered = wiener_filter(lx, ly, unitId, bit_depth, WG_HEIGHT).x;
 #else
   int filtered = 0;
   [branch] if (rType.x == RESTORE_WIENER) {
-    filtered = wiener_filter(lx, ly, unitId, bit_depth);
+    filtered = wiener_filter(lx, ly, unitId, bit_depth, WG_HEIGHT).x;
   } else if (rType.x == RESTORE_SGRPROJ) {
-    filtered = sgr_filter(lx, ly, id, rType, bit_depth);
+    filtered = sgr_filter(lx, ly, id, rType, bit_depth, WG_HEIGHT).x;
   }
 #endif
   const int val = clamp(filtered, 0, sample_max);
   if (write_fb) {
-    output[ly][lx] = val;
+    work[ly * WG_WIDTH + lx] = (uint)val;
     GroupMemoryBarrierWithGroupSync();
     if (lx < WG_WIDTH / 4) {
+      const uint base = ly * WG_WIDTH + lx * 4;
       if (hbd) {
         dst.Store2(dst_offset + (gy + ly) * plane.stride + (gx + lx * 4) * 2,
-                   uint2((output[ly][lx * 4 + 0] << 0) | (output[ly][lx * 4 + 1] << 16),
-                         (output[ly][lx * 4 + 2] << 0) | (output[ly][lx * 4 + 3] << 16)));
+                   uint2((work[base + 0] << 0) | (work[base + 1] << 16),
+                         (work[base + 2] << 0) | (work[base + 3] << 16)));
       } else {
         dst.Store(dst_offset + (gy + ly) * plane.stride + gx + lx * 4,
-                  (output[ly][lx * 4 + 0] << 0) | (output[ly][lx * 4 + 1] << 8) | (output[ly][lx * 4 + 2] << 16) |
-                      (output[ly][lx * 4 + 3] << 24));
+                  (work[base + 0] << 0) | (work[base + 1] << 8) | (work[base + 2] << 16) | (work[base + 3] << 24));
       }
     }
   }
@@ -487,19 +507,12 @@ int restore_chroma_plane(int pid, bool do_rst, int gx, int gy, int lx, int ly, u
 }
 #endif
 
-// One thread group restores 16x4 samples, one thread each. The work goes in passes, and a pass reads from
-// the group memory what all threads of the group wrote in the pass before: the samples around the group,
-// then the rows of the Wiener filter or the box sums of the self guided filter, then the restored samples,
-// which one thread in four stores as words. The threads of a group run in no particular order, so there is
-// a group sync between two passes. (Upstream had one plain group memory barrier, after the first pass,
-// which makes no thread wait, and nothing between the others: that held only where the 64 threads of a
-// group ran in lockstep, as one wave.) A group sync has to be reached by all threads of the group: which
-// filter a group runs, and whether it leaves early, depends on the group only (the restoration unit it is
-// in), not on the thread.
+// One thread group restores 16x8 luma samples (2 rows per thread) or 16x4 chroma samples (1 row per
+// thread, matching chroma's 4-row stripe offset). All group syncs are reached by every thread of the
+// group: which filter a group runs, and whether it leaves early, depends on the restoration unit only.
 [numthreads(WG_WIDTH, WG_HEIGHT, 1)]
 void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV_GroupIndex) {
   const int gx = group.x * WG_WIDTH;
-  const int gy = group.y * WG_HEIGHT;
   const int lx = local.x;
   const int ly = local.y;
 
@@ -511,6 +524,7 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
   const bool combined_chroma = (out_flags & LR_FLAG_COMBINED_CHROMA) != 0;
 
   if (combined_chroma) {
+    const int gy = group.y * WG_HEIGHT;
     const bool hbd = pl[1].hbd != 0;
     const PlaneInfo plane_u = pl[1].plane;
     if (is_monochrome && !write_fb) {
@@ -527,7 +541,7 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
         restore_chroma_plane(1, (do_restoration & 1) != 0, gx, gy, lx, ly, id, write_fb, false, used_work_u);
     bool used_work_v = false;
     const int v_val = restore_chroma_plane(2, (do_restoration & 2) != 0, gx, gy, lx, ly, id, write_fb,
-                                           used_work_u && !write_fb, used_work_v);
+                                           used_work_u && write_fb, used_work_v);
     if (out_chroma) {
       const int cx = gx + lx;
       const int cy = gy + ly;
@@ -542,6 +556,8 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
 #endif
 
   const int subsampling = pl[plane_id].subsampling;
+  const uint tile_h = subsampling == 0 ? MAX_TILE_H : WG_HEIGHT;
+  const int gy = group.y * (int)tile_h;
   const bool hbd = pl[plane_id].hbd != 0;
   const PlaneInfo plane = pl[plane_id].plane;
   const int dst_offset = pl[plane_id].dst_offset;
@@ -569,25 +585,28 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
 #else
   if (rType.x == RESTORE_NONE) {
     if ((lx & 3) == 0) {
-      const int row_offset = (gy + ly) * plane.stride;
-      if (hbd) {
-        int at = row_offset + ((gx + lx) << 1);
-        uint2 v = src.Load2(plane.offset + at);
+      for (uint r = 0; r < tile_h; r += WG_HEIGHT) {
+        const int py = gy + ly + (int)r;
+        const int row_offset = i24(py) * i24(plane.stride);
+        if (hbd) {
+          int at = row_offset + ((gx + lx) << 1);
+          uint2 v = src.Load2(plane.offset + at);
 #ifdef LR_OUTPUT_SP_TEX
-        if (write_fb) dst.Store2(dst_offset + at, v);
-        if (out_luma) sp_store_luma(gx + lx, gy + ly, unpack_src4(v, 0u, true), plane.width, plane.height, 1, int2(0, 0));
+          if (write_fb) dst.Store2(dst_offset + at, v);
+          if (out_luma) sp_store_luma(gx + lx, py, unpack_src4(v, 0u, true), plane.width, plane.height, 1, int2(0, 0));
 #else
-        dst.Store2(dst_offset + at, v);
+          dst.Store2(dst_offset + at, v);
 #endif
-      } else {
-        int at = row_offset + gx + lx;
-        uint v = src.Load(plane.offset + at);
+        } else {
+          int at = row_offset + gx + lx;
+          uint v = src.Load(plane.offset + at);
 #ifdef LR_OUTPUT_SP_TEX
-        if (write_fb) dst.Store(dst_offset + at, v);
-        if (out_luma) sp_store_luma(gx + lx, gy + ly, unpack_src4(uint2(0u, 0u), v, false), plane.width, plane.height, 0, int2(0, 0));
+          if (write_fb) dst.Store(dst_offset + at, v);
+          if (out_luma) sp_store_luma(gx + lx, py, unpack_src4(uint2(0u, 0u), v, false), plane.width, plane.height, 0, int2(0, 0));
 #else
-        dst.Store(dst_offset + at, v);
+          dst.Store(dst_offset + at, v);
 #endif
+        }
       }
     }
     return;
@@ -600,38 +619,43 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
   const int bit_depth = pl[plane_id].bit_depth;
   const int sample_max = (1 << bit_depth) - 1;
 
-  // Load all 6 x 10 = 60 four-sample quads of the 24x10 halo in parallel (one load per thread).
-  if (id < (INPUT_WIDTH / 4) * INPUT_HEIGHT) {
-    const uint qy = id / (INPUT_WIDTH / 4);
-    const uint qx = id - qy * (INPUT_WIDTH / 4);
+  // Load 6 x (tile_h + 6) four-sample quads of the halo in parallel, packed 2 samples/uint.
+  const uint total_quads = tile_h > WG_HEIGHT ? (INPUT_W_QUADS * MAX_INPUT_HEIGHT) : (INPUT_W_QUADS * (WG_HEIGHT + 6));
+  for (uint q = id; q < total_quads; q += WG_THREADS) {
+    const uint qy = q / INPUT_W_QUADS;
+    const uint qx = q - u24(qy) * INPUT_W_QUADS;
     const int nc_x = (int)(qx << 2) + gx - 4;
     const int c_x = clamp(nc_x, 0, plane.width - 1) & ~3;
     const int last_sample = nc_x < 0 ? 0 : plane.width - c_x - 1;
     const int first_sample = nc_x - c_x >= 4 ? last_sample : 0;
-    const int at = (int)(qy * INPUT_WIDTH + (qx << 2));
+    const uint at = u24(qy) * INPUT_W_PAIRS + (qx << 1);
     int c_y = clamp((int)qy + gy - 3, StripeStartY - 2, StripeEndY + 2);
     c_y = clamp(c_y, 0, plane.height - 1);
     int offset = (c_y < StripeStartY || c_y > StripeEndY) ? pp_offset : plane.offset;
     offset += i24(c_y) * i24(plane.stride);
 
-    if (hbd) {
+    [branch] if (pl[plane_id].hbd != 0) {
       int shift_max = last_sample * 16;
       int shift_min = first_sample * 16;
       uint2 input_char = src.Load2(offset + (c_x << 1));
       uint4 shift = uint4(clamp(0, shift_min, shift_max), clamp(16, shift_min, shift_max),
                           clamp(32, shift_min, shift_max), clamp(48, shift_min, shift_max));
-      work[at + 0] = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffff;
-      work[at + 1] = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffff;
-      work[at + 2] = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffff;
-      work[at + 3] = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffff;
+      uint s0 = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffffu;
+      uint s1 = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffffu;
+      uint s2 = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffffu;
+      uint s3 = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffffu;
+      work[at + 0] = s0 | (s1 << 16);
+      work[at + 1] = s2 | (s3 << 16);
     } else {
       int shift_max = last_sample * 8;
       int shift_min = first_sample * 8;
       uint input_char = src.Load(offset + c_x);
-      work[at + 0] = (input_char >> clamp(0, shift_min, shift_max)) & 255;
-      work[at + 1] = (input_char >> clamp(8, shift_min, shift_max)) & 255;
-      work[at + 2] = (input_char >> clamp(16, shift_min, shift_max)) & 255;
-      work[at + 3] = (input_char >> clamp(24, shift_min, shift_max)) & 255;
+      uint s0 = (input_char >> clamp(0, shift_min, shift_max)) & 255u;
+      uint s1 = (input_char >> clamp(8, shift_min, shift_max)) & 255u;
+      uint s2 = (input_char >> clamp(16, shift_min, shift_max)) & 255u;
+      uint s3 = (input_char >> clamp(24, shift_min, shift_max)) & 255u;
+      work[at + 0] = s0 | (s1 << 16);
+      work[at + 1] = s2 | (s3 << 16);
     }
   }
 
@@ -652,48 +676,68 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
 #ifndef RAV1G_WGSL
   (void)id;
 #endif
-  const int filtered = wiener_filter(lx, ly, unitId, bit_depth);
+  const int2 filtered = wiener_filter(lx, ly, unitId, bit_depth, tile_h);
 #else
-  int filtered;
+  int2 filtered;
   [branch] if (rType.x == RESTORE_WIENER) {
-    filtered = wiener_filter(lx, ly, unitId, bit_depth);
+    filtered = wiener_filter(lx, ly, unitId, bit_depth, tile_h);
   } else if (rType.x == RESTORE_SGRPROJ) {
-    filtered = sgr_filter(lx, ly, id, rType, bit_depth);
+    filtered = sgr_filter(lx, ly, id, rType, bit_depth, tile_h);
   } else {
     return;
   }
 #endif
-  const int val = clamp(filtered, 0, sample_max);
+  const int val0 = clamp(filtered.x, 0, sample_max);
+  const int val1 = clamp(filtered.y, 0, sample_max);
 
 #ifdef LR_OUTPUT_SP_TEX
   if (out_luma) {
     const int px = gx + lx;
-    const int py = gy + ly;
-    if (px < plane.width && py < plane.height) {
-      const uint s = (uint)val << (hbd ? 6u : 0u);
-      sp_luma[int2(px, py)] = s;
-      const bool rep_x = ((plane.width & 1) != 0) && (px == plane.width - 1);
-      const bool rep_y = ((plane.height & 1) != 0) && (py == plane.height - 1);
-      if (rep_x) sp_luma[int2(px + 1, py)] = s;
-      if (rep_y) sp_luma[int2(px, py + 1)] = s;
-      if (rep_x && rep_y) sp_luma[int2(px + 1, py + 1)] = s;
+    const bool rep_x = ((plane.width & 1) != 0) && (px == plane.width - 1);
+    if (px < plane.width) {
+      const int py0 = gy + ly;
+      if (py0 < plane.height) {
+        const uint s = (uint)val0 << (hbd ? 6u : 0u);
+        sp_luma[int2(px, py0)] = s;
+        const bool rep_y = ((plane.height & 1) != 0) && (py0 == plane.height - 1);
+        if (rep_x) sp_luma[int2(px + 1, py0)] = s;
+        if (rep_y) sp_luma[int2(px, py0 + 1)] = s;
+        if (rep_x && rep_y) sp_luma[int2(px + 1, py0 + 1)] = s;
+      }
+      if (tile_h > WG_HEIGHT) {
+        const int py1 = gy + ly + WG_HEIGHT;
+        if (py1 < plane.height) {
+          const uint s = (uint)val1 << (hbd ? 6u : 0u);
+          sp_luma[int2(px, py1)] = s;
+          const bool rep_y = ((plane.height & 1) != 0) && (py1 == plane.height - 1);
+          if (rep_x) sp_luma[int2(px + 1, py1)] = s;
+          if (rep_y) sp_luma[int2(px, py1 + 1)] = s;
+          if (rep_x && rep_y) sp_luma[int2(px + 1, py1 + 1)] = s;
+        }
+      }
     }
   }
   if (!write_fb) return;
 #endif
 
-  output[ly][lx] = val;
+  work[ly * WG_WIDTH + lx] = (uint)val0;
+  if (tile_h > WG_HEIGHT) {
+    work[(ly + WG_HEIGHT) * WG_WIDTH + lx] = (uint)val1;
+  }
   GroupMemoryBarrierWithGroupSync();
 
   if (lx < WG_WIDTH / 4) {
-    if (hbd) {
-      dst.Store2(dst_offset + (gy + ly) * plane.stride + (gx + lx * 4) * 2,
-                 uint2((output[ly][lx * 4 + 0] << 0) | (output[ly][lx * 4 + 1] << 16),
-                       (output[ly][lx * 4 + 2] << 0) | (output[ly][lx * 4 + 3] << 16)));
-    } else {
-      dst.Store(dst_offset + (gy + ly) * plane.stride + gx + lx * 4,
-                (output[ly][lx * 4 + 0] << 0) | (output[ly][lx * 4 + 1] << 8) | (output[ly][lx * 4 + 2] << 16) |
-                    (output[ly][lx * 4 + 3] << 24));
+    for (uint r = 0; r < tile_h; r += WG_HEIGHT) {
+      const uint base = (ly + r) * WG_WIDTH + lx * 4;
+      const int row_offset = i24(gy + ly + (int)r) * i24(plane.stride);
+      if (hbd) {
+        dst.Store2(dst_offset + row_offset + (gx + lx * 4) * 2,
+                   uint2((work[base + 0] << 0) | (work[base + 1] << 16),
+                         (work[base + 2] << 0) | (work[base + 3] << 16)));
+      } else {
+        dst.Store(dst_offset + row_offset + gx + lx * 4,
+                  (work[base + 0] << 0) | (work[base + 1] << 8) | (work[base + 2] << 16) | (work[base + 3] << 24));
+      }
     }
   }
 #endif

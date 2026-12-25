@@ -138,9 +138,9 @@ static void dispatch_luma(const Case &c, std::vector<uint8_t> &result, Texture<u
   LrWiener = {reinterpret_cast<const uint8_t *>(c.taps.data()), c.taps.size() * sizeof(c.taps[0])};
   sp_luma = {&tex_y};
   shader_scramble(&order);
-  for (int y = 0; y < c.dispatch_height; y += kThreadsY) {
+  for (int y = 0; y < c.dispatch_height; y += 8) {
     for (int x = 0; x < c.dispatch_width; x += kThreadsX) {
-      uint3 group(x / kThreadsX, y / kThreadsY, 0);
+      uint3 group(x / kThreadsX, y / 8, 0);
       gs_run_group(kThreadsX * kThreadsY, run_thread, &group, &order);
     }
   }
@@ -194,7 +194,8 @@ static Case make_case(Size size, int ss, int depth, int unit_size, int kind, int
   c.use_units = kind != -1;
   c.unit_size = c.use_units ? unit_size : 1;
   c.dispatch_width = (size.width + 15) & ~15;
-  c.dispatch_height = (size.height + 3) & ~3;
+  const int tile_h = ss ? 4 : 8;
+  c.dispatch_height = (size.height + tile_h - 1) & ~(tile_h - 1);
   const int bpp = depth > 8 ? 2 : 1;
   c.stride = c.dispatch_width * bpp + 32;
   c.src_offset = 16;

@@ -39,9 +39,10 @@ static void dispatch(const Case &c, std::vector<uint8_t> &result, uint64_t order
   LrTypeSgr = {reinterpret_cast<const uint8_t *>(c.types.data()), c.types.size() * sizeof(c.types[0])};
   LrWiener = {reinterpret_cast<const uint8_t *>(c.taps.data()), c.taps.size() * sizeof(c.taps[0])};
   shader_scramble(&order);
-  for (int y = 0; y < c.dispatch_height; y += kThreadsY) {
+  const int tile_h = c.subsampling ? 4 : 8;
+  for (int y = 0; y < c.dispatch_height; y += tile_h) {
     for (int x = 0; x < c.dispatch_width; x += kThreadsX) {
-      uint3 group(x / kThreadsX, y / kThreadsY, 0);
+      uint3 group(x / kThreadsX, y / tile_h, 0);
       gs_run_group(kThreadsX * kThreadsY, run_thread, &group, &order);
     }
   }
