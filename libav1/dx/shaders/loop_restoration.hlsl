@@ -134,33 +134,28 @@ int wiener_filter(uint lx, uint ly, int unit_id, int bit_depth) {
   const int limit = (1 << (bit_depth + 1 + FILTER_BITS - InterRound0)) - 1;
   const int horizontal_bias = 1 << (bit_depth + FILTER_BITS - 1);
   const int offset = unit_id * 64;
-  const int4 hfilter0 = i24((int4)LrWiener.Load4(offset + 0));
-  const int4 hfilter1 = i24((int4)LrWiener.Load4(offset + 16));
+  // AV1 7.17.4: the 7-tap Wiener filter is symmetric (f[6]==f[0], f[5]==f[1], f[4]==f[2]).
+  const int4 hfilter = i24((int4)LrWiener.Load4(offset + 0));
 
   for (uint r = ly; r < INPUT_HEIGHT; r += WG_HEIGHT) {
-    int s = (input_sample(lx + 4, r) << 7) + horizontal_bias;
-    s += hfilter0.x * i24(input_sample(lx + 1, r));
-    s += hfilter0.y * i24(input_sample(lx + 2, r));
-    s += hfilter0.z * i24(input_sample(lx + 3, r));
-    s += hfilter0.w * i24(input_sample(lx + 4, r));
-    s += hfilter1.x * i24(input_sample(lx + 5, r));
-    s += hfilter1.y * i24(input_sample(lx + 6, r));
-    s += hfilter1.z * i24(input_sample(lx + 7, r));
+    const int center = input_sample(lx + 4, r);
+    int s = (center << 7) + horizontal_bias;
+    s += hfilter.x * i24(input_sample(lx + 1, r) + input_sample(lx + 7, r));
+    s += hfilter.y * i24(input_sample(lx + 2, r) + input_sample(lx + 6, r));
+    s += hfilter.z * i24(input_sample(lx + 3, r) + input_sample(lx + 5, r));
+    s += hfilter.w * i24(center);
     work[wiener_index(lx, r)] = clamp(Round2(s, InterRound0), 0, limit);
   }
 
   GroupMemoryBarrierWithGroupSync();
 
-  const int4 vfilter0 = i24((int4)LrWiener.Load4(offset + 32));
-  const int4 vfilter1 = i24((int4)LrWiener.Load4(offset + 48));
-  int s = (wiener_sample(lx, ly + 3) << 7) - (1 << (bit_depth + InterRound1 - 1));
-  s += vfilter0.x * i24(wiener_sample(lx, ly + 0));
-  s += vfilter0.y * i24(wiener_sample(lx, ly + 1));
-  s += vfilter0.z * i24(wiener_sample(lx, ly + 2));
-  s += vfilter0.w * i24(wiener_sample(lx, ly + 3));
-  s += vfilter1.x * i24(wiener_sample(lx, ly + 4));
-  s += vfilter1.y * i24(wiener_sample(lx, ly + 5));
-  s += vfilter1.z * i24(wiener_sample(lx, ly + 6));
+  const int4 vfilter = i24((int4)LrWiener.Load4(offset + 32));
+  const int vcenter = wiener_sample(lx, ly + 3);
+  int s = (vcenter << 7) - (1 << (bit_depth + InterRound1 - 1));
+  s += vfilter.x * i24(wiener_sample(lx, ly + 0) + wiener_sample(lx, ly + 6));
+  s += vfilter.y * i24(wiener_sample(lx, ly + 1) + wiener_sample(lx, ly + 5));
+  s += vfilter.z * i24(wiener_sample(lx, ly + 2) + wiener_sample(lx, ly + 4));
+  s += vfilter.w * i24(vcenter);
   return Round2(s, InterRound1);
 }
 
@@ -356,44 +351,45 @@ int4 unpack_src4(uint2 w_hbd, uint w_8, bool hbd) {
 // the a2 lookup table at `work[A2_BASE..A2_BASE+63]`. Must be followed by a group sync.
 void load_plane_input(int pid, int gx, int gy, int lx, int ly, int rtype_x) {
   const int subsampling = pl[pid].subsampling;
-  const bool hbd = pl[pid].hbd != 0;
   const PlaneInfo plane = pl[pid].plane;
   const int stripe_id = uint((gy << subsampling) + 8) / STRIPE_SIZE;
   const int StripeStartY = ((stripe_id * STRIPE_SIZE) - 8) >> subsampling;
   const int StripeEndY = StripeStartY + (STRIPE_SIZE >> subsampling) - 1;
   const int pp_offset = pl[pid].pp_offset;
 
-  if (lx < WG_WIDTH / 4 + 2) {
-    const int nc_x = (lx << 2) + gx - 4;
+  // Load all 6 x 10 = 60 four-sample quads of the 24x10 halo in parallel (one load per thread).
+  const uint id = (uint)(ly * WG_WIDTH + lx);
+  if (id < (INPUT_WIDTH / 4) * INPUT_HEIGHT) {
+    const uint qy = id / (INPUT_WIDTH / 4);
+    const uint qx = id - qy * (INPUT_WIDTH / 4);
+    const int nc_x = (int)(qx << 2) + gx - 4;
     const int c_x = clamp(nc_x, 0, plane.width - 1) & ~3;
     const int last_sample = nc_x < 0 ? 0 : plane.width - c_x - 1;
     const int first_sample = nc_x - c_x >= 4 ? last_sample : 0;
-    for (int y = ly; y < INPUT_HEIGHT; y += WG_HEIGHT) {
-      const int at = y * INPUT_WIDTH + 4 * lx;
-      int c_y = clamp(y + gy - 3, StripeStartY - 2, StripeEndY + 2);
-      c_y = clamp(c_y, 0, plane.height - 1);
-      int offset = (c_y < StripeStartY || c_y > StripeEndY) ? pp_offset : plane.offset;
-      offset += c_y * plane.stride;
+    const int at = (int)(qy * INPUT_WIDTH + (qx << 2));
+    int c_y = clamp((int)qy + gy - 3, StripeStartY - 2, StripeEndY + 2);
+    c_y = clamp(c_y, 0, plane.height - 1);
+    int offset = (c_y < StripeStartY || c_y > StripeEndY) ? pp_offset : plane.offset;
+    offset += i24(c_y) * i24(plane.stride);
 
-      if (hbd) {
-        int shift_max = last_sample * 16;
-        int shift_min = first_sample * 16;
-        uint2 input_char = src.Load2(offset + (c_x << 1));
-        uint4 shift = uint4(clamp(0, shift_min, shift_max), clamp(16, shift_min, shift_max),
-                            clamp(32, shift_min, shift_max), clamp(48, shift_min, shift_max));
-        work[at + 0] = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffff;
-        work[at + 1] = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffff;
-        work[at + 2] = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffff;
-        work[at + 3] = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffff;
-      } else {
-        int shift_max = last_sample * 8;
-        int shift_min = first_sample * 8;
-        uint input_char = src.Load(offset + c_x);
-        work[at + 0] = (input_char >> clamp(0, shift_min, shift_max)) & 255;
-        work[at + 1] = (input_char >> clamp(8, shift_min, shift_max)) & 255;
-        work[at + 2] = (input_char >> clamp(16, shift_min, shift_max)) & 255;
-        work[at + 3] = (input_char >> clamp(24, shift_min, shift_max)) & 255;
-      }
+    [branch] if (pl[pid].hbd != 0) {
+      int shift_max = last_sample * 16;
+      int shift_min = first_sample * 16;
+      uint2 input_char = src.Load2(offset + (c_x << 1));
+      uint4 shift = uint4(clamp(0, shift_min, shift_max), clamp(16, shift_min, shift_max),
+                          clamp(32, shift_min, shift_max), clamp(48, shift_min, shift_max));
+      work[at + 0] = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffff;
+      work[at + 1] = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffff;
+      work[at + 2] = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffff;
+      work[at + 3] = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffff;
+    } else {
+      int shift_max = last_sample * 8;
+      int shift_min = first_sample * 8;
+      uint input_char = src.Load(offset + c_x);
+      work[at + 0] = (input_char >> clamp(0, shift_min, shift_max)) & 255;
+      work[at + 1] = (input_char >> clamp(8, shift_min, shift_max)) & 255;
+      work[at + 2] = (input_char >> clamp(16, shift_min, shift_max)) & 255;
+      work[at + 3] = (input_char >> clamp(24, shift_min, shift_max)) & 255;
     }
   }
 
@@ -604,37 +600,38 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
   const int bit_depth = pl[plane_id].bit_depth;
   const int sample_max = (1 << bit_depth) - 1;
 
-  if (lx < WG_WIDTH / 4 + 2) {
-    const int nc_x = (lx << 2) + gx - 4;
+  // Load all 6 x 10 = 60 four-sample quads of the 24x10 halo in parallel (one load per thread).
+  if (id < (INPUT_WIDTH / 4) * INPUT_HEIGHT) {
+    const uint qy = id / (INPUT_WIDTH / 4);
+    const uint qx = id - qy * (INPUT_WIDTH / 4);
+    const int nc_x = (int)(qx << 2) + gx - 4;
     const int c_x = clamp(nc_x, 0, plane.width - 1) & ~3;
     const int last_sample = nc_x < 0 ? 0 : plane.width - c_x - 1;
     const int first_sample = nc_x - c_x >= 4 ? last_sample : 0;
-    for (int y = ly; y < INPUT_HEIGHT; y += WG_HEIGHT) {
-      const int at = y * INPUT_WIDTH + 4 * lx;
-      int c_y = clamp(y + gy - 3, StripeStartY - 2, StripeEndY + 2);
-      c_y = clamp(c_y, 0, plane.height - 1);
-      int offset = (c_y < StripeStartY || c_y > StripeEndY) ? pp_offset : plane.offset;
-      offset += c_y * plane.stride;
+    const int at = (int)(qy * INPUT_WIDTH + (qx << 2));
+    int c_y = clamp((int)qy + gy - 3, StripeStartY - 2, StripeEndY + 2);
+    c_y = clamp(c_y, 0, plane.height - 1);
+    int offset = (c_y < StripeStartY || c_y > StripeEndY) ? pp_offset : plane.offset;
+    offset += i24(c_y) * i24(plane.stride);
 
-      if (hbd) {
-        int shift_max = last_sample * 16;
-        int shift_min = first_sample * 16;
-        uint2 input_char = src.Load2(offset + (c_x << 1));
-        uint4 shift = uint4(clamp(0, shift_min, shift_max), clamp(16, shift_min, shift_max),
-                            clamp(32, shift_min, shift_max), clamp(48, shift_min, shift_max));
-        work[at + 0] = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffff;
-        work[at + 1] = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffff;
-        work[at + 2] = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffff;
-        work[at + 3] = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffff;
-      } else {
-        int shift_max = last_sample * 8;
-        int shift_min = first_sample * 8;
-        uint input_char = src.Load(offset + c_x);
-        work[at + 0] = (input_char >> clamp(0, shift_min, shift_max)) & 255;
-        work[at + 1] = (input_char >> clamp(8, shift_min, shift_max)) & 255;
-        work[at + 2] = (input_char >> clamp(16, shift_min, shift_max)) & 255;
-        work[at + 3] = (input_char >> clamp(24, shift_min, shift_max)) & 255;
-      }
+    if (hbd) {
+      int shift_max = last_sample * 16;
+      int shift_min = first_sample * 16;
+      uint2 input_char = src.Load2(offset + (c_x << 1));
+      uint4 shift = uint4(clamp(0, shift_min, shift_max), clamp(16, shift_min, shift_max),
+                          clamp(32, shift_min, shift_max), clamp(48, shift_min, shift_max));
+      work[at + 0] = (shift.x > 16 ? (input_char.y >> (shift.x - 32)) : (input_char.x >> shift.x)) & 0xffff;
+      work[at + 1] = (shift.y > 16 ? (input_char.y >> (shift.y - 32)) : (input_char.x >> shift.y)) & 0xffff;
+      work[at + 2] = (shift.z > 16 ? (input_char.y >> (shift.z - 32)) : (input_char.x >> shift.z)) & 0xffff;
+      work[at + 3] = (shift.w > 16 ? (input_char.y >> (shift.w - 32)) : (input_char.x >> shift.w)) & 0xffff;
+    } else {
+      int shift_max = last_sample * 8;
+      int shift_min = first_sample * 8;
+      uint input_char = src.Load(offset + c_x);
+      work[at + 0] = (input_char >> clamp(0, shift_min, shift_max)) & 255;
+      work[at + 1] = (input_char >> clamp(8, shift_min, shift_max)) & 255;
+      work[at + 2] = (input_char >> clamp(16, shift_min, shift_max)) & 255;
+      work[at + 3] = (input_char >> clamp(24, shift_min, shift_max)) & 255;
     }
   }
 
