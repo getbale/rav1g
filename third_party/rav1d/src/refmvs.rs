@@ -955,6 +955,7 @@ impl Rav1dRefmvsDSPContext {
             self.load_tmvs = load_tmvs::decl_fn!(fn rav1g_dav1d_load_tmvs_neon);
             self.save_tmvs = save_tmvs::decl_fn!(fn rav1g_dav1d_save_tmvs_neon);
             self.splat_mv = splat_mv::decl_fn!(fn rav1g_dav1d_splat_mv_neon);
+            self.find = Find::new(flags);
         }
 
         self

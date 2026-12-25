@@ -891,6 +891,264 @@ mod avx2 {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use std::arch::aarch64::*;
+    use std::mem;
+
+    use super::{Candidates, NEAREST};
+    use crate::levels::Mv;
+
+    /// Eight candidates in pairs of 128-bit NEON registers.
+    pub struct Lanes<const COMPOUND: bool> {
+        mv: [[int32x4_t; 2]; 2],
+        weight: [int32x4_t; 2],
+        /// The bit of the lane behind the last candidate.
+        next: u32,
+    }
+
+    #[inline(always)]
+    fn bits(mv: Mv) -> i32 {
+        // SAFETY: both are four bytes without padding, and any value of them is an `i32`.
+        unsafe { mem::transmute::<Mv, i32>(mv) }
+    }
+
+    #[inline(always)]
+    unsafe fn u32x4(v: [u32; 4]) -> uint32x4_t {
+        unsafe { vld1q_u32(v.as_ptr()) }
+    }
+
+    #[inline(always)]
+    unsafe fn s32x4(v: [i32; 4]) -> int32x4_t {
+        unsafe { vld1q_s32(v.as_ptr()) }
+    }
+
+    #[inline(always)]
+    unsafe fn u8x16(v: [u8; 16]) -> uint8x16_t {
+        unsafe { vld1q_u8(v.as_ptr()) }
+    }
+
+    /// The lanes with their bit in `lanes`, all of their bits set.
+    #[inline(always)]
+    unsafe fn mask(lanes: u32) -> [uint32x4_t; 2] {
+        unsafe {
+            let v = vdupq_n_u32(lanes);
+            [
+                vtstq_u32(v, u32x4([1, 2, 4, 8])),
+                vtstq_u32(v, u32x4([16, 32, 64, 128])),
+            ]
+        }
+    }
+
+    /// Permute 8 x 32-bit lanes across two NEON registers by lane indices `from` (each 0..7).
+    #[inline(always)]
+    unsafe fn permute8(v: [int32x4_t; 2], idx0: uint8x16_t, idx1: uint8x16_t) -> [int32x4_t; 2] {
+        unsafe {
+            let tbl = uint8x16x2_t(vreinterpretq_u8_s32(v[0]), vreinterpretq_u8_s32(v[1]));
+            [
+                vreinterpretq_s32_u8(vqtbl2q_u8(tbl, idx0)),
+                vreinterpretq_s32_u8(vqtbl2q_u8(tbl, idx1)),
+            ]
+        }
+    }
+
+    impl<const COMPOUND: bool> Lanes<COMPOUND> {
+        /// The bit of the first lane with these vectors, of the next free lane without one, or 0 when all are taken.
+        #[inline(always)]
+        unsafe fn lane(&self, mv: [int32x4_t; 2]) -> u32 {
+            unsafe {
+                let mut eq0 = vceqq_s32(self.mv[0][0], mv[0]);
+                let mut eq1 = vceqq_s32(self.mv[0][1], mv[0]);
+                if COMPOUND {
+                    eq0 = vandq_u32(eq0, vceqq_s32(self.mv[1][0], mv[1]));
+                    eq1 = vandq_u32(eq1, vceqq_s32(self.mv[1][1], mv[1]));
+                }
+                let bits0 = vandq_u32(eq0, u32x4([1, 2, 4, 8]));
+                let bits1 = vandq_u32(eq1, u32x4([16, 32, 64, 128]));
+                let equal = vaddvq_u32(vorrq_u32(bits0, bits1));
+                let m = equal | self.next;
+                (m & m.wrapping_neg()) & 0xff
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn set(&mut self, lane: u32, mv: [int32x4_t; 2], weight: i32) {
+            self.next += lane & self.next;
+            unsafe {
+                let [m0, m1] = mask(lane);
+                self.mv[0][0] = vbslq_s32(m0, mv[0], self.mv[0][0]);
+                self.mv[0][1] = vbslq_s32(m1, mv[0], self.mv[0][1]);
+                if COMPOUND {
+                    self.mv[1][0] = vbslq_s32(m0, mv[1], self.mv[1][0]);
+                    self.mv[1][1] = vbslq_s32(m1, mv[1], self.mv[1][1]);
+                }
+                let w = vdupq_n_s32(weight);
+                self.weight[0] = vaddq_s32(self.weight[0], vandq_s32(w, vreinterpretq_s32_u32(m0)));
+                self.weight[1] = vaddq_s32(self.weight[1], vandq_s32(w, vreinterpretq_s32_u32(m1)));
+            }
+        }
+    }
+
+    impl<const COMPOUND: bool> Candidates for Lanes<COMPOUND> {
+        #[inline(always)]
+        fn new() -> Self {
+            let zero = unsafe { vdupq_n_s32(0) };
+            Self {
+                mv: [[zero; 2]; 2],
+                weight: [zero; 2],
+                next: 1,
+            }
+        }
+
+        #[inline(always)]
+        fn len(&self) -> usize {
+            self.next.trailing_zeros() as usize
+        }
+
+        #[inline(always)]
+        fn add(&mut self, found: bool, mv: [Mv; 2], weight: i32) {
+            unsafe {
+                let mv = [vdupq_n_s32(bits(mv[0])), vdupq_n_s32(bits(mv[1]))];
+                let lane = self.lane(mv) & 0u32.wrapping_sub(u32::from(found));
+                self.set(lane, mv, weight);
+            }
+        }
+
+        #[inline(always)]
+        fn add_new(&mut self, mv: Mv, opposite: bool) {
+            unsafe {
+                let opp = vdupq_n_s16(-i16::from(opposite));
+                let v = vreinterpretq_s16_s32(vdupq_n_s32(bits(mv)));
+                let v = vreinterpretq_s32_s16(vsubq_s16(veorq_s16(v, opp), opp));
+                let mv = [v, vdupq_n_s32(0)];
+                let lane = self.lane(mv) & self.next;
+                self.set(lane, mv, 2);
+            }
+        }
+
+        #[inline(always)]
+        fn raise(&mut self) {
+            unsafe {
+                let [m0, m1] = mask(self.next - 1);
+                let n = vdupq_n_s32(NEAREST);
+                self.weight[0] = vaddq_s32(self.weight[0], vandq_s32(n, vreinterpretq_s32_u32(m0)));
+                self.weight[1] = vaddq_s32(self.weight[1], vandq_s32(n, vreinterpretq_s32_u32(m1)));
+            }
+        }
+
+        #[inline(always)]
+        fn sort(&mut self) {
+            unsafe {
+                let mut k0 = vorrq_s32(vshlq_n_s32::<3>(self.weight[0]), s32x4([7, 6, 5, 4]));
+                let mut k1 = vorrq_s32(vshlq_n_s32::<3>(self.weight[1]), s32x4([3, 2, 1, 0]));
+
+                let m_odd = u32x4([0, !0, 0, !0]);
+                let m_hi = u32x4([0, 0, !0, !0]);
+                let m_mid = u32x4([0, 0, !0, 0]);
+                let shuf_mid = u8x16([0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15]);
+
+                // Sort within each 4-lane half: (0,1)(2,3), (0,2)(1,3), (1,2).
+                let p0 = vrev64q_s32(k0);
+                let p1 = vrev64q_s32(k1);
+                k0 = vbslq_s32(m_odd, vminq_s32(k0, p0), vmaxq_s32(k0, p0));
+                k1 = vbslq_s32(m_odd, vminq_s32(k1, p1), vmaxq_s32(k1, p1));
+
+                let p0 = vextq_s32::<2>(k0, k0);
+                let p1 = vextq_s32::<2>(k1, k1);
+                k0 = vbslq_s32(m_hi, vminq_s32(k0, p0), vmaxq_s32(k0, p0));
+                k1 = vbslq_s32(m_hi, vminq_s32(k1, p1), vmaxq_s32(k1, p1));
+
+                let p0 = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(k0), shuf_mid));
+                let p1 = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(k1), shuf_mid));
+                k0 = vbslq_s32(m_mid, vminq_s32(k0, p0), vmaxq_s32(k0, p0));
+                k1 = vbslq_s32(m_mid, vminq_s32(k1, p1), vmaxq_s32(k1, p1));
+
+                if self.next > 1 << 4 {
+                    // Merge the two sorted 4-lane halves (exact mirror of avx2::Lanes::sort).
+                    // Step 4: (0,4)(1,5)(2,6)(3,7)
+                    let hi = vmaxq_s32(k0, k1);
+                    let lo = vminq_s32(k0, k1);
+                    k0 = hi;
+                    k1 = lo;
+
+                    // Step 5: (2,4)(3,5)
+                    let k0_hi = vget_high_s32(k0);
+                    let k1_lo = vget_low_s32(k1);
+                    k0 = vcombine_s32(vget_low_s32(k0), vmax_s32(k0_hi, k1_lo));
+                    k1 = vcombine_s32(vmin_s32(k0_hi, k1_lo), vget_high_s32(k1));
+
+                    // Step 6: (1,2)(3,4)(5,6)
+                    let tbl = uint8x16x2_t(vreinterpretq_u8_s32(k0), vreinterpretq_u8_s32(k1));
+                    let p0 = vreinterpretq_s32_u8(vqtbl2q_u8(
+                        tbl,
+                        u8x16([0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 16, 17, 18, 19]),
+                    ));
+                    let p1 = vreinterpretq_s32_u8(vqtbl2q_u8(
+                        tbl,
+                        u8x16([12, 13, 14, 15, 24, 25, 26, 27, 20, 21, 22, 23, 28, 29, 30, 31]),
+                    ));
+                    k0 = vbslq_s32(m_mid, vminq_s32(k0, p0), vmaxq_s32(k0, p0));
+                    k1 = vbslq_s32(
+                        u32x4([!0, 0, !0, 0]),
+                        vminq_s32(k1, p1),
+                        vmaxq_s32(k1, p1),
+                    );
+                }
+
+                // Build vqtbl2q_u8 byte indices from `from = (!k) & 7`.
+                let byte_ofs = u8x16([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]);
+                let seven = vdupq_n_u32(7);
+                let f0 = vshlq_n_u32::<2>(vandq_u32(vmvnq_u32(vreinterpretq_u32_s32(k0)), seven));
+                let f1 = vshlq_n_u32::<2>(vandq_u32(vmvnq_u32(vreinterpretq_u32_s32(k1)), seven));
+                let mul = vdupq_n_u32(0x0101_0101);
+                let idx0 = vaddq_u8(vreinterpretq_u8_u32(vmulq_u32(f0, mul)), byte_ofs);
+                let idx1 = vaddq_u8(vreinterpretq_u8_u32(vmulq_u32(f1, mul)), byte_ofs);
+
+                self.mv[0] = permute8(self.mv[0], idx0, idx1);
+                if COMPOUND {
+                    self.mv[1] = permute8(self.mv[1], idx0, idx1);
+                }
+                self.weight = [
+                    vreinterpretq_s32_u32(vshrq_n_u32::<3>(vreinterpretq_u32_s32(k0))),
+                    vreinterpretq_s32_u32(vshrq_n_u32::<3>(vreinterpretq_u32_s32(k1))),
+                ];
+            }
+        }
+
+        #[inline(always)]
+        fn clamp(&mut self, low: Mv, high: Mv) {
+            unsafe {
+                let low = vreinterpretq_s16_s32(vdupq_n_s32(bits(low)));
+                let high = vreinterpretq_s16_s32(vdupq_n_s32(bits(high)));
+                for half in &mut self.mv[0] {
+                    *half = vreinterpretq_s32_s16(vminq_s16(
+                        vmaxq_s16(vreinterpretq_s16_s32(*half), low),
+                        high,
+                    ));
+                }
+                if COMPOUND {
+                    for half in &mut self.mv[1] {
+                        *half = vreinterpretq_s32_s16(vminq_s16(
+                            vmaxq_s16(vreinterpretq_s16_s32(*half), low),
+                            high,
+                        ));
+                    }
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn store(self) -> ([[Mv; 8]; 2], [i32; 8]) {
+            unsafe {
+                (
+                    mem::transmute::<[[int32x4_t; 2]; 2], [[Mv; 8]; 2]>(self.mv),
+                    mem::transmute::<[int32x4_t; 2], [i32; 8]>(self.weight),
+                )
+            }
+        }
+    }
+}
+
 /// # Safety
 ///
 /// None; it has the type of the versions for some processors only.
@@ -925,6 +1183,20 @@ unsafe fn find_in_lanes<const COMPOUND: bool>(
     search::<avx2::Lanes<COMPOUND>, COMPOUND>(rt, rf, frame_hdr, r#ref, bs, edge_flags, by4, bx4)
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+unsafe fn find_in_neon_lanes<const COMPOUND: bool>(
+    rt: &RefmvsTile,
+    rf: &RefMvsFrame,
+    frame_hdr: &Rav1dFrameHeader,
+    r#ref: RefMvsRefPair,
+    bs: BlockSize,
+    edge_flags: EdgeFlags,
+    by4: i32,
+    bx4: i32,
+) -> MvStack {
+    search::<neon::Lanes<COMPOUND>, COMPOUND>(rt, rf, frame_hdr, r#ref, bs, edge_flags, by4, bx4)
+}
+
 type FindFn = unsafe fn(
     &RefmvsTile,
     &RefMvsFrame,
@@ -950,6 +1222,13 @@ impl Find {
             return Self {
                 single: find_in_lanes::<false>,
                 compound: find_in_lanes::<true>,
+            };
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if flags.contains(CpuFlags::NEON) {
+            return Self {
+                single: find_in_neon_lanes::<false>,
+                compound: find_in_neon_lanes::<true>,
             };
         }
         let _ = flags;
