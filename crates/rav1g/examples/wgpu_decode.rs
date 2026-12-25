@@ -170,7 +170,6 @@ impl Output for PooledOutput {
     }
 }
 
-#[derive(Default)]
 struct PerfTotals {
     frames: usize,
     gpu_valid_frames: usize,
@@ -181,6 +180,32 @@ struct PerfTotals {
     gpu_span_ms: f64,
     gpu_gap_ms: f64,
     gpu_gap_count: usize,
+    inter_frames: usize,
+    inter_ms: [f64; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+    inter_dispatches: [u64; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+    inter_groups: [u64; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+    inter_pixels: [u64; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+}
+
+impl Default for PerfTotals {
+    fn default() -> Self {
+        Self {
+            frames: 0,
+            gpu_valid_frames: 0,
+            cpu_ms: [0.0; sys::AV1_PERF_CPU_COUNT as usize],
+            gpu_stage_ms: [0.0; sys::AV1_PERF_GPU_STAGE_COUNT as usize],
+            gpu_stage_hits: [0; sys::AV1_PERF_GPU_STAGE_COUNT as usize],
+            gpu_sum_ms: 0.0,
+            gpu_span_ms: 0.0,
+            gpu_gap_ms: 0.0,
+            gpu_gap_count: 0,
+            inter_frames: 0,
+            inter_ms: [0.0; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+            inter_dispatches: [0; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+            inter_groups: [0; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+            inter_pixels: [0; sys::AV1_PERF_INTER_SECTION_COUNT as usize],
+        }
+    }
 }
 
 impl PerfTotals {
@@ -200,6 +225,20 @@ impl PerfTotals {
             if f.gpu_gap_ms >= 0.0 {
                 self.gpu_gap_ms += f.gpu_gap_ms;
                 self.gpu_gap_count += 1;
+            }
+        }
+        if !f.inter.is_null() {
+            // SAFETY: `f.inter` is valid for the duration of the perf callback.
+            let d = unsafe { &*f.inter };
+            if d.has_inter != 0 {
+                self.inter_frames += 1;
+                for i in 0..self.inter_ms.len() {
+                    let s = &d.sections[i];
+                    self.inter_ms[i] += s.ms;
+                    self.inter_dispatches[i] += s.dispatches as u64;
+                    self.inter_groups[i] += s.groups as u64;
+                    self.inter_pixels[i] += s.pixels as u64;
+                }
             }
         }
     }
@@ -227,6 +266,7 @@ fn read_ivf(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut path: Option<String> = None;
     let mut bench = false;
+    let mut inter_detail = false;
     let mut gpu_only = false;
     let mut lazy_pipelines = false;
     let mut pipeline_cache: Option<std::path::PathBuf> = None;
@@ -239,6 +279,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bench" => bench = true,
+            "--inter-detail" => {
+                bench = true;
+                inter_detail = true;
+            }
             "--gpu-only" => gpu_only = true,
             "--lazy-pipelines" => lazy_pipelines = true,
             "--pipeline-cache" => {
@@ -288,6 +332,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         switches::set_perf_callback(Some(Arc::new(move |frame: &PerfFrame| {
             totals_cb.lock().unwrap().add(frame);
         })));
+        if inter_detail {
+            switches::set_perf_detail(1);
+        }
     }
 
     rav1g::wgpu_set_lazy_pipelines(lazy_pipelines);
@@ -340,6 +387,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let stats = rav1g::wgpu_stats_snapshot();
     if bench {
+        if inter_detail {
+            switches::set_perf_detail(0);
+        }
         switches::set_perf_callback(None);
         let out_frames = *output.frame_index.lock().unwrap();
         let perf = totals.lock().unwrap();
@@ -458,6 +508,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 gap,
                 parts.join(" "),
             );
+            if perf.inter_frames > 0 {
+                let in_n = perf.inter_frames as f64;
+                let sections: [(&str, i32); 14] = [
+                    ("warp", sys::AV1_PERF_INTER_WARP),
+                    ("single", sys::AV1_PERF_INTER_SINGLE),
+                    ("comp_avg", sys::AV1_PERF_INTER_COMP_AVG),
+                    ("comp_diff_y", sys::AV1_PERF_INTER_COMP_DIFF_Y),
+                    ("comp_masked", sys::AV1_PERF_INTER_COMP_MASKED),
+                    ("comp_warp", sys::AV1_PERF_INTER_COMP_WARP),
+                    ("chroma_2x2", sys::AV1_PERF_INTER_CHROMA_2X2),
+                    ("sync0", sys::AV1_PERF_INTER_SYNC0),
+                    ("comp_diff_uv", sys::AV1_PERF_INTER_COMP_DIFF_UV),
+                    ("comp_warp_diff_uv", sys::AV1_PERF_INTER_COMP_WARP_DIFF_UV),
+                    ("obmc_above", sys::AV1_PERF_INTER_OBMC_ABOVE),
+                    ("sync1", sys::AV1_PERF_INTER_SYNC1),
+                    ("obmc_left", sys::AV1_PERF_INTER_OBMC_LEFT),
+                    ("sync2", sys::AV1_PERF_INTER_SYNC2),
+                ];
+                println!("inter detail ({} inter frames, ms/inter-frame):", perf.inter_frames);
+                for (name, id) in sections {
+                    let idx = id as usize;
+                    let ms = perf.inter_ms[idx] / in_n;
+                    let disp = perf.inter_dispatches[idx] as f64 / in_n;
+                    let grp = perf.inter_groups[idx] as f64 / in_n;
+                    let mpix = perf.inter_pixels[idx] as f64 / in_n / 1e6;
+                    if ms >= 0.005 || perf.inter_dispatches[idx] > 0 {
+                        println!("  {name:<18} {ms:6.2} ms | disp={disp:5.1} grp={grp:7.1} mpix={mpix:5.2}");
+                    }
+                }
+            }
         } else {
             println!("gpu/sub: timestamps unavailable on this adapter");
         }
