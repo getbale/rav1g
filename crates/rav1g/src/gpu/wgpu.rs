@@ -458,6 +458,7 @@ pub struct WgpuTimestampQueries {
     query_set: wgpu::QuerySet,
     resolve_buf: wgpu::Buffer,
     count: u32,
+    primed: AtomicBool,
 }
 
 pub struct WgpuReadback {
@@ -1078,6 +1079,18 @@ impl<'a> Queue<'a> {
                 RecordedCmd::WriteTimestamp { queries, index } => {
                     flush_pass(&mut encoder, &mut pending_dispatches);
                     pending_barriers.clear();
+                    // Prime a newly created QuerySet once in a prior submission so drivers that
+                    // lazily initialize VkQueryPool memory (e.g. Mali Vulkan on short output-only
+                    // command buffers) never resolve stale bytes on the first use.
+                    if !queries.primed.swap(true, Ordering::AcqRel) {
+                        let mut prime =
+                            list.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                        for i in 0..queries.count {
+                            prime.write_timestamp(&queries.query_set, i);
+                        }
+                        prime.resolve_query_set(&queries.query_set, 0..queries.count, &queries.resolve_buf, 0);
+                        self.inner.queue.submit(std::iter::once(prime.finish()));
+                    }
                     if index < queries.count {
                         encoder.write_timestamp(&queries.query_set, index);
                     }
@@ -1613,7 +1626,12 @@ impl<'a> Device<'a> {
             usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        Ok(TimestampQueries::from_arc(Arc::new(WgpuTimestampQueries { query_set, resolve_buf, count })))
+        Ok(TimestampQueries::from_arc(Arc::new(WgpuTimestampQueries {
+            query_set,
+            resolve_buf,
+            count,
+            primed: AtomicBool::new(false),
+        })))
     }
 
     pub fn create_readback(&self, size: u64) -> Result<Readback, Error> {
