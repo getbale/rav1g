@@ -279,7 +279,38 @@ mod words {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod words {
+    use std::arch::aarch64::{int16x4_t, vdup_n_s16, vld1_s16, vshl_s16, vst1_s16, vsub_s16};
+
+    #[derive(Clone, Copy)]
+    pub struct Words(int16x4_t);
+
+    impl Words {
+        #[inline(always)]
+        pub fn new(words: &[u16; 4]) -> Self {
+            // SAFETY: eight bytes are read, and they are there.
+            Self(unsafe { vld1_s16(words.as_ptr().cast()) })
+        }
+    }
+
+    /// `x - ((x - target) >> rate)` for each of the words.
+    #[inline(always)]
+    pub fn adapt(words: &mut [u16; 4], target: Words, rate: &[u64; 2]) {
+        // SAFETY: eight bytes are read and written; negative shift in `vshl_s16` is arithmetic right shift.
+        unsafe {
+            let x = vld1_s16(words.as_ptr().cast());
+            let shift = vdup_n_s16(-(rate[0] as i16));
+            let step = vshl_s16(vsub_s16(x, target.0), shift);
+            vst1_s16(words.as_mut_ptr().cast(), vsub_s16(x, step));
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+)))]
 mod words {
     #[derive(Clone, Copy)]
     pub struct Words([u16; 4]);
