@@ -357,6 +357,7 @@ unsafe fn cdef_filter_run(
     src: *const HwFrameBuffer,
     dst: *const HwFrameBuffer,
     fused: Option<FusedTarget>,
+    direct_planes: [bool; 3],
 ) {
     // SAFETY: the caller's contract; the lists are mapped buffers of the slot, sized for the largest
     // frame of the decoder, and the mode info grid covers the frame.
@@ -448,9 +449,10 @@ unsafe fn cdef_filter_run(
         (*data).uv_offset[0] = source.planes[1].offset;
         (*data).uv_offset[1] = source.planes[2].offset;
 
-        (*data).dst_offset[0] = target.planes[0].offset;
-        (*data).dst_offset[1] = target.planes[1].offset;
-        (*data).dst_offset[2] = target.planes[2].offset;
+        let dst_fb = &*td.dst_frame_buffer;
+        for p in 0..3 {
+            (*data).dst_offset[p] = if direct_planes[p] { dst_fb.planes[p].offset } else { target.planes[p].offset };
+        }
 
         (*data).out_crop_w = source.y_crop_width;
         (*data).out_crop_h = source.y_crop_height;
@@ -584,6 +586,7 @@ unsafe fn looprestoration(
     cm: *mut AV1_COMMON,
     lr_ctxt: *mut AV1LrStruct,
     fused: Option<FusedTarget>,
+    direct_planes: [bool; 3],
 ) {
     // SAFETY: the caller's contract; the two unit lists are mapped buffers of the slot, sized for the
     // units of the largest frame of the decoder.
@@ -713,41 +716,45 @@ unsafe fn looprestoration(
             } else {
                 &raw const (*lib).shader_loop_rest_wiener_sp_tex
             };
-            let mut bound = luma_shader;
-            let shader = pipeline(bound);
-            commands.set_pipeline(shader);
-            commands.set_layout(shader.layout());
-            commands.bind_read(0, frame_buffers.location());
-            commands.bind_read(1, buffer(td.loop_rest_types).location());
-            commands.bind_read(2, buffer(td.loop_rest_wiener).location());
-            commands.bind_write(3, frame_buffers.location());
-            commands.bind_constants(4, sgr_constants.location);
-            commands.bind_constants(5, plane_constants.location);
-            bind_fused_planes(dec, 7, target.pair);
+            let do_luma = (target.write_fb_y && !direct_planes[0]) || target.out_luma;
+            let do_chroma = (target.write_fb_uv && !direct_planes[1]) || target.out_chroma;
+            if do_luma || do_chroma {
+                let mut bound = if do_luma { luma_shader } else { chroma_shader };
+                let shader = pipeline(bound);
+                commands.set_pipeline(shader);
+                commands.set_layout(shader.layout());
+                commands.bind_read(0, frame_buffers.location());
+                commands.bind_read(1, buffer(td.loop_rest_types).location());
+                commands.bind_read(2, buffer(td.loop_rest_wiener).location());
+                commands.bind_write(3, frame_buffers.location());
+                commands.bind_constants(4, sgr_constants.location);
+                commands.bind_constants(5, plane_constants.location);
+                bind_fused_planes(dec, 7, target.pair);
 
-            if target.write_fb_y || target.out_luma {
-                let flags = c_int::from(target.write_fb_y) | (c_int::from(target.out_luma) << 1);
-                commands.set_inline_constants(6, &[c_int::from(restored[0]), 0, flags], 0);
-                commands.dispatch(((pl_width[0] + 15) >> 4) as u32, ((pl_height[0] + 7) >> 3) as u32, 1);
-            }
-            if target.write_fb_uv || target.out_chroma {
-                if chroma_shader != bound {
-                    bound = chroma_shader;
-                    commands.set_pipeline(pipeline(bound));
+                if do_luma {
+                    let flags = c_int::from(target.write_fb_y) | (c_int::from(target.out_luma) << 1);
+                    commands.set_inline_constants(6, &[c_int::from(restored[0]), 0, flags], 0);
+                    commands.dispatch(((pl_width[0] + 15) >> 4) as u32, ((pl_height[0] + 7) >> 3) as u32, 1);
                 }
-                let do_rest = c_int::from(restored[1]) | (c_int::from(restored[2]) << 1);
-                let flags = c_int::from(target.write_fb_uv)
-                    | (c_int::from(target.out_chroma) << 2)
-                    | (c_int::from(target.is_monochrome) << 3)
-                    | 16;
-                commands.set_inline_constants(6, &[do_rest, 1, flags], 0);
-                commands.dispatch(((pl_width[1] + 15) >> 4) as u32, ((pl_height[1] + 3) >> 2) as u32, 1);
+                if do_chroma {
+                    if chroma_shader != bound {
+                        bound = chroma_shader;
+                        commands.set_pipeline(pipeline(bound));
+                    }
+                    let do_rest = c_int::from(restored[1]) | (c_int::from(restored[2]) << 1);
+                    let flags = c_int::from(target.write_fb_uv)
+                        | (c_int::from(target.out_chroma) << 2)
+                        | (c_int::from(target.is_monochrome) << 3)
+                        | 16;
+                    commands.set_inline_constants(6, &[do_rest, 1, flags], 0);
+                    commands.dispatch(((pl_width[1] + 15) >> 4) as u32, ((pl_height[1] + 3) >> 2) as u32, 1);
+                }
+                if (do_luma && target.write_fb_y) || (do_chroma && target.write_fb_uv) || stage_dump_active(dec) {
+                    commands.write_barrier(frame_buffers);
+                }
             }
-            if target.write_fb_y || target.write_fb_uv || stage_dump_active(dec) {
-                commands.write_barrier(frame_buffers);
-            }
-        } else {
-            // Keep one dispatch per plane and use the same root bindings for both pipelines.
+        } else if !direct_planes.iter().all(|&d| d) {
+            // Keep one dispatch per remaining plane and use the same root bindings for both pipelines.
             let shaders = needs_general.map(|needs_general| {
                 if needs_general {
                     &raw const (*lib).shader_loop_rest
@@ -755,7 +762,8 @@ unsafe fn looprestoration(
                     &raw const (*lib).shader_loop_rest_wiener
                 }
             });
-            let mut bound = shaders[0];
+            let first = direct_planes.iter().position(|&d| !d).unwrap_or(0);
+            let mut bound = shaders[first];
             let shader = pipeline(bound);
             commands.set_pipeline(shader);
             commands.set_layout(shader.layout());
@@ -767,6 +775,9 @@ unsafe fn looprestoration(
             commands.bind_constants(5, plane_constants.location);
 
             for (p, shader) in shaders.into_iter().enumerate() {
+                if direct_planes[p] {
+                    continue;
+                }
                 if shader != bound {
                     bound = shader;
                     commands.set_pipeline(pipeline(bound));
@@ -853,7 +864,28 @@ pub(crate) unsafe fn cdef_looprestoration(
         let superres_fused = if td.do_superres != 0 && td.do_loop_rest == 0 { fused } else { None };
         let lr_fused = if td.do_loop_rest != 0 { fused } else { None };
 
-        cdef_filter_run(dec, &*cm, td.frame_buffer, cdef_dst, cdef_fused);
+        // When CDEF feeds loop restoration without superres, planes with RESTORE_NONE that do not
+        // need a fused semi-planar output write can go directly from CDEF to `dst_frame_buffer`,
+        // skipping the copy-only loop-restoration dispatch and its back-buffer round-trip.
+        let direct_planes = if td.do_cdef != 0
+            && td.do_loop_rest != 0
+            && td.do_superres == 0
+            && !stage_dump_active(dec)
+        {
+            let restored =
+                [0, 1, 2].map(|p| u32::from((*cm).rst_info[p].frame_restoration_type) != RESTORE_NONE as u32);
+            match lr_fused {
+                None => restored.map(|r| !r),
+                Some(f) => {
+                    let direct_uv = !restored[1] && !restored[2] && !f.out_chroma;
+                    [!restored[0] && !f.out_luma, direct_uv, direct_uv]
+                }
+            }
+        } else {
+            [false; 3]
+        };
+
+        cdef_filter_run(dec, &*cm, td.frame_buffer, cdef_dst, cdef_fused, direct_planes);
 
         if td.do_superres != 0 {
             let h_border = 16;
@@ -908,6 +940,6 @@ pub(crate) unsafe fn cdef_looprestoration(
             buf.widths[1] = dst_fb.width >> 1;
         }
 
-        looprestoration(dec, cm, lr_ctxt.cast(), lr_fused);
+        looprestoration(dec, cm, lr_ctxt.cast(), lr_fused, direct_planes);
     }
 }
