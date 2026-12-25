@@ -103,9 +103,9 @@
 #endif
       }
     } else {
-      const BlockFilter f = block_filter(pri_y, sec_y, t_y ? dir_var.x : 0, damping, coeff_shift);
+      const BlockFilter f = block_filter(pri_y, sec_y, t_y ? dir_var.x : 0, damping, coeff_shift, LUMA_STRIDE);
       [loop] for (r = 0; r < 8; r++) {
-        const uint2 res = filter_unit(s0 + r * LUMA_STRIDE, f, LUMA_STRIDE);
+        const uint2 res = filter_unit(s0 + r * LUMA_STRIDE, f);
 #ifdef CDEF_OUTPUT_SP_TEX
         if (write_fb_y) store_unit(data.dst_offset_y, data.pl.x, x, y + r, res);
         if (out_luma) sp_store_luma(x, y + r, unpack4(res), crop_w, crop_h, data.hbd, int2(0, 0));
@@ -175,9 +175,9 @@
         }
       }
     } else {
-      const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift);
+      const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift, CHROMA_STRIDE);
       [loop] for (r = 0; r < 4; r++) {
-        const uint2 res = filter_unit(chroma_s0 + r * CHROMA_STRIDE, f, CHROMA_STRIDE);
+        const uint2 res = filter_unit(chroma_s0 + r * CHROMA_STRIDE, f);
         if (write_fb_uv) store_unit(uv_dst, data.uv_stride, uvx, uvy + r, res);
         if (exch_uv) {
           lds[CHROMA_EXCH_BASE + tid * 8 + r * 2] = res.x;
@@ -213,9 +213,9 @@
         store_unit(uv_dst, data.uv_stride, uvx, uvy + r, uint2(lds[w], lds[w + 1]));
       }
     } else {
-      const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift);
+      const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift, CHROMA_STRIDE);
       [loop] for (r = 0; r < 4; r++) {
-        store_unit(uv_dst, data.uv_stride, uvx, uvy + r, filter_unit(chroma_s0 + r * CHROMA_STRIDE, f, CHROMA_STRIDE));
+        store_unit(uv_dst, data.uv_stride, uvx, uvy + r, filter_unit(chroma_s0 + r * CHROMA_STRIDE, f));
       }
     }
   }

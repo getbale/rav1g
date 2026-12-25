@@ -272,7 +272,7 @@ int get_msb(uint n) { return max(0, (int)firstbithigh(n)); }
 
 int constrain(int diff, int threshold, int shift) {
   const int a = abs(diff);
-  const int m = min(a, max(0, threshold - (a >> shift)));
+  const int m = clamp(threshold - (a >> shift), 0, a);
   return diff < 0 ? -m : m;
 }
 
@@ -288,14 +288,19 @@ struct BlockFilter {
   int sec_shift;
   int pri_tap0;
   int pri_tap1;
-  int dir;
+  int pri_off0;
+  int pri_off1;
+  int sec_off0;
+  int sec_off1;
+  int sec_off2;
+  int sec_off3;
 };
 
 int tap_offset(int dir, int tap, int stride) {
   return i24(data.cdef_directions[dir][tap].y) * stride + data.cdef_directions[dir][tap].x;
 }
 
-BlockFilter block_filter(int pri_strength, int sec_strength, int dir, int damping, int coeff_shift) {
+BlockFilter block_filter(int pri_strength, int sec_strength, int dir, int damping, int coeff_shift, int stride) {
   BlockFilter f;
   const int p_t = (pri_strength >> coeff_shift) & 1;
   f.pri_strength = pri_strength;
@@ -304,7 +309,12 @@ BlockFilter block_filter(int pri_strength, int sec_strength, int dir, int dampin
   f.sec_shift = max(0, damping - get_msb(sec_strength));
   f.pri_tap0 = 4 - p_t;
   f.pri_tap1 = 2 + p_t;
-  f.dir = dir;
+  f.pri_off0 = tap_offset(dir, 0, stride);
+  f.pri_off1 = tap_offset(dir, 1, stride);
+  f.sec_off0 = tap_offset(dir + 2, 0, stride);
+  f.sec_off1 = tap_offset(dir + 6, 0, stride);
+  f.sec_off2 = tap_offset(dir + 2, 1, stride);
+  f.sec_off3 = tap_offset(dir + 6, 1, stride);
   return f;
 }
 
@@ -316,23 +326,26 @@ int4 load_even4(int s) {
   return res;
 }
 
-int4 tap_samples(int s) {
+int4 load_odd4(int s) {
   const int w = s >> 1;
   const uint a = lds[w];
   const uint b = lds[w + 1];
-  if (s & 1) {
-    const uint c = lds[w + 2];
-    const int4 odd = {(int)(a >> 16), (int)(b & 0xffffu), (int)(b >> 16), (int)(c & 0xffffu)};
-    return odd;
-  }
-  const int4 even = {(int)(a & 0xffffu), (int)(a >> 16), (int)(b & 0xffffu), (int)(b >> 16)};
-  return even;
+  const uint c = lds[w + 2];
+  const int4 res = {(int)(a >> 16), (int)(b & 0xffffu), (int)(b >> 16), (int)(c & 0xffffu)};
+  return res;
 }
 
 void add_tap_pair(int s, int offset, int weight, int strength, int shift, int4 x,
                   inout int4 sum, inout int4 lo, inout int4 hi) {
-  const int4 pos = tap_samples(s + offset);
-  const int4 neg = tap_samples(s - offset);
+  int4 pos;
+  int4 neg;
+  if (offset & 1) {
+    pos = load_odd4(s + offset);
+    neg = load_odd4(s - offset);
+  } else {
+    pos = load_even4(s + offset);
+    neg = load_even4(s - offset);
+  }
   [unroll] for (int j = 0; j < 4; j++) {
     const int a = pos[j];
     const int b = neg[j];
@@ -344,22 +357,21 @@ void add_tap_pair(int s, int offset, int weight, int strength, int shift, int4 x
   }
 }
 
-uint2 filter_unit(int s, BlockFilter f, int stride) {
+uint2 filter_unit(int s, BlockFilter f) {
   const int4 x = load_even4(s);
   int4 sum = {0, 0, 0, 0};
   int4 lo = x;
   int4 hi = x;
   if (f.pri_strength) {
     [loop] for (int t = 0; t < 2; t++) {
-      add_tap_pair(s, tap_offset(f.dir, t, stride), t == 0 ? f.pri_tap0 : f.pri_tap1, f.pri_strength, f.pri_shift, x,
-                   sum, lo, hi);
+      add_tap_pair(s, t == 0 ? f.pri_off0 : f.pri_off1, t == 0 ? f.pri_tap0 : f.pri_tap1, f.pri_strength, f.pri_shift,
+                   x, sum, lo, hi);
     }
   }
   if (f.sec_strength) {
     [loop] for (int k = 0; k < 4; k++) {
-      const int t = k >> 1;
-      const int d_off = (k & 1) ? 6 : 2;
-      add_tap_pair(s, tap_offset(f.dir + d_off, t, stride), 2 - t, f.sec_strength, f.sec_shift, x, sum, lo, hi);
+      const int off = k == 0 ? f.sec_off0 : (k == 1 ? f.sec_off1 : (k == 2 ? f.sec_off2 : f.sec_off3));
+      add_tap_pair(s, off, 2 - (k >> 1), f.sec_strength, f.sec_shift, x, sum, lo, hi);
     }
   }
   int4 y;
@@ -574,9 +586,9 @@ int cost_slot(int block_id) {
 #endif
       }
     } else {
-      const BlockFilter f = block_filter(pri_y, sec_y, t_y ? dir_var.x : 0, damping, coeff_shift);
+      const BlockFilter f = block_filter(pri_y, sec_y, t_y ? dir_var.x : 0, damping, coeff_shift, LUMA_STRIDE);
       [loop] for (r = 0; r < 8; r++) {
-        const uint2 res = filter_unit(s0 + i24(r) * LUMA_STRIDE, f, LUMA_STRIDE);
+        const uint2 res = filter_unit(s0 + i24(r) * LUMA_STRIDE, f);
 #ifdef CDEF_OUTPUT_SP_TEX
         if (write_fb_y) store_unit(data.dst_offset_y, data.pl.x, x, y + r, res);
         if (out_luma) sp_store_luma(x, y + r, unpack4(res), crop_w, crop_h, data.hbd, int2(0, 0));
@@ -648,9 +660,9 @@ int cost_slot(int block_id) {
         }
       }
     } else {
-      const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift);
+      const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift, CHROMA_STRIDE);
       [loop] for (r = 0; r < 4; r++) {
-        const uint2 res = filter_unit(chroma_s0 + i24(r) * CHROMA_STRIDE, f, CHROMA_STRIDE);
+        const uint2 res = filter_unit(chroma_s0 + i24(r) * CHROMA_STRIDE, f);
         if (write_fb_uv) store_unit(uv_dst, data.uv_stride, uvx, uvy + r, res);
         if (exch_uv) {
           lds[CHROMA_EXCH_BASE + tid * 8 + r * 2] = res.x;
@@ -688,9 +700,9 @@ int cost_slot(int block_id) {
       store_unit(uv_dst, data.uv_stride, uvx, uvy + r, uint2(lds[w], lds[w + 1]));
     }
   } else {
-    const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift);
+    const BlockFilter f = block_filter(pri_uv, sec_uv, t_uv ? dir_var.x : 0, damping - 1, coeff_shift, CHROMA_STRIDE);
     [loop] for (r = 0; r < 4; r++) {
-      const uint2 res = filter_unit(chroma_s0 + i24(r) * CHROMA_STRIDE, f, CHROMA_STRIDE);
+      const uint2 res = filter_unit(chroma_s0 + i24(r) * CHROMA_STRIDE, f);
       store_unit(uv_dst, data.uv_stride, uvx, uvy + r, res);
     }
   }
