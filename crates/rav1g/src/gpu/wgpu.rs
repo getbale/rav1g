@@ -299,11 +299,14 @@ pub struct WgpuQueue {
     state: Mutex<QueueState>,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+const MAX_BG_BINDINGS: usize = 16;
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct BindGroupKey {
     layout_id: u64,
     inline_gen: u64,
-    bindings: Vec<(u32, u64, u64, u64)>,
+    len: u8,
+    bindings: [(u32, u64, u64, u64); MAX_BG_BINDINGS],
 }
 
 #[derive(Default)]
@@ -844,9 +847,14 @@ impl<'a> Queue<'a> {
                 label: None,
                 timestamp_writes: None,
             });
+            let mut last_pipeline: usize = 0;
             for d in dispatches.drain(..) {
                 if let Some(compute_pipeline) = d.pipeline.get_or_compile() {
-                    pass.set_pipeline(compute_pipeline);
+                    let p_ptr = std::ptr::from_ref(compute_pipeline) as usize;
+                    if p_ptr != last_pipeline {
+                        pass.set_pipeline(compute_pipeline);
+                        last_pipeline = p_ptr;
+                    }
                     if let Some(off) = d.inline_offset {
                         pass.set_bind_group(0, &d.bind_group, &[off]);
                     } else {
@@ -866,7 +874,8 @@ impl<'a> Queue<'a> {
         let mut dispatch_idx = 0usize;
         let mut readbacks: Vec<NativeBuffer> = Vec::new();
         let mut pending_dispatches: Vec<PendingDispatch> = Vec::new();
-        let mut pending_barriers: HashSet<u64> = HashSet::new();
+        let mut pending_barriers: Vec<u64> = Vec::with_capacity(8);
+        let mut last_bg: Option<(BindGroupKey, wgpu::BindGroup)> = None;
         let max_ubo = list.limits.max_uniform_buffer_binding_size as u64;
 
         for cmd in cmds {
@@ -917,15 +926,17 @@ impl<'a> Queue<'a> {
                     }
 
                     let mut need_flush = false;
-                    let mut key_bindings = Vec::with_capacity(
-                        (layout.desc.read_buffers + layout.desc.write_buffers + layout.desc.constant_blocks) as usize,
-                    );
+                    let mut key_bindings = [(0u32, 0u64, 0u64, 0u64); MAX_BG_BINDINGS];
+                    let mut key_len = 0usize;
                     for i in 0..layout.desc.read_buffers {
                         if let Some((buf, off)) = &read_slots[i as usize] {
                             if pending_barriers.contains(&buf.id) {
                                 need_flush = true;
                             }
-                            key_bindings.push((i, buf.id, *off, 0));
+                            if key_len < MAX_BG_BINDINGS {
+                                key_bindings[key_len] = (i, buf.id, *off, 0);
+                                key_len += 1;
+                            }
                         }
                     }
                     for i in 0..layout.desc.write_buffers {
@@ -933,7 +944,10 @@ impl<'a> Queue<'a> {
                             if pending_barriers.contains(&buf.id) {
                                 need_flush = true;
                             }
-                            key_bindings.push((32 + i, buf.id, *off, 0));
+                            if key_len < MAX_BG_BINDINGS {
+                                key_bindings[key_len] = (32 + i, buf.id, *off, 0);
+                                key_len += 1;
+                            }
                         }
                     }
                     for i in 0..layout.desc.constant_blocks {
@@ -942,7 +956,10 @@ impl<'a> Queue<'a> {
                                 need_flush = true;
                             }
                             let avail = buf.size.saturating_sub(*off).min(max_ubo).max(16);
-                            key_bindings.push((64 + i, buf.id, *off, avail));
+                            if key_len < MAX_BG_BINDINGS {
+                                key_bindings[key_len] = (64 + i, buf.id, *off, avail);
+                                key_len += 1;
+                            }
                         }
                     }
                     if need_flush {
@@ -953,75 +970,84 @@ impl<'a> Queue<'a> {
                     let bg_key = BindGroupKey {
                         layout_id: layout.id,
                         inline_gen: if has_inline { inline_gen } else { 0 },
+                        len: key_len as u8,
                         bindings: key_bindings,
                     };
 
-                    let state = self.inner.state.lock().unwrap();
-                    let bind_group = if let Some(cached) = state.bind_groups.get(&bg_key) {
-                        cached.clone()
+                    let bind_group = if let Some((last_key, last_val)) = &last_bg
+                        && *last_key == bg_key
+                    {
+                        last_val.clone()
                     } else {
-                        drop(state);
-                        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
-                        for i in 0..layout.desc.read_buffers {
-                            if let Some((buf, off)) = &read_slots[i as usize] {
+                        let state = self.inner.state.lock().unwrap();
+                        let bg = if let Some(cached) = state.bind_groups.get(&bg_key) {
+                            cached.clone()
+                        } else {
+                            drop(state);
+                            let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(key_len + 1);
+                            for i in 0..layout.desc.read_buffers {
+                                if let Some((buf, off)) = &read_slots[i as usize] {
+                                    entries.push(wgpu::BindGroupEntry {
+                                        binding: i,
+                                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                            buffer: &buf.buffer,
+                                            offset: *off,
+                                            size: None,
+                                        }),
+                                    });
+                                }
+                            }
+                            for i in 0..layout.desc.write_buffers {
+                                if let Some((buf, off)) = &write_slots[i as usize] {
+                                    entries.push(wgpu::BindGroupEntry {
+                                        binding: 32 + i,
+                                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                            buffer: &buf.buffer,
+                                            offset: *off,
+                                            size: None,
+                                        }),
+                                    });
+                                }
+                            }
+                            for i in 0..layout.desc.constant_blocks {
+                                if let Some((buf, off)) = &const_slots[i as usize] {
+                                    let avail = buf.size.saturating_sub(*off).min(max_ubo).max(16);
+                                    entries.push(wgpu::BindGroupEntry {
+                                        binding: 64 + i,
+                                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                            buffer: &buf.buffer,
+                                            offset: *off,
+                                            size: NonZeroU64::new(avail),
+                                        }),
+                                    });
+                                }
+                            }
+                            if has_inline && let Some(ibuf) = &inline_buf {
+                                let len = (((layout.desc.inline_constants as u64) * 4).max(16) + 15) & !15;
                                 entries.push(wgpu::BindGroupEntry {
-                                    binding: i,
+                                    binding: 64 + layout.desc.constant_blocks,
                                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: &buf.buffer,
-                                        offset: *off,
-                                        size: None,
+                                        buffer: ibuf,
+                                        offset: 0,
+                                        size: NonZeroU64::new(len),
                                     }),
                                 });
                             }
-                        }
-                        for i in 0..layout.desc.write_buffers {
-                            if let Some((buf, off)) = &write_slots[i as usize] {
-                                entries.push(wgpu::BindGroupEntry {
-                                    binding: 32 + i,
-                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: &buf.buffer,
-                                        offset: *off,
-                                        size: None,
-                                    }),
-                                });
-                            }
-                        }
-                        for i in 0..layout.desc.constant_blocks {
-                            if let Some((buf, off)) = &const_slots[i as usize] {
-                                let avail = buf.size.saturating_sub(*off).min(max_ubo).max(16);
-                                entries.push(wgpu::BindGroupEntry {
-                                    binding: 64 + i,
-                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: &buf.buffer,
-                                        offset: *off,
-                                        size: NonZeroU64::new(avail),
-                                    }),
-                                });
-                            }
-                        }
-                        if has_inline && let Some(ibuf) = &inline_buf {
-                            let len = (((layout.desc.inline_constants as u64) * 4).max(16) + 15) & !15;
-                            entries.push(wgpu::BindGroupEntry {
-                                binding: 64 + layout.desc.constant_blocks,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: ibuf,
-                                    offset: 0,
-                                    size: NonZeroU64::new(len),
-                                }),
-                            });
-                        }
 
-                        let bg = list.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: None,
-                            layout: &layout.bind_group_layout,
-                            entries: &entries,
-                        });
-                        STAT_BIND_GROUPS_CREATED.fetch_add(1, Ordering::Relaxed);
-                        let mut state = self.inner.state.lock().unwrap();
-                        if state.bind_groups.len() >= 512 {
-                            state.bind_groups.clear();
-                        }
-                        state.bind_groups.insert(bg_key, bg.clone());
+                            let bg = list.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: None,
+                                layout: &layout.bind_group_layout,
+                                entries: &entries,
+                            });
+                            STAT_BIND_GROUPS_CREATED.fetch_add(1, Ordering::Relaxed);
+                            let mut state = self.inner.state.lock().unwrap();
+                            if state.bind_groups.len() >= 512 {
+                                state.bind_groups.clear();
+                            }
+                            state.bind_groups.insert(bg_key, bg.clone());
+                            bg
+                        };
+                        last_bg = Some((bg_key, bg.clone()));
                         bg
                     };
 
@@ -1035,8 +1061,8 @@ impl<'a> Queue<'a> {
                     });
                 }
                 RecordedCmd::WriteBarrier(buf_id) => {
-                    if !pending_dispatches.is_empty() {
-                        pending_barriers.insert(buf_id);
+                    if !pending_dispatches.is_empty() && !pending_barriers.contains(&buf_id) {
+                        pending_barriers.push(buf_id);
                     }
                 }
                 RecordedCmd::CopyBuffer { dst, dst_offset, src, src_offset, size } => {
