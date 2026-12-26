@@ -405,7 +405,10 @@ impl WgpuPipeline {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
             cache,
         });
         STAT_PIPELINES_CREATED.fetch_add(1, Ordering::Relaxed);
