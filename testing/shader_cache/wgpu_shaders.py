@@ -58,14 +58,31 @@ def main() -> int:
     os.makedirs(wgsl_dir, exist_ok=True)
 
     shaders = sorted(glob.glob(os.path.join(SHADERS, '*.hlsl')))
+    # Optional f16 variants for adapters exposing wgpu::Features::SHADER_F16.
+    extra = [
+        (
+            'cdef_filter_v3_f16',
+            os.path.join(SHADERS, 'cdef_filter_v3.hlsl'),
+            [
+                '-T', 'cs_6_2', '-E', 'main', '-HV', '2018',
+                '-DRAV1G_WGSL', '-DRAV1G_CDEF_F16', '-enable-16bit-types',
+                '-Wno-ambig-lit-shift',
+                '-spirv', '-fspv-target-env=vulkan1.2',
+                '-fvk-t-shift', '0', '0',
+                '-fvk-u-shift', '32', '0',
+                '-fvk-b-shift', '64', '0',
+                '-fvk-s-shift', '96', '0',
+            ],
+        ),
+    ]
+    jobs = [(os.path.splitext(os.path.basename(src))[0], src, DXC_SPIRV_ARGS) for src in shaders] + extra
     failed = []
     with tempfile.TemporaryDirectory() as tmp:
-        for src in shaders:
-            name = os.path.splitext(os.path.basename(src))[0]
+        for name, src, dxc_args in jobs:
             spv = os.path.join(tmp, name + '.spv')
             wgsl = os.path.join(wgsl_dir, name + '.wgsl')
 
-            r = subprocess.run([args.dxc, *DXC_SPIRV_ARGS, '-Fo', spv, src], capture_output=True, text=True)
+            r = subprocess.run([args.dxc, *dxc_args, '-Fo', spv, src], capture_output=True, text=True)
             if r.returncode != 0:
                 failed.append((name, 'dxc', (r.stderr or r.stdout).strip().splitlines()[:2]))
                 continue
@@ -87,7 +104,7 @@ def main() -> int:
                 continue
 
     if failed:
-        print(f'wgpu_shaders: {len(shaders) - len(failed)}/{len(shaders)} OK, {len(failed)} FAILED:', file=sys.stderr)
+        print(f'wgpu_shaders: {len(jobs) - len(failed)}/{len(jobs)} OK, {len(failed)} FAILED:', file=sys.stderr)
         for name, stage, lines in failed:
             print(f'  {name} ({stage}): {" | ".join(lines)}', file=sys.stderr)
         return 1
@@ -97,7 +114,7 @@ def main() -> int:
     with open(os.path.join(args.out, 'shader_set.txt'), 'w', encoding='utf-8') as f:
         f.write(f'WGSL ({dxc_ver}; naga {naga_ver})\n')
 
-    print(f'wgpu_shaders: {len(shaders)}/{len(shaders)} shaders compiled and validated to {wgsl_dir}')
+    print(f'wgpu_shaders: {len(jobs)}/{len(jobs)} shaders compiled and validated to {wgsl_dir}')
     return 0
 
 

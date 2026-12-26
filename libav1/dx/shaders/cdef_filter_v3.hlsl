@@ -65,8 +65,15 @@ struct CDefData {
 
 cbuffer cb_cdef_data : register(b0) { CDefData data; }
 
+#ifdef RAV1G_CDEF_F16
+// Exact power-of-2 sentinel in IEEE binary16 (32768.0h): large enough that constrain == 0 and
+// min(lo, a) ignores it for all 8/10-bit CDEF parameters, while a < 2048.0h filters it out of hi.
+#define CDEF_VERY_LARGE (0x8000)
+#define CDEF_VERY_LARGE_X2 (0x80008000u)
+#else
 #define CDEF_VERY_LARGE (30000)
 #define CDEF_VERY_LARGE_X2 (0x75307530u)
+#endif
 
 #ifdef CDEF_OUTPUT_SP_TEX
 #define CDEF_FLAG_WRITE_FB_Y 1
@@ -318,6 +325,86 @@ BlockFilter block_filter(int pri_strength, int sec_strength, int dir, int dampin
   return f;
 }
 
+#ifdef RAV1G_CDEF_F16
+// Native 16-bit floating-point CDEF filter (AV1 7.15): IEEE binary16 has an 11-bit significand
+// (exact integers in [-2048, +2048]). All filter intermediates fit strictly inside that range:
+//   pixels: [0, 1023], diff: [-1023, +1023], |constrain|: <= 60, |sum|: <= 912.
+// Right-shift by shift in [0, 8] is floor(a * 2^-shift), which is bit-exact because multiplying
+// an exact integer by a power of 2 in normal binary16 range introduces zero rounding error.
+float16_t4 load_even4_f16(int s) {
+  const int w = s >> 1;
+  const uint a = lds[w];
+  const uint b = lds[w + 1];
+  return (float16_t4)float4((float)(a & 0xffffu), (float)(a >> 16), (float)(b & 0xffffu), (float)(b >> 16));
+}
+
+float16_t4 load_odd4_f16(int s) {
+  const int w = s >> 1;
+  const uint a = lds[w];
+  const uint b = lds[w + 1];
+  const uint c = lds[w + 2];
+  return (float16_t4)float4((float)(a >> 16), (float)(b & 0xffffu), (float)(b >> 16), (float)(c & 0xffffu));
+}
+
+float16_t inv_pow2_f16(int shift) {
+  return (float16_t)asfloat((127 - min(shift, 8)) << 23);
+}
+
+float16_t4 constrain_f16(float16_t4 diff, float16_t threshold, float16_t inv_pow2) {
+  const float16_t4 zero = float16_t4(0.0h, 0.0h, 0.0h, 0.0h);
+  const float16_t4 a = abs(diff);
+  const float16_t4 m = clamp(threshold - floor(a * inv_pow2), zero, a);
+  return diff < zero ? -m : m;
+}
+
+void add_tap_pair_f16(int s, int offset, float16_t weight, float16_t strength, float16_t inv_pow2, float16_t4 x,
+                      inout float16_t4 sum, inout float16_t4 lo, inout float16_t4 hi) {
+  float16_t4 pos;
+  float16_t4 neg;
+  if (offset & 1) {
+    pos = load_odd4_f16(s + offset);
+    neg = load_odd4_f16(s - offset);
+  } else {
+    pos = load_even4_f16(s + offset);
+    neg = load_even4_f16(s - offset);
+  }
+  sum += weight * (constrain_f16(pos - x, strength, inv_pow2) + constrain_f16(neg - x, strength, inv_pow2));
+  lo = min(lo, min(pos, neg));
+  const float16_t4 zero = float16_t4(0.0h, 0.0h, 0.0h, 0.0h);
+  const float16_t4 lim = float16_t4(2048.0h, 2048.0h, 2048.0h, 2048.0h);
+  const float16_t4 pos_hi = pos < lim ? pos : zero;
+  const float16_t4 neg_hi = neg < lim ? neg : zero;
+  hi = max(hi, max(pos_hi, neg_hi));
+}
+
+uint2 filter_unit(int s, BlockFilter f) {
+  const float16_t4 x = load_even4_f16(s);
+  float16_t4 sum = float16_t4(0.0h, 0.0h, 0.0h, 0.0h);
+  float16_t4 lo = x;
+  float16_t4 hi = x;
+  if (f.pri_strength) {
+    const float16_t pri_s = (float16_t)(float)f.pri_strength;
+    const float16_t pri_inv = inv_pow2_f16(f.pri_shift);
+    [loop] for (int t = 0; t < 2; t++) {
+      add_tap_pair_f16(s, t == 0 ? f.pri_off0 : f.pri_off1, (float16_t)(float)(t == 0 ? f.pri_tap0 : f.pri_tap1),
+                       pri_s, pri_inv, x, sum, lo, hi);
+    }
+  }
+  if (f.sec_strength) {
+    const float16_t sec_s = (float16_t)(float)f.sec_strength;
+    const float16_t sec_inv = inv_pow2_f16(f.sec_shift);
+    [loop] for (int k = 0; k < 4; k++) {
+      const int off = k == 0 ? f.sec_off0 : (k == 1 ? f.sec_off1 : (k == 2 ? f.sec_off2 : f.sec_off3));
+      add_tap_pair_f16(s, off, (float16_t)(float)(2 - (k >> 1)), sec_s, sec_inv, x, sum, lo, hi);
+    }
+  }
+  const float16_t4 zero = float16_t4(0.0h, 0.0h, 0.0h, 0.0h);
+  const float16_t4 adj =
+      sum + (sum < zero ? float16_t4(7.0h, 7.0h, 7.0h, 7.0h) : float16_t4(8.0h, 8.0h, 8.0h, 8.0h));
+  const float4 y = (float4)clamp(x + floor(adj * float16_t(0.0625h)), lo, hi);
+  return uint2((uint)y.x | ((uint)y.y << 16), (uint)y.z | ((uint)y.w << 16));
+}
+#else
 int4 load_even4(int s) {
   const int w = s >> 1;
   const uint a = lds[w];
@@ -380,6 +467,7 @@ uint2 filter_unit(int s, BlockFilter f) {
   }
   return uint2((uint)y.x | ((uint)y.y << 16), (uint)y.z | ((uint)y.w << 16));
 }
+#endif
 
 void copy_rows(int src, int target, int stride, int w4, int height, int x, int y, int rows) {
   [loop] for (int r = 0; r < rows; r++) {

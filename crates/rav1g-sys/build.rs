@@ -305,7 +305,13 @@ fn main() {
     match (wgpu, shaders) {
         (true, Some(shaders)) => {
             let wgsl = shaders.join("dx").join("shaders").join("wgsl");
-            wgsl_shader_table(&mut table, "SHADERS", &wgsl, &names, "The WGSL shaders");
+            let mut wgsl_names = names.clone();
+            for extra in ["cdef_filter_v3_f16"] {
+                if wgsl.join(format!("{extra}.wgsl")).is_file() {
+                    wgsl_names.push(extra.to_owned());
+                }
+            }
+            wgsl_shader_table(&mut table, "SHADERS", &wgsl, &wgsl_names, "The WGSL shaders");
         }
         (false, Some(shaders)) => {
             let bytecode = shaders.join("dx").join("shaders");

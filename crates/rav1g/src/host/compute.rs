@@ -203,6 +203,13 @@ fn shader_table(set: Set) -> &'static [Shader] {
 
 /// The bytecode of a shader by its pipeline name, of one of the sets of the build.
 fn bytecode_of(name: &str, set: Set) -> Option<&'static [u8]> {
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    if name == "cdef_filter_v3"
+        && crate::gpu::wgpu::wgpu_prefer_f16()
+        && let Some(entry) = shader_table(set).iter().find(|entry| entry.name == "cdef_filter_v3_f16")
+    {
+        return Some(entry.code);
+    }
     shader_table(set).iter().find(|entry| entry.name == name).map(|entry| entry.code)
 }
 

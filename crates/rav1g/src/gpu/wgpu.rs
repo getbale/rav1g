@@ -228,8 +228,13 @@ static STAT_PASSES: AtomicU64 = AtomicU64::new(0);
 static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 static LAZY_PIPELINES: AtomicBool = AtomicBool::new(false);
 static ENABLE_TIMESTAMPS: AtomicBool = AtomicBool::new(true);
+static PREFER_F16: AtomicBool = AtomicBool::new(false);
 static PIPELINE_CACHE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ADAPTER_SUMMARY: OnceLock<String> = OnceLock::new();
+
+pub fn wgpu_prefer_f16() -> bool {
+    PREFER_F16.load(Ordering::Relaxed)
+}
 
 pub fn wgpu_set_lazy_pipelines(lazy: bool) {
     LAZY_PIPELINES.store(lazy, Ordering::Relaxed);
@@ -1709,6 +1714,12 @@ pub fn create_hardware_device_and_queue() -> Result<(NativeDevice, NativeQueue),
     let want_ts = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let timestamps_enabled = ENABLE_TIMESTAMPS.load(Ordering::Relaxed) && supported.contains(want_ts);
     let pipeline_cache_enabled = supported.contains(wgpu::Features::PIPELINE_CACHE);
+    let f16_enabled = supported.contains(wgpu::Features::SHADER_F16);
+    // Only prefer f16 shaders on mobile/Apple GPUs with fast native 2x FP16 ALU
+    // (ARM Mali 0x13B5, Apple 0x106B, Qualcomm Adreno 0x5143). Older Intel Gen9
+    // reports SHADER_F16 but regresses ~2.7x on f16 CDEF.
+    let prefer_f16 = f16_enabled && matches!(info.vendor, 0x13B5 | 0x106B | 0x5143);
+    PREFER_F16.store(prefer_f16, Ordering::Relaxed);
     let mut required_features = supported & wgpu::Features::SUBGROUP;
     if timestamps_enabled {
         required_features |= want_ts;
@@ -1719,13 +1730,17 @@ pub fn create_hardware_device_and_queue() -> Result<(NativeDevice, NativeQueue),
     if pipeline_cache_enabled {
         required_features |= wgpu::Features::PIPELINE_CACHE;
     }
+    if f16_enabled {
+        required_features |= wgpu::Features::SHADER_F16;
+    }
     let limits = adapter.limits();
     let _ = ADAPTER_SUMMARY.set(format!(
-        "{} ({:?}, {:?}, subgroup={}, timestamps={}, pipeline_cache={})",
+        "{} ({:?}, {:?}, subgroup={}, f16={}, timestamps={}, pipeline_cache={})",
         info.name,
         info.backend,
         info.device_type,
         required_features.contains(wgpu::Features::SUBGROUP),
+        f16_enabled,
         timestamps_enabled,
         pipeline_cache_enabled,
     ));
