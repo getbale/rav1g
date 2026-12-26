@@ -14,6 +14,9 @@
  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
  */
 
+#ifdef RAV1G_WGSL
+#include "film_grain_v2_wgsl.h"
+#else
 #include "film_grain_const.h"
 
 ByteAddressBuffer src : register(t0);
@@ -595,3 +598,4 @@ groupshared int cb_grain_temp[3][16 * 16];
     }
   }
 }
+#endif

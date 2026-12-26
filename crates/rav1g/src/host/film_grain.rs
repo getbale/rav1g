@@ -316,14 +316,15 @@ pub(crate) unsafe fn filmgrain_run(dec: *mut Av1Core, cm: &AV1_COMMON, enable_ch
         (*data).is_10x3 = c_int::from(target == GrainTarget::Planes && (*dec).tryhdr10x3 != 0 && src.hbd != 0);
         let direct = matches!(target, GrainTarget::SemiPlanarTexture(_));
         // The shared-memory shader processes three adjacent grain blocks per group. The direct
-        // shader processes one. Both read the offsets of every block they process.
-        let blocks_per_group = if direct { 1 } else { 3 };
+        // shader (and the wgpu buffer-output v2 shader) processes one.
+        let v2 = direct || cfg!(all(feature = "wgpu", not(feature = "d3d12")));
+        let blocks_per_group = if v2 { 1 } else { 3 };
         let groups_x = (src.y_crop_width as u32).div_ceil(luma_subblock_size_x as u32 * blocks_per_group);
         let groups_y = (src.y_crop_height as u32).div_ceil(luma_subblock_size_y as u32);
         let stride = groups_x * blocks_per_group;
         (*data).random_offset_stride = stride as c_int;
 
-        let packed = direct && params.bit_depth == 10;
+        let packed = v2 && params.bit_depth == 10;
         let scaling_lut = &raw mut (*data).scaling_lut;
         write_scaling_lut(&params.scaling_points_y[..params.num_y_points as usize], scaling_lut, 0, packed);
         if params.chroma_scaling_from_luma != 0 {
