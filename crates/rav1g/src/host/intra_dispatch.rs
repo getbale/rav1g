@@ -31,11 +31,17 @@ pub(super) struct IntraDispatch {
     constants: [u32; CONSTANTS],
     lists: usize,
     groups: u32,
+    max_groups: u32,
 }
 
 impl IntraDispatch {
+    #[cfg_attr(all(feature = "wgpu", not(feature = "d3d12")), allow(dead_code))]
     pub(super) fn new() -> Self {
-        IntraDispatch { constants: [0; CONSTANTS], lists: 0, groups: 0 }
+        Self::with_max_groups(MAX_GROUPS)
+    }
+
+    pub(super) fn with_max_groups(max_groups: u32) -> Self {
+        IntraDispatch { constants: [0; CONSTANTS], lists: 0, groups: 0, max_groups: max_groups.min(MAX_GROUPS) }
     }
 
     /// The thread groups of the lists so far.
@@ -47,7 +53,7 @@ impl IntraDispatch {
     /// `1 << threads_log2` threads each. Returns how many of them the dispatch has room for; the others need another
     /// one.
     pub(super) fn add(&mut self, first: u32, count: u32, threads_log2: u32) -> u32 {
-        let room = MAX_GROUPS - self.groups;
+        let room = self.max_groups - self.groups;
         // Blocks that fit: of a block with fewer threads than a group, several in each.
         let blocks = (u64::from(room) * u64::from(GROUP_THREADS)) >> threads_log2;
         let blocks = blocks.min(u64::from(count)) as u32;
@@ -73,7 +79,7 @@ impl IntraDispatch {
             self.constants[2 * place + 1] = end;
         }
         let taken = (self.constants, self.groups);
-        *self = IntraDispatch::new();
+        *self = Self::with_max_groups(self.max_groups);
         taken
     }
 }

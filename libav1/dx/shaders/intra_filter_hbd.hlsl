@@ -31,6 +31,9 @@ cbuffer IntraStep : register(b1) {
 ByteAddressBuffer pred_blocks : register(t0);
 ByteAddressBuffer residuals : register(t1);
 RWByteAddressBuffer dst_frame : register(u0);
+#ifdef RAV1G_WGSL
+RWByteAddressBuffer gs_buf : register(u1);
+#endif
 
 #define THREADS 64
 
@@ -51,7 +54,9 @@ RWByteAddressBuffer dst_frame : register(u0);
 #define FILTER_ROW ((8 + 1) * FILTER_UNIT)  // and to the one below: up to 8 units, and one for the left column
 #define FILTER_FIRST_ROW 8                  // the rows in front of the block's first one
 #define FILTER_WORDS ((FILTER_FIRST_ROW + 16 + 7) * FILTER_ROW)
+#ifndef RAV1G_WGSL
 groupshared uint gs_words[FILTER_WORDS + THREADS];
+#endif
 
 uint residual_address(uint4 record) { return (record.y & ((1u << RECORD_RESIDUAL_BITS) - 1)) << 3; }
 
@@ -75,7 +80,15 @@ void store_unit(uint address, uint4 predicted, int2 residual) {
 // the unit and the two to its left. So the units of a diagonal are filtered together, one diagonal after the other: every
 // eight threads have a column of units, each of them a sample of the unit. The residuals come in at the end, as the filter
 // reads the samples without them.
-void predict_filter(uint4 record, uint lane) {
+void predict_filter(uint4 record, uint lane, uint group_x) {
+#ifdef RAV1G_WGSL
+  const uint gs_base = group_x * ((FILTER_WORDS + THREADS) * 4u);
+#define FGS_LOAD(idx) gs_buf.Load(gs_base + ((idx) << 2))
+#define FGS_STORE(idx, val) gs_buf.Store(gs_base + ((idx) << 2), (val))
+#else
+#define FGS_LOAD(idx) gs_words[idx]
+#define FGS_STORE(idx, val) gs_words[idx] = (val)
+#endif
   const uint width_log = record.z & 3;
   const uint above = (record.z >> 3) & 63;
   const uint left = (record.z >> 9) & 63;
@@ -125,7 +138,7 @@ void predict_filter(uint4 record, uint lane) {
   const uint slot_above = (FILTER_FIRST_ROW - 1) * FILTER_ROW + FILTER_UNIT + 4 + k + (k & 28);
   const uint slot_left = FILTER_FIRST_ROW * FILTER_ROW + 3 + (k >> 1) * FILTER_ROW + (k & 1) * 4;
   const uint beside = none ? (from_left ? PIXEL_MID + 1 : PIXEL_MID - 1) : sample_of(sample_word, sample_at);
-  gs_words[from_left ? slot_left : slot_above] = beside | held;
+  FGS_STORE(from_left ? slot_left : slot_above, beside | held);
   int corner = (int)(none ? PIXEL_MID : sample_of(corner_word, corner_at));
 
   // A thread filters its sample of the unit in row (diagonal - column). Before the first row of the block it does the same
@@ -154,7 +167,11 @@ void predict_filter(uint4 record, uint lane) {
     at += FILTER_ROW;
   }
 #endif
+#ifdef RAV1G_WGSL
+  DeviceMemoryBarrierWithGroupSync();
+#else
   GroupMemoryBarrierWithGroupSync();
+#endif
 
   [unroll] for (uint n = 0; n < 4; ++n) {
     [branch] if (quads > n * THREADS) {
@@ -163,15 +180,17 @@ void predict_filter(uint4 record, uint lane) {
       const uint x = quad & (columns - 1);
       const uint words =
           FILTER_FIRST_ROW * FILTER_ROW + FILTER_UNIT + (row >> 1) * FILTER_ROW + x * FILTER_UNIT + (row & 1) * 4;
-      const uint4 predicted = uint4(gs_words[words], gs_words[words + 1], gs_words[words + 2], gs_words[words + 3]);
+      const uint4 predicted = uint4(FGS_LOAD(words), FGS_LOAD(words + 1), FGS_LOAD(words + 2), FGS_LOAD(words + 3));
       if (lane + n * THREADS < quads) store_unit(pixel + row * stride + x * UNIT_BYTES, predicted, residual[n]);
     }
   }
+#undef FGS_LOAD
+#undef FGS_STORE
 }
 
 [numthreads(THREADS, 1, 1)] void main(uint3 group
                                       : SV_GroupID, uint lane
                                       : SV_GroupIndex) {
   const uint4 record = pred_blocks.Load4((cb_lists[0].y + group.x) << 4);
-  predict_filter(record, lane);
+  predict_filter(record, lane, group.x);
 }

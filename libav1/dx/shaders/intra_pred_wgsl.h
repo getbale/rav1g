@@ -10,8 +10,13 @@
 
 // WebGPU / WGSL uniform-control-flow body for intra_pred_hbd.hlsl.
 // Included only under -DRAV1G_WGSL so D3D12, shader-regs, and intra_check are unchanged.
-// All GroupMemoryBarrierWithGroupSync() calls are hoisted to top-level uniform control flow so
-// Tint / Chrome WebGPU can statically prove uniformity without adding extra barriers to ANGLE/DC/CFL.
+// Uses a per-workgroup slice of gs_buf (RWByteAddressBuffer at u1) + DeviceMemoryBarrierWithGroupSync()
+// instead of groupshared memory so Mali Vulkan does not allocate ~0.5 MiB of WLS RAM per dispatch.
+
+const uint gs_base = group.x * (THREADS * (RAW_WORDS + EDGE_WORDS) * 4u);
+#define GS_LOAD(idx) gs_buf.Load(gs_base + ((idx) << 2))
+#define GS_STORE(idx, val) gs_buf.Store(gs_base + ((idx) << 2), (val))
+#define GS_ADD(idx, val) gs_buf.InterlockedAdd(gs_base + ((idx) << 2), (val))
 
 uint4 pixels = 0;
 int2 residual = 0;
@@ -87,16 +92,16 @@ uint4 cfl_luma = 0;
   }
   a_words = first * (RAW_WORDS + EDGE_WORDS);
   a_slot = a_words + 1 + wi + (a_from_left ? 1 : 0);
-  gs_words[a_k ? a_slot : a_slot - 1] = REPEAT(a_corner);
-  gs_words[a_slot] = a_pair | hold(residual);
+  GS_STORE(a_k ? a_slot : a_slot - 1, REPEAT(a_corner));
+  GS_STORE(a_slot, a_pair | hold(residual));
 } else [branch] if (kind == INTRA_CFL) {
-  gs_words[lane * 2] = 0;
-  gs_words[lane * 2 + 1] = 0;
+  GS_STORE(lane * 2, 0);
+  GS_STORE(lane * 2 + 1, 0);
 } else [branch] if (kind == INTRA_DC) {
-  gs_words[lane] = 0;
+  GS_STORE(lane, 0);
 }
 
-GroupMemoryBarrierWithGroupSync();
+DeviceMemoryBarrierWithGroupSync();
 
 // Phase 2: between barrier 1 and barrier 2
 [branch] if (kind == INTRA_ANGLE) {
@@ -106,38 +111,38 @@ GroupMemoryBarrierWithGroupSync();
   a_edges_left = a_edges + ((flags >> 7) & 255);
   const uint edge = (a_from_left ? a_edges_left : a_edges) + (a_k << (1 + shift));
   const bool ends = wi + 1 == (a_from_left ? a_pairs : a_pairs_above);
-  const uint before = gs_words[a_slot - 1];
-  const uint next = gs_words[ends ? a_slot : a_slot + 1];
+  const uint before = GS_LOAD(a_slot - 1);
+  const uint next = GS_LOAD(ends ? a_slot : a_slot + 1);
   const uint behind = ends ? (a_pair >> 16) | (a_pair & 0xffff0000) : next;
   const uint coded_strength = (angle >> (a_from_left ? 26 : 24)) & 3;
   const uint strength = (angle & ANGLE_BETWEEN) && a_k >= 2 * a_units ? 0 : coded_strength;
   const uint sum = filter_pair(before, a_pair, behind, strength);
   uint2 pixel_pair = uint2((sum >> 4) & 0xfff, sum >> 20);
-  gs_words[a_k ? edge : edge - 1 - shift] = a_corner;
+  GS_STORE(a_k ? edge : edge - 1 - shift, a_corner);
   [branch] if (a_small) {
     const uint2 between = upsample_pair(before, a_pair, behind);
-    gs_words[edge + 1 + shift] = shift ? a_pair >> 16 : pixel_pair.y;
-    gs_words[edge - shift] = shift ? between.x : pixel_pair.x;
+    GS_STORE(edge + 1 + shift, shift ? a_pair >> 16 : pixel_pair.y);
+    GS_STORE(edge - shift, shift ? between.x : pixel_pair.x);
     pixel_pair = shift ? uint2(a_pair & 0xffff, between.y) : pixel_pair;
   }
-  gs_words[edge] = pixel_pair.x;
-  gs_words[edge + 1] = pixel_pair.y;
+  GS_STORE(edge, pixel_pair.x);
+  GS_STORE(edge + 1, pixel_pair.y);
 } else [branch] if (kind == INTRA_CFL) {
   const uint sums = first * 2;
   const Unit unit = load_unit(above_address(block, min(wi, (block.bw >> 2) - 1)));
   const uint word = dst_frame.Load(left_address(block, min(wi, block.bh - 1)));
   cfl_luma = load_luma(record.w << 2, uint2((flags >> 6) & 15, (flags >> 10) & 15), block.x, block.y);
   residual = load_residual(block);
-  InterlockedAdd(gs_words[sums], edge_part(block, wi, unit, word) + hold(residual));
-  InterlockedAdd(gs_words[sums + 1], cfl_luma.x + cfl_luma.y + cfl_luma.z + cfl_luma.w);
+  GS_ADD(sums, edge_part(block, wi, unit, word) + hold(residual));
+  GS_ADD(sums + 1, cfl_luma.x + cfl_luma.y + cfl_luma.z + cfl_luma.w);
 } else [branch] if (kind == INTRA_DC) {
   const Unit unit = load_unit(above_address(block, min(wi, (block.bw >> 2) - 1)));
   const uint word = dst_frame.Load(left_address(block, min(wi, block.bh - 1)));
   residual = load_residual(block);
-  InterlockedAdd(gs_words[first], edge_part(block, wi, unit, word) + hold(residual));
+  GS_ADD(first, edge_part(block, wi, unit, word) + hold(residual));
 }
 
-GroupMemoryBarrierWithGroupSync();
+DeviceMemoryBarrierWithGroupSync();
 
 // Phase 3: after barrier 2
 [branch] if (kind == INTRA_ANGLE) {
@@ -156,8 +161,8 @@ GroupMemoryBarrierWithGroupSync();
     const int on_left = first_left + i * step_left;
     const uint place = (uint)min(on_above >= begin ? on_above : on_left, end);
     const uint word = place >> 6;
-    const int p0 = (int)gs_words[word];
-    const int p1 = (int)gs_words[word + 1];
+    const int p0 = (int)GS_LOAD(word);
+    const int p1 = (int)GS_LOAD(word + 1);
     const int fraction = (int)((place >> 1) & 31);
     pixels[i] = (uint)(p0 + ((i24(p1 - p0) * fraction + 16) >> 5));
   }
@@ -165,14 +170,14 @@ GroupMemoryBarrierWithGroupSync();
   pixels = predict_paeth(block, residual);
 } else [branch] if (kind == INTRA_CFL) {
   const uint sums = first * 2;
-  const uint dc = mean_of_edges(block, gs_words[sums]);
-  const int mean = (int)((gs_words[sums + 1] + (2u << area_log)) >> (area_log + 2));
+  const uint dc = mean_of_edges(block, GS_LOAD(sums));
+  const int mean = (int)((GS_LOAD(sums + 1) + (2u << area_log)) >> (area_log + 2));
   const int alpha = (int)(flags & 63) - 16;
   pixels = uint4(chroma_from_luma(dc, cfl_luma.x, mean, alpha), chroma_from_luma(dc, cfl_luma.y, mean, alpha),
                  chroma_from_luma(dc, cfl_luma.z, mean, alpha), chroma_from_luma(dc, cfl_luma.w, mean, alpha));
 } else {
   [branch] if (kind == INTRA_DC) {
-    pixels = mean_of_edges(block, gs_words[first]);
+    pixels = mean_of_edges(block, GS_LOAD(first));
   } else [branch] if (kind == INTRA_SMOOTH) {
     pixels = predict_smooth(block, flags, residual);
   } else {
@@ -185,3 +190,7 @@ GroupMemoryBarrierWithGroupSync();
     pixels = ((pixels & 0xffff) * mask + inter * (64 - mask) + 32) >> 6;
   }
 }
+
+#undef GS_LOAD
+#undef GS_STORE
+#undef GS_ADD

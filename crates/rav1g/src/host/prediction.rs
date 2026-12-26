@@ -1085,7 +1085,14 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             commands.bind_read(0, blocks.location());
             commands.bind_read(1, residuals.location());
             commands.bind_write(3, frame_buffers.location());
-            commands.bind_constants(4, constants.location);
+            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+            let (intra_cb_slot, intra_inline_slot) = {
+                commands.bind_write(4, buffer((*dec).intra_scratch).location());
+                (5u32, 6u32)
+            };
+            #[cfg(not(all(feature = "wgpu", not(feature = "d3d12"))))]
+            let (intra_cb_slot, intra_inline_slot) = (4u32, 5u32);
+            commands.bind_constants(intra_cb_slot, constants.location);
             if have_recon {
                 commands.set_pipeline(pipeline(&raw const (*shaders).reconstruct_block));
                 // A slot has a palette buffer once a frame that allows screen content tools has used it.
@@ -1136,7 +1143,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                         );
                     }
                     let inline = [prefix as c_int, 0, recon_n as c_int, 16, fb_base_offset];
-                    commands.set_inline_constants(5, &inline, 0);
+                    commands.set_inline_constants(intra_inline_slot, &inline, 0);
                     commands.dispatch(prefix.div_ceil(64), 1, 1);
                 } else {
                     for &(i, offset, count, width_log2, height_log2, _) in &recon_buckets[..recon_n] {
@@ -1144,7 +1151,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             let wi_count = count << (width_log2 + height_log2);
                             // wi_count, pass_offset, width_log2, height_log2, fb_base_offset
                             let inline = [wi_count, offset + first, width_log2, height_log2, fb_base_offset];
-                            commands.set_inline_constants(5, &inline, 0);
+                            commands.set_inline_constants(intra_inline_slot, &inline, 0);
                             commands.dispatch(((wi_count + 63) >> 6) as u32, 1, 1);
                             pass.detail.dispatch(
                                 AV1_PERF_GPU_RECON,
@@ -1186,7 +1193,7 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                     let mut groups = 0;
                     let mut run = |dispatch: &mut IntraDispatch| {
                         let (constants, count) = dispatch.take();
-                        commands.set_inline_constants(5, &constants, 0);
+                        commands.set_inline_constants(intra_inline_slot, &constants, 0);
                         commands.dispatch(count, 1, 1);
                         td.intra_stats[0] += 1;
                         groups += count as c_int;
@@ -1198,6 +1205,9 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             commands.set_pipeline(pipeline(intra_filter));
                             bound_pred = false;
                         }
+                        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+                        let mut filter_dispatch = IntraDispatch::with_max_groups(224);
+                        #[cfg(not(all(feature = "wgpu", not(feature = "d3d12"))))]
                         let mut filter_dispatch = IntraDispatch::new();
                         let (mut first, mut count) = (filtered.0 as u32, filtered.1 as u32);
                         while count != 0 {
@@ -1212,6 +1222,9 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             run(&mut filter_dispatch);
                         }
                     }
+                    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+                    let mut dispatch = IntraDispatch::with_max_groups(1024);
+                    #[cfg(not(all(feature = "wgpu", not(feature = "d3d12"))))]
                     let mut dispatch = IntraDispatch::new();
                     let mut add = |(mut first, mut count): (c_int, c_int), threads_log2: u32| {
                         while count != 0 {

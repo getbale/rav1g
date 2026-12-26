@@ -573,6 +573,12 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         dec.loopfilter_blocks,
         mem.buffer((lf_blk_count * 32) as usize, DeviceOnly, c"loopfilter_blocks", -1)
     );
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    request!(
+        assign,
+        dec.intra_scratch,
+        mem.buffer(2 * 1024 * 1024, DeviceOnly, c"intra_scratch", -1)
+    );
     // The pools (pool.rs; docs/phase2-rav1d.md, step 5): one buffer each for the mode info records, the
     // coefficients and the transform block records of all frames in flight, in chunks of what a 64x64
     // area needs at worst. A frame has at most one mode info record per 4x4 unit and 24 coefficients

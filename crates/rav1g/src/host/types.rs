@@ -523,6 +523,10 @@ pub struct Av1Core {
     pub prediction_blocks: *mut GpuBufferObject,
     pub prediction_blocks_warp: *mut GpuBufferObject,
     pub loopfilter_blocks: *mut GpuBufferObject,
+    /// Per-workgroup scratch for intra prediction and filter intra on wgpu (replaces `groupshared` to
+    /// avoid Mali Vulkan's ~0.5 MiB per-dispatch WLS allocation on keyframes).
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    pub intra_scratch: *mut GpuBufferObject,
     pub block_count4x4: c_int,
     pub shared_back_buffer: c_int,
     pub low_memory: c_int,

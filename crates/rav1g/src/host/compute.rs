@@ -457,6 +457,9 @@ unsafe fn create_layouts(device: Device<'_>, lib: *mut compute_shader_lib) -> Re
         common0110: layout(0, 1, 1, 0)?,
         copy_plane: layout(0, 1, 0, 6)?,
         pred_blocks: layout(4, 2, 1, 7)?,
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        intra_pred: layout(3, 2, 1, super::intra_dispatch::CONSTANTS as u32)?,
+        #[cfg(not(all(feature = "wgpu", not(feature = "d3d12"))))]
         intra_pred: layout(3, 1, 1, super::intra_dispatch::CONSTANTS as u32)?,
         inter_pred: layout(5, 1, 1, 4)?,
         loop_rest: layout(3, 1, 2, 2)?,

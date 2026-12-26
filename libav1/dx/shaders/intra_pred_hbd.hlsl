@@ -49,6 +49,9 @@ ByteAddressBuffer pred_blocks : register(t0);
 ByteAddressBuffer residuals : register(t1);
 ByteAddressBuffer wedge_mask : register(t2);
 RWByteAddressBuffer dst_frame : register(u0);
+#ifdef RAV1G_WGSL
+RWByteAddressBuffer gs_buf : register(u1);
+#endif
 
 #define THREADS 64
 
@@ -71,7 +74,9 @@ RWByteAddressBuffer dst_frame : register(u0);
 // ones. The sums of a DC and of a block of chroma from luma are in the first words of the block's first thread.
 #define RAW_WORDS 2
 #define EDGE_WORDS 6
+#ifndef RAV1G_WGSL
 groupshared uint gs_words[THREADS * (RAW_WORDS + EDGE_WORDS)];
+#endif
 
 struct Block {
   uint pixel;   // the address of the block's first sample
@@ -263,6 +268,7 @@ uint mean_of_edges(Block block, uint sum) {
   return count ? (uint)((float)sum * inverse + 0.502f) : PIXEL_MID;
 }
 
+#ifndef RAV1G_WGSL
 uint4 predict_dc(Block block, uint lane, uint at, out int2 residual) {
   const uint wi = at & (THREADS - 1);
   const uint sum = lane - wi;
@@ -295,6 +301,7 @@ uint4 predict_cfl(Block block, uint flags, uint luma_address, uint lane, uint at
   return uint4(chroma_from_luma(dc, luma.x, mean, alpha), chroma_from_luma(dc, luma.y, mean, alpha),
                chroma_from_luma(dc, luma.z, mean, alpha), chroma_from_luma(dc, luma.w, mean, alpha));
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Smooth predictors and Paeth
@@ -372,6 +379,7 @@ uint2 upsample_pair(uint before, uint pair, uint behind) {
   return (uint2)(clamp((int2)uint2((sum >> 4) & 0xfff, sum >> 20), 128, 128 + PIXEL_MAX) - 128);
 }
 
+#ifndef RAV1G_WGSL
 uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uint area_log, out int2 residual) {
   // The angle: the steps along the row above and along the left column in 64ths of a sample a row or column, both
   // negative between 90 and 180 degrees; whether an edge is upsampled; the strengths of its filter; that of the corner.
@@ -485,6 +493,7 @@ uint4 predict_angle(Block block, uint flags, uint angle, uint lane, uint at, uin
   }
   return pixels;
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Output
