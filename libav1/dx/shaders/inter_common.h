@@ -71,7 +71,7 @@ cbuffer PSSLInterData : register(b0) {
   int4 cb_obmc_mask[1 + 1 + 2 + 4 + 8];
   GlobalMotionWarp cb_gm_warp[RefCount];
   // Merged per-size bucket descriptors: (end_wi, start_wi, pass_offset, w_log | (h_log << 8)).
-  uint4 cb_pass_table[160];
+  uint4 cb_pass_table[200];
 };
 
 cbuffer PSSLInterSRT : register(b1) {

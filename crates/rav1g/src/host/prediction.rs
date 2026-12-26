@@ -413,7 +413,7 @@ struct GlobalMotionWarp {
 }
 
 /// The constants of the inter shaders.
-const INTER_PASS_TABLE_CAP: usize = 160;
+const INTER_PASS_TABLE_CAP: usize = 200;
 
 #[repr(C)]
 struct InterData {
@@ -436,7 +436,10 @@ struct IntraData {
     filter: [[[c_int; 8]; 8]; 5],
     sm_weight_arrays: [[c_int; 4]; 128],
     smooth_rows: [[c_int; 4]; 32],
+    recon_table: [[u32; 4]; 36],
 }
+
+const _: () = assert!(std::mem::offset_of!(IntraData, recon_table) == (3 + 241) * 16);
 
 /// Inter breakdown of the timing run (-gputimedetail, dx/av1_perf.h): what the recording notes about the
 /// dispatches of the inter stage and of the reconstruction. Without a record (`d` null) every call returns
@@ -683,12 +686,13 @@ impl InterPass<'_> {
     ///
     /// # Safety
     /// Same as [`Self::lists`], and `self.pass_table` points to `INTER_PASS_TABLE_CAP` entries.
-    unsafe fn lists_merged(
+    unsafe fn lists_merged_aligned(
         &mut self,
         shader: *const ComputeShader,
         offsets: *const c_int,
         lists: usize,
         section: c_int,
+        align_wi: u64,
         work: impl Fn(usize) -> ListWork,
     ) {
         // SAFETY: the caller's contract.
@@ -703,6 +707,9 @@ impl InterPass<'_> {
                 }
                 let w = work(i);
                 let wi = u64::from(w.threads_per_record) * count as u64;
+                if align_wi > 1 {
+                    total_wi = (total_wi + align_wi - 1) & !(align_wi - 1);
+                }
                 total_wi += wi;
                 if n < buckets.len() && wi <= u64::from(u32::MAX) {
                     buckets[n] = (i, offset, count, w, wi as u32);
@@ -730,7 +737,11 @@ impl InterPass<'_> {
             }
             let table_start = self.pass_table_len;
             let mut prefix: u32 = 0;
+            let align32 = align_wi as u32;
             for &(i, offset, count, ref w, wi) in &buckets[..n] {
+                if align32 > 1 {
+                    prefix = (prefix + align32 - 1) & !(align32 - 1);
+                }
                 let end = prefix + wi;
                 *self.pass_table.add(self.pass_table_len) =
                     [end, prefix, offset as u32, w.width_log2 | (w.height_log2 << 8)];
@@ -746,6 +757,20 @@ impl InterPass<'_> {
             self.commands.set_inline_constants(7, &inline, 0);
             self.commands.dispatch(prefix.div_ceil(64), 1, 1);
             self.detail.section(section);
+        }
+    }
+
+    unsafe fn lists_merged(
+        &mut self,
+        shader: *const ComputeShader,
+        offsets: *const c_int,
+        lists: usize,
+        section: c_int,
+        work: impl Fn(usize) -> ListWork,
+    ) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.lists_merged_aligned(shader, offsets, lists, section, 1, work);
         }
     }
 }
@@ -940,8 +965,9 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             }
 
             // Compound blocks with a warped reference, luma and chroma: a thread per column of a 4x4.
+            // Align each bucket's start_wi to 8 threads so diff-weighted mask pairing (wi & 10 == 0) stays intact.
             let warp_compound = |pass: &mut InterPass<'_>, list_type: c_int, section: c_int| {
-                pass.lists(warp_comp, lists_of(list_type), INTER_BLOCK_WIDTH_LUT.len(), section, |i| {
+                pass.lists_merged_aligned(warp_comp, lists_of(list_type), INTER_BLOCK_WIDTH_LUT.len(), section, 8, |i| {
                     ListWork::inter_size(i, 0, 4)
                 });
             };
@@ -1072,16 +1098,33 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 };
                 commands.bind_read(2, buffer(palette).location());
                 let fb_base_offset = (*td.frame_buffer).base_offset as c_int;
+                let mut recon_buckets: [(usize, c_int, c_int, c_int, c_int, u32); 36] = [(0, 0, 0, 0, 0, 0); 36];
+                let mut recon_n = 0usize;
+                let mut recon_total_wi: u64 = 0;
                 for i in 0..ReconstructBlockSizes as usize {
                     let (offset, count) = list_range(recon_map, i);
+                    if count == 0 {
+                        continue;
+                    }
                     let width_log2 = (i % 6) as c_int;
                     let height_log2 = (i / 6) as c_int;
-                    for (first, count) in list_dispatches(count, 1 << (width_log2 + height_log2)) {
-                        let wi_count = count << (width_log2 + height_log2);
-                        // wi_count, pass_offset, width_log2, height_log2, fb_base_offset
-                        let inline = [wi_count, offset + first, width_log2, height_log2, fb_base_offset];
-                        commands.set_inline_constants(5, &inline, 0);
-                        commands.dispatch(((wi_count + 63) >> 6) as u32, 1, 1);
+                    let wi = (count as u64) << (width_log2 + height_log2);
+                    recon_total_wi += wi;
+                    if recon_n < recon_buckets.len() && wi <= u64::from(u32::MAX) {
+                        recon_buckets[recon_n] = (i, offset, count, width_log2, height_log2, wi as u32);
+                    }
+                    recon_n += 1;
+                }
+                const MAX_RECON_WI: u64 = 65535 * 64;
+                if recon_n >= 2 && recon_n <= recon_buckets.len() && recon_total_wi <= MAX_RECON_WI {
+                    let mut prefix: u32 = 0;
+                    for (slot, &(i, offset, count, width_log2, height_log2, wi)) in
+                        recon_buckets[..recon_n].iter().enumerate()
+                    {
+                        let end = prefix + wi;
+                        (*data).recon_table[slot] =
+                            [end, prefix, offset as u32, (width_log2 as u32) | ((height_log2 as u32) << 8)];
+                        prefix = end;
                         pass.detail.dispatch(
                             AV1_PERF_GPU_RECON,
                             AV1_PERF_INTER_RECON,
@@ -1089,8 +1132,30 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                             4 << width_log2,
                             4 << height_log2,
                             count,
-                            wi_count as u32,
+                            wi,
                         );
+                    }
+                    let inline = [prefix as c_int, 0, recon_n as c_int, 16, fb_base_offset];
+                    commands.set_inline_constants(5, &inline, 0);
+                    commands.dispatch(prefix.div_ceil(64), 1, 1);
+                } else {
+                    for &(i, offset, count, width_log2, height_log2, _) in &recon_buckets[..recon_n] {
+                        for (first, count) in list_dispatches(count, 1 << (width_log2 + height_log2)) {
+                            let wi_count = count << (width_log2 + height_log2);
+                            // wi_count, pass_offset, width_log2, height_log2, fb_base_offset
+                            let inline = [wi_count, offset + first, width_log2, height_log2, fb_base_offset];
+                            commands.set_inline_constants(5, &inline, 0);
+                            commands.dispatch(((wi_count + 63) >> 6) as u32, 1, 1);
+                            pass.detail.dispatch(
+                                AV1_PERF_GPU_RECON,
+                                AV1_PERF_INTER_RECON,
+                                i as c_int,
+                                4 << width_log2,
+                                4 << height_log2,
+                                count,
+                                wi_count as u32,
+                            );
+                        }
                     }
                 }
 

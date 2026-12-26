@@ -42,13 +42,16 @@ int blend(int src0, int src1, int coef) {
                                  : SV_DispatchThreadID) {
   // A thread behind the last block of the dispatch does nothing, but it takes part in the group syncs: a
   // group sync has to be reached by all threads of the group.
-  const bool active = thread.x < cb_wi_count;
+  bool active = thread.x < cb_wi_count;
 
-  const int w_log = cb_width_log2;
-  const int h_log = cb_height_log2;
-  int wi = thread.x & 3;
-  const int subblock = low_bits(thread.x >> 2, w_log + h_log);
-  int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
+  const uint4 pass_info = inter_resolve_pass(active ? thread.x : 0u);
+  if (cb_height_log2 >= 16u && (int)pass_info.x < 0) active = false;
+  const uint local_tid = active ? pass_info.x : 0u;
+  const int w_log = (int)pass_info.z;
+  const int h_log = (int)pass_info.w;
+  int wi = (int)(local_tid & 3u);
+  const int subblock = low_bits((int)(local_tid >> 2), w_log + h_log);
+  int block_index = (int)pass_info.y + (int)(local_tid >> (w_log + h_log + 2));
   uint4 block = uint4(0, 0, 0, 0);
   [branch] if (active) block = pred_blocks.Load4(block_index * 16);
 

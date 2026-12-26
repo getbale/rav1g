@@ -20,6 +20,8 @@
 // The constants of intra_pred_hbd.hlsl, which begin with the planes.
 cbuffer IntraDataCommon : register(b0) {
   int4 cb_planes[3];
+  int4 cb_intra_pad[241];
+  uint4 cb_recon_table[36];
 };
 
 cbuffer PSSLIntraSRT : register(b1) {
@@ -39,10 +41,29 @@ RWByteAddressBuffer dst_frame : register(u0);
                                  : SV_DispatchThreadID) {
   if (thread.x >= cb_wi_count) return;
 
-  const int w_log = cb_width_log2;
-  const int h_log = cb_height_log2;
-  const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log));
+  uint local_tid = thread.x;
+  int pass_offset = cb_pass_offset;
+  int w_log = (int)cb_width_log2;
+  int h_log = (int)cb_height_log2;
+  if (cb_height_log2 >= 16u) {
+    uint lo = 0u;
+    uint hi = cb_width_log2 - 1u;
+    [unroll] for (int step = 0; step < 6; ++step) {
+      const uint mid = (lo + hi) >> 1;
+      if (thread.x >= cb_recon_table[mid].x) {
+        lo = mid + 1u;
+      } else {
+        hi = mid;
+      }
+    }
+    const uint4 entry = cb_recon_table[lo];
+    local_tid = thread.x - entry.y;
+    pass_offset = (int)entry.z;
+    w_log = (int)(entry.w & 0xffu);
+    h_log = (int)(entry.w >> 8);
+  }
+  const int subblock = (int)local_tid & ((1 << (w_log + h_log)) - 1);
+  const int block_index = pass_offset + ((int)local_tid >> (w_log + h_log));
   uint2 block = pred_blocks.Load2(block_index << 4);
   int x = SubblockW * ((block.x & 0xffff) + (subblock & ((1 << w_log) - 1)));
   int y = SubblockH * ((block.x >> 16) + (subblock >> w_log));
