@@ -100,7 +100,11 @@ cbuffer cb_loop_rest_data : register(b2) {
 #define INPUT_WORDS (INPUT_W_PAIRS * MAX_INPUT_HEIGHT)
 
 #ifdef LR_WIENER_ONLY
+#ifdef RAV1G_WGSL
+#define WORK_WORDS (INPUT_WORDS + WG_WIDTH * (MAX_INPUT_HEIGHT / 2))
+#else
 #define WORK_WORDS (INPUT_WORDS + WG_WIDTH * MAX_INPUT_HEIGHT)
+#endif
 #else
 #define BOX_WIDTH (WG_WIDTH + 2)
 #define MAX_BOX_HEIGHT (MAX_TILE_H + 2)

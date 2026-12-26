@@ -2,23 +2,76 @@
 // (included from loop_restoration.hlsl).
 
 #ifdef LR_SPIRV_WIENER
-int2 wiener_filter_uniform(uint lx, uint ly, int unit_id, int bit_depth, uint tile_h, bool active) {
-  const uint input_h = tile_h + 6;
-  const int horizontal_bias = 1 << (bit_depth + 6 - InterRound0 + InterRound0);
-  const int limit = (1 << (bit_depth + 1 + 7 - InterRound0)) - 1;
+int2 wiener_filter_uniform(uint lx, uint ly, uint id, int unit_id, int bit_depth, uint tile_h, bool active) {
+  const uint pairs_y = (tile_h + 6u) >> 1;
+  const int horizontal_bias = 1 << (bit_depth + FILTER_BITS - 1);
+  const int limit = (1 << (bit_depth + 1 + FILTER_BITS - InterRound0)) - 1;
   const int offset = unit_id * 64;
-  if (active) {
+  // Each active thread filters a 2x2 block of horizontal intermediates (56 threads for luma,
+  // 40 for chroma, no loop) and packs row-pairs (2*ty, 2*ty+1) into one u32 word (limit <= 32767).
+  if (active && id < 8u * pairs_y) {
     const int4 hfilter = LrWiener.Load4(offset + 0);
+    const uint ty = id >> 3;
+    const uint tx = id & 7u;
+    const uint x0 = tx << 1;
 
-    for (uint r = ly; r < input_h; r += WG_HEIGHT) {
-      const int center = input_sample(lx + 4, r);
-      int s = (center << 7) + horizontal_bias;
-      s += hfilter.x * (input_sample(lx + 1, r) + input_sample(lx + 7, r));
-      s += hfilter.y * (input_sample(lx + 2, r) + input_sample(lx + 6, r));
-      s += hfilter.z * (input_sample(lx + 3, r) + input_sample(lx + 5, r));
-      s += hfilter.w * center;
-      work[wiener_index(lx, r)] = clamp(Round2(s, InterRound0), 0, limit);
-    }
+    const uint rb0 = (ty << 1) * INPUT_W_PAIRS + tx;
+    const uint a0 = work[rb0 + 0u];
+    const uint a1 = work[rb0 + 1u];
+    const uint a2 = work[rb0 + 2u];
+    const uint a3 = work[rb0 + 3u];
+    const uint a4 = work[rb0 + 4u];
+    const int p0 = int(a0 >> 16);
+    const int p1 = int(a1 & 0xffffu);
+    const int p2 = int(a1 >> 16);
+    const int p3 = int(a2 & 0xffffu);
+    const int p4 = int(a2 >> 16);
+    const int p5 = int(a3 & 0xffffu);
+    const int p6 = int(a3 >> 16);
+    const int p7 = int(a4 & 0xffffu);
+    const int s00 = (p3 << 7) + horizontal_bias
+                  + hfilter.x * (p0 + p6)
+                  + hfilter.y * (p1 + p5)
+                  + hfilter.z * (p2 + p4)
+                  + hfilter.w * p3;
+    const int s10 = (p4 << 7) + horizontal_bias
+                  + hfilter.x * (p1 + p7)
+                  + hfilter.y * (p2 + p6)
+                  + hfilter.z * (p3 + p5)
+                  + hfilter.w * p4;
+    const uint v00 = uint(clamp(Round2(s00, InterRound0), 0, limit));
+    const uint v10 = uint(clamp(Round2(s10, InterRound0), 0, limit));
+
+    const uint rb1 = rb0 + INPUT_W_PAIRS;
+    const uint b0 = work[rb1 + 0u];
+    const uint b1 = work[rb1 + 1u];
+    const uint b2 = work[rb1 + 2u];
+    const uint b3 = work[rb1 + 3u];
+    const uint b4 = work[rb1 + 4u];
+    const int q0 = int(b0 >> 16);
+    const int q1 = int(b1 & 0xffffu);
+    const int q2 = int(b1 >> 16);
+    const int q3 = int(b2 & 0xffffu);
+    const int q4 = int(b2 >> 16);
+    const int q5 = int(b3 & 0xffffu);
+    const int q6 = int(b3 >> 16);
+    const int q7 = int(b4 & 0xffffu);
+    const int s01 = (q3 << 7) + horizontal_bias
+                  + hfilter.x * (q0 + q6)
+                  + hfilter.y * (q1 + q5)
+                  + hfilter.z * (q2 + q4)
+                  + hfilter.w * q3;
+    const int s11 = (q4 << 7) + horizontal_bias
+                  + hfilter.x * (q1 + q7)
+                  + hfilter.y * (q2 + q6)
+                  + hfilter.z * (q3 + q5)
+                  + hfilter.w * q4;
+    const uint v01 = uint(clamp(Round2(s01, InterRound0), 0, limit));
+    const uint v11 = uint(clamp(Round2(s11, InterRound0), 0, limit));
+
+    const uint dst_base = INPUT_WORDS + ty * WG_WIDTH + x0;
+    work[dst_base + 0u] = v00 | (v01 << 16);
+    work[dst_base + 1u] = v10 | (v11 << 16);
   }
 
   GroupMemoryBarrierWithGroupSync();
@@ -26,13 +79,21 @@ int2 wiener_filter_uniform(uint lx, uint ly, int unit_id, int bit_depth, uint ti
   if (!active) return int2(0, 0);
   const int4 vfilter = LrWiener.Load4(offset + 32);
   const int vbias = 1 << (bit_depth + InterRound1 - 1);
-  const int r0 = wiener_sample(lx, ly + 0);
-  const int r1 = wiener_sample(lx, ly + 1);
-  const int r2 = wiener_sample(lx, ly + 2);
-  const int r3 = wiener_sample(lx, ly + 3);
-  const int r4 = wiener_sample(lx, ly + 4);
-  const int r5 = wiener_sample(lx, ly + 5);
-  const int r6 = wiener_sample(lx, ly + 6);
+  const bool two_rows = tile_h > WG_HEIGHT;
+  const uint yp = two_rows ? ly : (ly >> 1);
+  const uint base = INPUT_WORDS + yp * WG_WIDTH + lx;
+  const uint w0 = work[base + 0u * WG_WIDTH];
+  const uint w1 = work[base + 1u * WG_WIDTH];
+  const uint w2 = work[base + 2u * WG_WIDTH];
+  const uint w3 = work[base + 3u * WG_WIDTH];
+  const bool odd_y = !two_rows && ((ly & 1u) != 0u);
+  const int r0 = int(odd_y ? (w0 >> 16) : (w0 & 0xffffu));
+  const int r1 = int(odd_y ? (w1 & 0xffffu) : (w0 >> 16));
+  const int r2 = int(odd_y ? (w1 >> 16) : (w1 & 0xffffu));
+  const int r3 = int(odd_y ? (w2 & 0xffffu) : (w1 >> 16));
+  const int r4 = int(odd_y ? (w2 >> 16) : (w2 & 0xffffu));
+  const int r5 = int(odd_y ? (w3 & 0xffffu) : (w2 >> 16));
+  const int r6 = int(odd_y ? (w3 >> 16) : (w3 & 0xffffu));
   int s0 = (r3 << 7) - vbias;
   s0 += vfilter.x * (r0 + r6);
   s0 += vfilter.y * (r1 + r5);
@@ -40,16 +101,13 @@ int2 wiener_filter_uniform(uint lx, uint ly, int unit_id, int bit_depth, uint ti
   s0 += vfilter.w * r3;
   int out0 = Round2(s0, InterRound1);
   int out1 = 0;
-  if (tile_h > WG_HEIGHT) {
-    const int r7 = wiener_sample(lx, ly + 7);
-    const int r8 = wiener_sample(lx, ly + 8);
-    const int r9 = wiener_sample(lx, ly + 9);
-    const int r10 = wiener_sample(lx, ly + 10);
-    int s1 = (r7 << 7) - vbias;
-    s1 += vfilter.x * (r4 + r10);
-    s1 += vfilter.y * (r5 + r9);
-    s1 += vfilter.z * (r6 + r8);
-    s1 += vfilter.w * r7;
+  if (two_rows) {
+    const int r7 = int(w3 >> 16);
+    int s1 = (r4 << 7) - vbias;
+    s1 += vfilter.x * (r1 + r7);
+    s1 += vfilter.y * (r2 + r6);
+    s1 += vfilter.z * (r3 + r5);
+    s1 += vfilter.w * r4;
     out1 = Round2(s1, InterRound1);
   }
   return int2(out0, out1);
@@ -57,6 +115,71 @@ int2 wiener_filter_uniform(uint lx, uint ly, int unit_id, int bit_depth, uint ti
 #endif
 
 #ifdef LR_SPIRV_SGR
+void box_sums5_opt(uint id, uint rows5, uint strength, uint2 shifts, uint2 rounding) {
+  // BOX_WIDTH = 18 = 9 pairs of width 2; 9 * 5 = 45 threads for luma (no loop).
+  if (id < 9u * rows5) {
+    const uint y = id / 9u;
+    const uint x = (id - y * 9u) * 2u;
+    const uint col = COLUMN5_BASE + u24(y) * COLUMN5_WIDTH + x;
+    const uint2 c0 = load_column(col + 0u, MAX_COLUMN5_COUNT);
+    const uint2 c1 = load_column(col + 1u, MAX_COLUMN5_COUNT);
+    const uint2 c2 = load_column(col + 2u, MAX_COLUMN5_COUNT);
+    const uint2 c3 = load_column(col + 3u, MAX_COLUMN5_COUNT);
+    const uint2 c4 = load_column(col + 4u, MAX_COLUMN5_COUNT);
+    const uint2 c5 = load_column(col + 5u, MAX_COLUMN5_COUNT);
+    const uint2 mid = c1 + c2 + c3 + c4;
+    const uint dst_idx = BOX5_BASE + u24(y) * BOX_WIDTH + x;
+    work[dst_idx + 0u] = pack_box(c0 + mid, 25u, SGR_RECIP_5X5, strength, shifts, rounding);
+    work[dst_idx + 1u] = pack_box(mid + c5, 25u, SGR_RECIP_5X5, strength, shifts, rounding);
+  }
+}
+
+void box_sums3_opt(uint id, uint box_h, uint strength, uint2 shifts, uint2 rounding) {
+  // BOX_WIDTH = 18 = 6 triples of width 3; 6 * 10 = 60 threads for luma (no loop).
+  // Five consecutive samples per row sit in 3 packed u32 words (9 WLS reads vs 27).
+  if (id < 6u * box_h) {
+    const uint y = id / 6u;
+    const uint x = (id - y * 6u) * 3u;
+    const uint pair_base = (x + 2u) >> 1;
+    const bool odd = (x & 1u) != 0u;
+    uint2 c0 = uint2(0u, 0u);
+    uint2 c1 = uint2(0u, 0u);
+    uint2 c2 = uint2(0u, 0u);
+    uint2 c3 = uint2(0u, 0u);
+    uint2 c4 = uint2(0u, 0u);
+    [unroll] for (uint dy = 0u; dy < 3u; ++dy) {
+      const uint row_base = u24(y + 1u + dy) * INPUT_W_PAIRS + pair_base;
+      const uint w0 = work[row_base + 0u];
+      const uint w1 = work[row_base + 1u];
+      const uint w2 = work[row_base + 2u];
+      const uint s0 = odd ? (w0 >> 16) : (w0 & 0xffffu);
+      const uint s1 = odd ? (w1 & 0xffffu) : (w0 >> 16);
+      const uint s2 = odd ? (w1 >> 16) : (w1 & 0xffffu);
+      const uint s3 = odd ? (w2 & 0xffffu) : (w1 >> 16);
+      const uint s4 = odd ? (w2 >> 16) : (w2 & 0xffffu);
+      c0 += uint2(s0, u24(s0) * u24(s0));
+      c1 += uint2(s1, u24(s1) * u24(s1));
+      c2 += uint2(s2, u24(s2) * u24(s2));
+      c3 += uint2(s3, u24(s3) * u24(s3));
+      c4 += uint2(s4, u24(s4) * u24(s4));
+    }
+    const uint dst_idx = BOX3_BASE + u24(y) * BOX_WIDTH + x;
+    work[dst_idx + 0u] = pack_box(c0 + c1 + c2, 9u, SGR_RECIP_3X3, strength, shifts, rounding);
+    work[dst_idx + 1u] = pack_box(c1 + c2 + c3, 9u, SGR_RECIP_3X3, strength, shifts, rounding);
+    work[dst_idx + 2u] = pack_box(c2 + c3 + c4, 9u, SGR_RECIP_3X3, strength, shifts, rounding);
+  }
+}
+
+uint4 filter3_row_sums(uint row, uint x) {
+  const uint at = BOX3_BASE + u24(row) * BOX_WIDTH + x;
+  const uint2 b0 = load_box(at + 0u);
+  const uint2 b1 = load_box(at + 1u);
+  const uint2 b2 = load_box(at + 2u);
+  const uint2 sides = b0 + b2;
+  // xy: outer row weights (3, 4, 3); zw: middle row weights (4, 4, 4).
+  return uint4(3u * sides + 4u * b1, 4u * (sides + b1));
+}
+
 int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, uint tile_h, bool active) {
   const int4 params = active ? data.Sgr_Params[rType.w] : int4(0, 0, 0, 0);
   const int sample_shift = bit_depth - 8;
@@ -65,9 +188,11 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
 
   const bool use5 = active && params.x != 0;
   const bool use3 = active && params.y != 0;
+  const bool two_rows = tile_h > WG_HEIGHT;
+  const uint y0 = two_rows ? (ly * 2u) : ly;
   const uint box_h = tile_h + 2;
-  const int sample0 = active ? input_sample(lx + 4, ly + 3) : 0;
-  const int sample1 = (active && tile_h > WG_HEIGHT) ? input_sample(lx + 4, ly + WG_HEIGHT + 3) : 0;
+  const int sample0 = active ? input_sample(lx + 4, y0 + 3u) : 0;
+  const int sample1 = (active && two_rows) ? input_sample(lx + 4, y0 + 4u) : 0;
   const int u0 = sample0 << SGRPROJ_RST_BITS;
   const int u1 = sample1 << SGRPROJ_RST_BITS;
 
@@ -76,10 +201,10 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
   }
   GroupMemoryBarrierWithGroupSync();
   if (use5) {
-    box_sums5(id, (box_h / 2) * BOX_WIDTH, params.z, shifts, rounding);
+    box_sums5_opt(id, box_h / 2u, params.z, shifts, rounding);
   }
   if (use3) {
-    box_sums3(id, box_h * BOX_WIDTH, params.w, shifts, rounding);
+    box_sums3_opt(id, box_h, params.w, shifts, rounding);
   }
   GroupMemoryBarrierWithGroupSync();
 
@@ -89,12 +214,33 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
   int filtered5_1 = u1;
   int filtered3_1 = u1;
   [branch] if (use5) {
-    filtered5_0 = box_filter5(lx, ly, sample0);
-    if (tile_h > WG_HEIGHT) filtered5_1 = box_filter5(lx, ly + WG_HEIGHT, sample1);
+    if (two_rows) {
+      const uint2 row_a = filter5_row(ly, lx);
+      const uint2 row_b = filter5_row(ly + 1u, lx);
+      const uint2 c0 = row_a + row_b;
+      const uint v0 = u24(c0.x) * u24(sample0) + c0.y;
+      const uint v1 = u24(row_b.x) * u24(sample1) + row_b.y;
+      filtered5_0 = Round2(v0, SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS);
+      filtered5_1 = Round2(v1, SGRPROJ_SGR_BITS + 4 - SGRPROJ_RST_BITS);
+    } else {
+      filtered5_0 = box_filter5(lx, ly, sample0);
+    }
   }
   [branch] if (use3) {
-    filtered3_0 = box_filter3(lx, ly, sample0);
-    if (tile_h > WG_HEIGHT) filtered3_1 = box_filter3(lx, ly + WG_HEIGHT, sample1);
+    if (two_rows) {
+      const uint4 r0 = filter3_row_sums(y0 + 0u, lx);
+      const uint4 r1 = filter3_row_sums(y0 + 1u, lx);
+      const uint4 r2 = filter3_row_sums(y0 + 2u, lx);
+      const uint4 r3 = filter3_row_sums(y0 + 3u, lx);
+      const uint2 c0 = r0.xy + r1.zw + r2.xy;
+      const uint2 c1 = r1.xy + r2.zw + r3.xy;
+      const uint v0 = u24(c0.x) * u24(sample0) + c0.y;
+      const uint v1 = u24(c1.x) * u24(sample1) + c1.y;
+      filtered3_0 = Round2(v0, SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS);
+      filtered3_1 = Round2(v1, SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS);
+    } else {
+      filtered3_0 = box_filter3(lx, ly, sample0);
+    }
   }
   const int w0 = rType.y;
   const int w1 = rType.z;
@@ -102,7 +248,7 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
   const int v0 = w1 * u0 + w0 * filtered5_0 + w2 * filtered3_0;
   int out0 = Round2(v0, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
   int out1 = 0;
-  if (tile_h > WG_HEIGHT) {
+  if (two_rows) {
     const int v1 = w1 * u1 + w0 * filtered5_1 + w2 * filtered3_1;
     out1 = Round2(v1, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
   }
@@ -203,12 +349,12 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
 
 #ifdef LR_WIENER_ONLY
   const bool do_write = do_restore;
-  const int2 filtered = wiener_filter_uniform(lx, ly, unitId, bit_depth, tile_h, do_restore);
+  const int2 filtered = wiener_filter_uniform(lx, ly, id, unitId, bit_depth, tile_h, do_restore);
 #else
   const bool do_wiener = do_restore && rType.x == RESTORE_WIENER;
   const bool do_sgr = do_restore && rType.x == RESTORE_SGRPROJ;
   const bool do_write = do_wiener || do_sgr;
-  const int2 fw = wiener_filter_uniform(lx, ly, unitId, bit_depth, tile_h, do_wiener);
+  const int2 fw = wiener_filter_uniform(lx, ly, id, unitId, bit_depth, tile_h, do_wiener);
   const int2 fs = sgr_filter_uniform(lx, ly, id, rType, bit_depth, tile_h, do_sgr);
   const int2 filtered = do_wiener ? fw : fs;
 #endif
@@ -220,7 +366,7 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
     const int px = gx + lx;
     const bool rep_x = ((plane.width & 1) != 0) && (px == plane.width - 1);
     if (px < plane.width) {
-      const int py0 = gy + ly;
+      const int py0 = gy + (tile_h > WG_HEIGHT ? (int)(ly * 2u) : (int)ly);
       if (py0 < plane.height) {
         const uint s = (uint)val0 << (hbd ? 6u : 0u);
         sp_luma[int2(px, py0)] = s;
@@ -230,7 +376,7 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
         if (rep_x && rep_y) sp_luma[int2(px + 1, py0 + 1)] = s;
       }
       if (tile_h > WG_HEIGHT) {
-        const int py1 = gy + ly + WG_HEIGHT;
+        const int py1 = py0 + 1;
         if (py1 < plane.height) {
           const uint s = (uint)val1 << (hbd ? 6u : 0u);
           sp_luma[int2(px, py1)] = s;
@@ -248,9 +394,11 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
 #endif
 
   if (do_fb_store) {
-    work[ly * WG_WIDTH + lx] = (uint)val0;
     if (tile_h > WG_HEIGHT) {
-      work[(ly + WG_HEIGHT) * WG_WIDTH + lx] = (uint)val1;
+      work[(ly * 2u) * WG_WIDTH + lx] = (uint)val0;
+      work[(ly * 2u + 1u) * WG_WIDTH + lx] = (uint)val1;
+    } else {
+      work[ly * WG_WIDTH + lx] = (uint)val0;
     }
   }
   GroupMemoryBarrierWithGroupSync();
