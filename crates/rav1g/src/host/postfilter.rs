@@ -604,6 +604,7 @@ unsafe fn looprestoration(
         let mut pl_width = [0; 3];
         let mut pl_height = [0; 3];
         let mut needs_general = [false; 3];
+        let mut has_wiener_or_none = [false; 3];
         let back_buffer1 = &raw const (*dec).back_buffer1;
         let dst_buffer = &*td.dst_frame_buffer;
         let src_buffer = &*if td.do_cdef == td.do_superres { td.frame_buffer.cast_const() } else { back_buffer1 };
@@ -633,6 +634,7 @@ unsafe fn looprestoration(
             (*plane).pad = 0;
 
             if !restored[p] {
+                has_wiener_or_none[p] = true;
                 // Entry zero is in range even for a copy-only plane. Keep its dummy grid initialized
                 // because the type table is a root SRV and the upload memory is reused across frames.
                 (*plane).units.rows = 1;
@@ -666,14 +668,17 @@ unsafe fn looprestoration(
                 *dst_type.add(2) = unit.sgrproj_info.xqd[1];
                 *dst_type.add(3) = unit.sgrproj_info.ep;
                 if kind == RESTORE_WIENER {
+                    has_wiener_or_none[p] = true;
                     for i in 0..8 {
                         *dst_wiener.add(i) = c_int::from(unit.wiener_info.hfilter[i]);
                     }
                     for i in 0..8 {
                         *dst_wiener.add(i + 8) = c_int::from(unit.wiener_info.vfilter[i]);
                     }
+                } else if kind == RESTORE_NONE {
+                    has_wiener_or_none[p] = true;
                 } else {
-                    needs_general[p] |= kind != RESTORE_NONE;
+                    needs_general[p] = true;
                 }
             }
         }
@@ -754,42 +759,141 @@ unsafe fn looprestoration(
                 }
             }
         } else if !direct_planes.iter().all(|&d| d) {
-            // Keep one dispatch per remaining plane and use the same root bindings for both pipelines.
-            let shaders = needs_general.map(|needs_general| {
-                if needs_general {
-                    &raw const (*lib).shader_loop_rest
-                } else {
-                    &raw const (*lib).shader_loop_rest_wiener
-                }
-            });
-            let first = direct_planes.iter().position(|&d| !d).unwrap_or(0);
-            let mut bound = shaders[first];
-            let shader = pipeline(bound);
-            commands.set_pipeline(shader);
-            commands.set_layout(shader.layout());
-            commands.bind_read(0, frame_buffers.location());
-            commands.bind_read(1, buffer(td.loop_rest_types).location());
-            commands.bind_read(2, buffer(td.loop_rest_wiener).location());
-            commands.bind_write(3, frame_buffers.location());
-            commands.bind_constants(4, sgr_constants.location);
-            commands.bind_constants(5, plane_constants.location);
+            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+            {
+                // Under wgpu, loop_restoration_wiener handles Wiener + unfiltered (copy) tiles at
+                // 32 regs / 1120 B WLS, and loop_restoration handles SGR tiles only. Mixed planes
+                // dispatch both without a barrier between them (disjoint dst tiles, read-only src).
+                let wiener_shader = &raw const (*lib).shader_loop_rest_wiener;
+                let sgr_shader = &raw const (*lib).shader_loop_rest;
+                let first = direct_planes.iter().position(|&d| !d).unwrap_or(0);
+                let mut bound = if has_wiener_or_none[first] { wiener_shader } else { sgr_shader };
+                let shader = pipeline(bound);
+                commands.set_pipeline(shader);
+                commands.set_layout(shader.layout());
+                commands.bind_read(0, frame_buffers.location());
+                commands.bind_read(1, buffer(td.loop_rest_types).location());
+                commands.bind_read(2, buffer(td.loop_rest_wiener).location());
+                commands.bind_write(3, frame_buffers.location());
+                commands.bind_constants(4, sgr_constants.location);
+                commands.bind_constants(5, plane_constants.location);
 
-            for (p, shader) in shaders.into_iter().enumerate() {
-                if direct_planes[p] {
-                    continue;
+                for p in 0..3 {
+                    if direct_planes[p] {
+                        continue;
+                    }
+                    let tile_h = if p == 0 { 8 } else { 4 };
+                    let tile_h_shift = if p == 0 { 3u32 } else { 2u32 };
+                    let gx_all = ((pl_width[p] + 15) >> 4) as u32;
+                    let gy_all = ((pl_height[p] + tile_h - 1) / tile_h) as u32;
+                    if has_wiener_or_none[p] {
+                        if wiener_shader != bound {
+                            bound = wiener_shader;
+                            commands.set_pipeline(pipeline(bound));
+                        }
+                        commands.set_inline_constants(6, &[c_int::from(restored[p]), p as c_int, 0, 0], 0);
+                        commands.dispatch(gx_all, gy_all, 1);
+                    }
+                    if needs_general[p] {
+                        if sgr_shader != bound {
+                            bound = sgr_shader;
+                            commands.set_pipeline(pipeline(bound));
+                        }
+                        // Dispatch SGR only over contiguous runs of SGR units per unit row,
+                        // avoiding empty workgroups across Wiener/unfiltered parts of the plane.
+                        let rsi = &*(*lr_ctxt).ctxt[p].rsi;
+                        let unit_shift = rsi.restoration_unit_size.trailing_zeros();
+                        let rows = rsi.vert_units_per_tile as usize;
+                        let cols = rsi.horz_units_per_tile as usize;
+                        for ur in 0..rows {
+                            let gy0 = if ur == 0 {
+                                0
+                            } else {
+                                ((ur << unit_shift) >> tile_h_shift).saturating_sub(1)
+                            }
+                            .min(gy_all as usize);
+                            let gy1 = if ur + 1 == rows {
+                                gy_all as usize
+                            } else {
+                                (((ur + 1) << unit_shift) >> tile_h_shift).saturating_sub(1)
+                            }
+                            .min(gy_all as usize);
+                            if gy1 <= gy0 {
+                                continue;
+                            }
+                            let is_sgr = |col: usize| {
+                                let kind = c_int::from((*rsi.unit_info.add(ur * cols + col)).restoration_type);
+                                kind != RESTORE_WIENER && kind != RESTORE_NONE
+                            };
+                            let mut c = 0;
+                            while c < cols {
+                                if !is_sgr(c) {
+                                    c += 1;
+                                    continue;
+                                }
+                                let start = c;
+                                while c < cols && is_sgr(c) {
+                                    c += 1;
+                                }
+                                let gx0 = ((start << unit_shift) >> 4).min(gx_all as usize);
+                                let gx1 = if c == cols {
+                                    gx_all as usize
+                                } else {
+                                    ((c << unit_shift) >> 4).min(gx_all as usize)
+                                };
+                                if gx1 > gx0 {
+                                    commands.set_inline_constants(
+                                        6,
+                                        &[1, p as c_int, gx0 as c_int, gy0 as c_int],
+                                        0,
+                                    );
+                                    commands.dispatch((gx1 - gx0) as u32, (gy1 - gy0) as u32, 1);
+                                }
+                            }
+                        }
+                    }
                 }
-                if shader != bound {
-                    bound = shader;
-                    commands.set_pipeline(pipeline(bound));
+            }
+            #[cfg(not(all(feature = "wgpu", not(feature = "d3d12"))))]
+            {
+                let _ = has_wiener_or_none;
+                // Keep one dispatch per remaining plane and use the same root bindings for both pipelines.
+                let shaders = needs_general.map(|needs_general| {
+                    if needs_general {
+                        &raw const (*lib).shader_loop_rest
+                    } else {
+                        &raw const (*lib).shader_loop_rest_wiener
+                    }
+                });
+                let first = direct_planes.iter().position(|&d| !d).unwrap_or(0);
+                let mut bound = shaders[first];
+                let shader = pipeline(bound);
+                commands.set_pipeline(shader);
+                commands.set_layout(shader.layout());
+                commands.bind_read(0, frame_buffers.location());
+                commands.bind_read(1, buffer(td.loop_rest_types).location());
+                commands.bind_read(2, buffer(td.loop_rest_wiener).location());
+                commands.bind_write(3, frame_buffers.location());
+                commands.bind_constants(4, sgr_constants.location);
+                commands.bind_constants(5, plane_constants.location);
+
+                for (p, shader) in shaders.into_iter().enumerate() {
+                    if direct_planes[p] {
+                        continue;
+                    }
+                    if shader != bound {
+                        bound = shader;
+                        commands.set_pipeline(pipeline(bound));
+                    }
+                    // do_restoration, plane
+                    commands.set_inline_constants(6, &[c_int::from(restored[p]), p as c_int], 0);
+                    let tile_h = if p == 0 { 8 } else { 4 };
+                    commands.dispatch(
+                        ((pl_width[p] + 15) >> 4) as u32,
+                        ((pl_height[p] + tile_h - 1) / tile_h) as u32,
+                        1,
+                    );
                 }
-                // do_restoration, plane
-                commands.set_inline_constants(6, &[c_int::from(restored[p]), p as c_int], 0);
-                let tile_h = if p == 0 { 8 } else { 4 };
-                commands.dispatch(
-                    ((pl_width[p] + 15) >> 4) as u32,
-                    ((pl_height[p] + tile_h - 1) / tile_h) as u32,
-                    1,
-                );
             }
 
             commands.write_barrier(frame_buffers);

@@ -86,6 +86,9 @@ cbuffer cb_loop_rest_data : register(b2) {
   int plane_id;
 #ifdef LR_OUTPUT_SP_TEX
   int out_flags;
+#elif defined(RAV1G_WGSL)
+  int group_off_x;
+  int group_off_y;
 #endif
 }
 
@@ -100,7 +103,14 @@ cbuffer cb_loop_rest_data : register(b2) {
 #define INPUT_WORDS (INPUT_W_PAIRS * MAX_INPUT_HEIGHT)
 
 #ifdef LR_WIENER_ONLY
-#ifdef RAV1G_WGSL
+#if defined(RAV1G_WGSL) && !defined(LR_OUTPUT_SP_TEX)
+// Horizontal Wiener reads directly from src without staging a halo into work[].
+// work[0..127] is used for output packing; work[128..239] holds packed Wiener H row-pairs.
+#define WIENER_WGSL_DIRECT 1
+#define WIENER_BASE (WG_WIDTH * MAX_TILE_H)
+#define WORK_WORDS (WIENER_BASE + WG_WIDTH * (MAX_INPUT_HEIGHT / 2))
+#elif defined(RAV1G_WGSL)
+#define WIENER_BASE INPUT_WORDS
 #define WORK_WORDS (INPUT_WORDS + WG_WIDTH * (MAX_INPUT_HEIGHT / 2))
 #else
 #define WORK_WORDS (INPUT_WORDS + WG_WIDTH * MAX_INPUT_HEIGHT)
@@ -516,7 +526,11 @@ int restore_chroma_plane(int pid, bool do_rst, int gx, int gy, int lx, int ly, u
 // group: which filter a group runs, and whether it leaves early, depends on the restoration unit only.
 [numthreads(WG_WIDTH, WG_HEIGHT, 1)]
 void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV_GroupIndex) {
+#if defined(RAV1G_WGSL) && !defined(LR_OUTPUT_SP_TEX)
+  const int gx = (int(group.x) + group_off_x) * WG_WIDTH;
+#else
   const int gx = group.x * WG_WIDTH;
+#endif
   const int lx = local.x;
   const int ly = local.y;
 
@@ -561,7 +575,11 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
 
   const int subsampling = pl[plane_id].subsampling;
   const uint tile_h = subsampling == 0 ? MAX_TILE_H : WG_HEIGHT;
+#if defined(RAV1G_WGSL) && !defined(LR_OUTPUT_SP_TEX)
+  const int gy = (int(group.y) + group_off_y) * (int)tile_h;
+#else
   const int gy = group.y * (int)tile_h;
+#endif
   const bool hbd = pl[plane_id].hbd != 0;
   const PlaneInfo plane = pl[plane_id].plane;
   const int dst_offset = pl[plane_id].dst_offset;

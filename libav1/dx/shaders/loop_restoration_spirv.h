@@ -2,6 +2,153 @@
 // (included from loop_restoration.hlsl).
 
 #ifdef LR_SPIRV_WIENER
+#ifdef WIENER_WGSL_DIRECT
+void load_wiener_row_src(int gx, int x0, int row_y, int StripeStartY, int StripeEndY,
+                         int pp_offset, PlaneInfo plane, bool hbd, bool interior,
+                         out int p0, out int p1, out int p2, out int p3,
+                         out int p4, out int p5, out int p6, out int p7) {
+  int c_y = clamp(row_y, StripeStartY - 2, StripeEndY + 2);
+  c_y = clamp(c_y, 0, plane.height - 1);
+  int row_off = ((c_y < StripeStartY || c_y > StripeEndY) ? pp_offset : plane.offset) + c_y * plane.stride;
+  const int sx = gx + x0 - 3;
+  if (interior) {
+    if (hbd) {
+      // sx is always odd (gx multiple of 16, x0 even), so (sx - 1) is even and 4-byte aligned.
+      const int base = row_off + ((sx - 1) << 1);
+      const uint4 a = src.Load4(base);
+      const uint a4 = src.Load(base + 16);
+      p0 = int(a.x >> 16);
+      p1 = int(a.y & 0xffffu);
+      p2 = int(a.y >> 16);
+      p3 = int(a.z & 0xffffu);
+      p4 = int(a.z >> 16);
+      p5 = int(a.w & 0xffffu);
+      p6 = int(a.w >> 16);
+      p7 = int(a4 & 0xffffu);
+    } else {
+      // sx is odd so sh is 8 or 24 (never 0).
+      const int base = row_off + (sx & ~3);
+      const uint sh = uint((sx & 3) * 8);
+      const uint3 w = src.Load3(base);
+      const uint lo = (w.x >> sh) | ((w.y << (24u - sh)) << 8u);
+      const uint hi = (w.y >> sh) | ((w.z << (24u - sh)) << 8u);
+      p0 = int((lo >> 0) & 255u);
+      p1 = int((lo >> 8) & 255u);
+      p2 = int((lo >> 16) & 255u);
+      p3 = int((lo >> 24) & 255u);
+      p4 = int((hi >> 0) & 255u);
+      p5 = int((hi >> 8) & 255u);
+      p6 = int((hi >> 16) & 255u);
+      p7 = int((hi >> 24) & 255u);
+    }
+  } else {
+    const int wmax = plane.width - 1;
+    int s[8];
+    [unroll] for (int k = 0; k < 8; ++k) {
+      const int cx = clamp(sx + k, 0, wmax);
+      if (hbd) {
+        const uint word = src.Load(row_off + ((cx & ~1) << 1));
+        s[k] = int(((cx & 1) != 0 ? (word >> 16) : (word & 0xffffu)));
+      } else {
+        const uint word = src.Load(row_off + (cx & ~3));
+        s[k] = int((word >> uint((cx & 3) * 8)) & 255u);
+      }
+    }
+    p0 = s[0]; p1 = s[1]; p2 = s[2]; p3 = s[3];
+    p4 = s[4]; p5 = s[5]; p6 = s[6]; p7 = s[7];
+  }
+}
+
+int2 wiener_filter_direct(uint lx, uint ly, uint id, int gx, int gy, int StripeStartY, int StripeEndY,
+                          int pp_offset, PlaneInfo plane, bool hbd, int unit_id, int bit_depth,
+                          uint tile_h, bool active) {
+  const uint pairs_y = (tile_h + 6u) >> 1;
+  const int horizontal_bias = 1 << (bit_depth + FILTER_BITS - 1);
+  const int limit = (1 << (bit_depth + 1 + FILTER_BITS - InterRound0)) - 1;
+  const int offset = unit_id * 64;
+  if (active && id < 8u * pairs_y) {
+    const int4 hfilter = LrWiener.Load4(offset + 0);
+    const uint ty = id >> 3;
+    const uint tx = id & 7u;
+    const uint x0 = tx << 1;
+    const bool interior = gx >= 4 && (gx + 20) <= plane.width;
+
+    int p0, p1, p2, p3, p4, p5, p6, p7;
+    load_wiener_row_src(gx, int(x0), gy + int(ty << 1) - 3, StripeStartY, StripeEndY,
+                        pp_offset, plane, hbd, interior, p0, p1, p2, p3, p4, p5, p6, p7);
+    const int s00 = (p3 << 7) + horizontal_bias
+                  + hfilter.x * (p0 + p6)
+                  + hfilter.y * (p1 + p5)
+                  + hfilter.z * (p2 + p4)
+                  + hfilter.w * p3;
+    const int s10 = (p4 << 7) + horizontal_bias
+                  + hfilter.x * (p1 + p7)
+                  + hfilter.y * (p2 + p6)
+                  + hfilter.z * (p3 + p5)
+                  + hfilter.w * p4;
+    const uint v00 = uint(clamp(Round2(s00, InterRound0), 0, limit));
+    const uint v10 = uint(clamp(Round2(s10, InterRound0), 0, limit));
+
+    int q0, q1, q2, q3, q4, q5, q6, q7;
+    load_wiener_row_src(gx, int(x0), gy + int(ty << 1) - 2, StripeStartY, StripeEndY,
+                        pp_offset, plane, hbd, interior, q0, q1, q2, q3, q4, q5, q6, q7);
+    const int s01 = (q3 << 7) + horizontal_bias
+                  + hfilter.x * (q0 + q6)
+                  + hfilter.y * (q1 + q5)
+                  + hfilter.z * (q2 + q4)
+                  + hfilter.w * q3;
+    const int s11 = (q4 << 7) + horizontal_bias
+                  + hfilter.x * (q1 + q7)
+                  + hfilter.y * (q2 + q6)
+                  + hfilter.z * (q3 + q5)
+                  + hfilter.w * q4;
+    const uint v01 = uint(clamp(Round2(s01, InterRound0), 0, limit));
+    const uint v11 = uint(clamp(Round2(s11, InterRound0), 0, limit));
+
+    const uint dst_base = WIENER_BASE + ty * WG_WIDTH + x0;
+    work[dst_base + 0u] = v00 | (v01 << 16);
+    work[dst_base + 1u] = v10 | (v11 << 16);
+  }
+
+  GroupMemoryBarrierWithGroupSync();
+
+  if (!active) return int2(0, 0);
+  const int4 vfilter = LrWiener.Load4(offset + 32);
+  const int vbias = 1 << (bit_depth + InterRound1 - 1);
+  const bool two_rows = tile_h > WG_HEIGHT;
+  const uint yp = two_rows ? ly : (ly >> 1);
+  const uint base = WIENER_BASE + yp * WG_WIDTH + lx;
+  const uint w0 = work[base + 0u * WG_WIDTH];
+  const uint w1 = work[base + 1u * WG_WIDTH];
+  const uint w2 = work[base + 2u * WG_WIDTH];
+  const uint w3 = work[base + 3u * WG_WIDTH];
+  const bool odd_y = !two_rows && ((ly & 1u) != 0u);
+  const int r0 = int(odd_y ? (w0 >> 16) : (w0 & 0xffffu));
+  const int r1 = int(odd_y ? (w1 & 0xffffu) : (w0 >> 16));
+  const int r2 = int(odd_y ? (w1 >> 16) : (w1 & 0xffffu));
+  const int r3 = int(odd_y ? (w2 & 0xffffu) : (w1 >> 16));
+  const int r4 = int(odd_y ? (w2 >> 16) : (w2 & 0xffffu));
+  const int r5 = int(odd_y ? (w3 & 0xffffu) : (w2 >> 16));
+  const int r6 = int(odd_y ? (w3 >> 16) : (w3 & 0xffffu));
+  int s0 = (r3 << 7) - vbias;
+  s0 += vfilter.x * (r0 + r6);
+  s0 += vfilter.y * (r1 + r5);
+  s0 += vfilter.z * (r2 + r4);
+  s0 += vfilter.w * r3;
+  int out0 = Round2(s0, InterRound1);
+  int out1 = 0;
+  if (two_rows) {
+    const int r7 = int(w3 >> 16);
+    int s1 = (r4 << 7) - vbias;
+    s1 += vfilter.x * (r1 + r7);
+    s1 += vfilter.y * (r2 + r6);
+    s1 += vfilter.z * (r3 + r5);
+    s1 += vfilter.w * r4;
+    out1 = Round2(s1, InterRound1);
+  }
+  return int2(out0, out1);
+}
+#else
 int2 wiener_filter_uniform(uint lx, uint ly, uint id, int unit_id, int bit_depth, uint tile_h, bool active) {
   const uint pairs_y = (tile_h + 6u) >> 1;
   const int horizontal_bias = 1 << (bit_depth + FILTER_BITS - 1);
@@ -112,6 +259,7 @@ int2 wiener_filter_uniform(uint lx, uint ly, uint id, int unit_id, int bit_depth
   }
   return int2(out0, out1);
 }
+#endif
 #endif
 
 #ifdef LR_SPIRV_SGR
@@ -258,8 +406,20 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
 
 #ifdef LR_SPIRV_MAIN
   // Keep every GroupMemoryBarrierWithGroupSync in uniform control flow for WGSL.
+#ifdef LR_WIENER_ONLY
+  const bool do_copy = rType.x == RESTORE_NONE;
+  const bool do_restore = rType.x == RESTORE_WIENER;
+#elif defined(LR_OUTPUT_SP_TEX)
+  const bool do_copy = rType.x == RESTORE_NONE;
   const bool do_restore = rType.x != RESTORE_NONE;
-  if (!do_restore) {
+#else
+  // Under RAV1G_WGSL without LR_OUTPUT_SP_TEX, loop_restoration handles SGR tiles only;
+  // loop_restoration_wiener handles Wiener and unfiltered (copy) tiles in a separate
+  // barrier-free dispatch so Wiener tiles stay on the 32-register, 1120 B WLS shader.
+  const bool do_copy = false;
+  const bool do_restore = rType.x == RESTORE_SGRPROJ;
+#endif
+  if (do_copy) {
     if ((lx & 3) == 0) {
       for (uint r = 0; r < tile_h; r += WG_HEIGHT) {
         const int py = gy + ly + (int)r;
@@ -294,6 +454,11 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
   const int bit_depth = pl[plane_id].bit_depth;
   const int sample_max = (1 << bit_depth) - 1;
 
+#ifdef WIENER_WGSL_DIRECT
+  const bool do_write = do_restore;
+  const int2 filtered = wiener_filter_direct(lx, ly, id, gx, gy, StripeStartY, StripeEndY,
+                                             pp_offset, plane, hbd, unitId, bit_depth, tile_h, do_restore);
+#else
   if (do_restore) {
     const uint total_quads = INPUT_W_QUADS * (tile_h + 6);
     for (uint q = id; q < total_quads; q += WG_THREADS) {
@@ -350,13 +515,17 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
 #ifdef LR_WIENER_ONLY
   const bool do_write = do_restore;
   const int2 filtered = wiener_filter_uniform(lx, ly, id, unitId, bit_depth, tile_h, do_restore);
-#else
+#elif defined(LR_OUTPUT_SP_TEX)
   const bool do_wiener = do_restore && rType.x == RESTORE_WIENER;
   const bool do_sgr = do_restore && rType.x == RESTORE_SGRPROJ;
   const bool do_write = do_wiener || do_sgr;
   const int2 fw = wiener_filter_uniform(lx, ly, id, unitId, bit_depth, tile_h, do_wiener);
   const int2 fs = sgr_filter_uniform(lx, ly, id, rType, bit_depth, tile_h, do_sgr);
   const int2 filtered = do_wiener ? fw : fs;
+#else
+  const bool do_write = do_restore;
+  const int2 filtered = sgr_filter_uniform(lx, ly, id, rType, bit_depth, tile_h, do_restore);
+#endif
 #endif
   const int val0 = clamp(filtered.x, 0, sample_max);
   const int val1 = clamp(filtered.y, 0, sample_max);
