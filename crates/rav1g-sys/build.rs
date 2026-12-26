@@ -248,9 +248,20 @@ fn wgsl_shader_set(shaders: &Path) -> String {
     line.to_owned()
 }
 
-/// One set of the WGSL table as Rust: `pub static <table>: &[Shader]` with `include_bytes!`.
-fn wgsl_shader_table(text: &mut String, table: &str, directory: &Path, names: &[String], what: &str) {
+/// One set of the WGSL (+ optional raw SPIR-V) table as Rust: `pub static <table>: &[Shader]` with `include_bytes!`.
+fn wgsl_shader_table(
+    text: &mut String,
+    table: &str,
+    directory: &Path,
+    names: &[String],
+    spv_dir: &Path,
+    spv_names: &[String],
+    what: &str,
+) {
     println!("cargo:rerun-if-changed={}", directory.display());
+    if spv_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", spv_dir.display());
+    }
     let (mut entries, mut read) = (String::new(), String::new());
     for name in names {
         let file = directory.join(format!("{name}.wgsl"));
@@ -259,6 +270,18 @@ fn wgsl_shader_table(text: &mut String, table: &str, directory: &Path, names: &[
             fs::read(&file).unwrap_or_else(|error| fail(&format!("{what}: missing {}: {error}", file.display())));
         if data.is_empty() || std::str::from_utf8(&data).is_err() {
             fail(&format!("{what}: {} is empty or not valid UTF-8 WGSL", file.display()));
+        }
+        let path = file.to_str().unwrap_or_else(|| fail(&format!("{}: the path is not UTF-8", file.display())));
+        let _ = writeln!(entries, "    Shader {{ name: {name:?}, code: include_bytes!({path:?}) }},");
+        let _ = writeln!(read, "    ({}, {:#018x}),", data.len(), fnv1a(&data));
+    }
+    for name in spv_names {
+        let file = spv_dir.join(format!("{name}.spv"));
+        println!("cargo:rerun-if-changed={}", file.display());
+        let data =
+            fs::read(&file).unwrap_or_else(|error| fail(&format!("{what}: missing {}: {error}", file.display())));
+        if data.len() < 4 || &data[..4] != [0x03, 0x02, 0x23, 0x07] {
+            fail(&format!("{what}: {} is not valid little-endian SPIR-V", file.display()));
         }
         let path = file.to_str().unwrap_or_else(|| fail(&format!("{}: the path is not UTF-8", file.display())));
         let _ = writeln!(entries, "    Shader {{ name: {name:?}, code: include_bytes!({path:?}) }},");
@@ -305,13 +328,27 @@ fn main() {
     match (wgpu, shaders) {
         (true, Some(shaders)) => {
             let wgsl = shaders.join("dx").join("shaders").join("wgsl");
+            let spv = shaders.join("dx").join("shaders").join("spv");
             let mut wgsl_names = names.clone();
             for extra in ["cdef_filter_v3_f16"] {
                 if wgsl.join(format!("{extra}.wgsl")).is_file() {
                     wgsl_names.push(extra.to_owned());
                 }
             }
-            wgsl_shader_table(&mut table, "SHADERS", &wgsl, &wgsl_names, "The WGSL shaders");
+            let mut spv_names = Vec::new();
+            for extra in [
+                "inter_compound_v2_4x4",
+                "inter_compound_v2_hbd_4x4",
+                "inter_compound_diff_luma_4x4",
+                "inter_compound_diff_luma_hbd_4x4",
+                "inter_compound_diff_chroma_4x4",
+                "inter_compound_diff_chroma_hbd_4x4",
+            ] {
+                if spv.join(format!("{extra}.spv")).is_file() {
+                    spv_names.push(extra.to_owned());
+                }
+            }
+            wgsl_shader_table(&mut table, "SHADERS", &wgsl, &wgsl_names, &spv, &spv_names, "The WGSL shaders");
         }
         (false, Some(shaders)) => {
             let bytecode = shaders.join("dx").join("shaders");

@@ -109,12 +109,34 @@ def main() -> int:
             print(f'  {name} ({stage}): {" | ".join(lines)}', file=sys.stderr)
         return 1
 
+    # Optional raw DXC SPIR-V 4x4 compound shaders for native Vulkan adapters exposing
+    # wgpu::Features::PASSTHROUGH_SHADERS (avoids naga's SPIR-V->WGSL->SPIR-V spill bloat).
+    spv_dir = os.path.join(args.out, 'dx', 'shaders', 'spv')
+    os.makedirs(spv_dir, exist_ok=True)
+    spv_names = [
+        'inter_compound_v2',
+        'inter_compound_v2_hbd',
+        'inter_compound_diff_luma',
+        'inter_compound_diff_luma_hbd',
+        'inter_compound_diff_chroma',
+        'inter_compound_diff_chroma_hbd',
+    ]
+    spv_args = [*DXC_SPIRV_ARGS, '-DRAV1G_COMPOUND_4X4']
+    for name in spv_names:
+        src = os.path.join(SHADERS, name + '.hlsl')
+        dst = os.path.join(spv_dir, name + '_4x4.spv')
+        r = subprocess.run([args.dxc, *spv_args, '-Fo', dst, src], capture_output=True, text=True)
+        if r.returncode != 0:
+            lines = (r.stderr or r.stdout).strip().splitlines()[:2]
+            print(f'  {name}_4x4 (dxc-spv): {" | ".join(lines)}', file=sys.stderr)
+            return 1
+
     dxc_ver = subprocess.run([args.dxc, '--version'], capture_output=True, text=True).stdout.strip().splitlines()[0]
     naga_ver = subprocess.run([args.naga, '--version'], capture_output=True, text=True).stdout.strip().splitlines()[0]
     with open(os.path.join(args.out, 'shader_set.txt'), 'w', encoding='utf-8') as f:
         f.write(f'WGSL ({dxc_ver}; naga {naga_ver})\n')
 
-    print(f'wgpu_shaders: {len(jobs)}/{len(jobs)} shaders compiled and validated to {wgsl_dir}')
+    print(f'wgpu_shaders: {len(jobs)}/{len(jobs)} WGSL + {len(spv_names)} raw SPIR-V shaders compiled to {args.out}')
     return 0
 
 

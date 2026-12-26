@@ -61,6 +61,41 @@ int4 inter_load_row(int offset) {
 // and the current input row live. The callers specialize horizontal and outer at compile time. Without
 // |outer| the first and the last of the eight taps are zero, in both directions: two rows and a quarter
 // of the products less.
+#ifdef INTER_ROLL_VERTICAL
+int inter_tap_select(int4 v0, int4 v1, int tap) {
+  int a = tap < 2 ? (tap == 0 ? v0.x : v0.y) : (tap == 2 ? v0.z : v0.w);
+  int b = tap < 6 ? (tap == 4 ? v1.x : v1.y) : (tap == 6 ? v1.z : v1.w);
+  return tap < 4 ? a : b;
+}
+
+InterPrediction inter_vertical(int column, int stride, int y, int height, int4 h0, int4 h1, int4 v0, int4 v1,
+                               bool horizontal, bool outer) {
+  InterPrediction result;
+  [unroll] for (int i = 0; i < InterRows; ++i) {
+    result.row[i] = int4(0, 0, 0, 0);
+  }
+  const int first = outer ? 0 : 1;
+  const int last = InterRows + 7 - first;
+  [loop] for (int input_row = first; input_row < last; ++input_row) {
+    const int address = column + stride * i24(clamp(y + input_row, 0, height));
+    int4 row;
+    if (horizontal && outer) {
+      row = InterFilterLine(dst_frame, address, h0, h1);
+    } else if (horizontal) {
+      row = InterFilterLine6(dst_frame, address, h0, h1);
+    } else {
+      row = inter_load_row(address);
+    }
+    [unroll] for (int output_row = 0; output_row < InterRows; ++output_row) {
+      const int tap = input_row - output_row;
+      if (tap >= first && tap < 8 - first) {
+        result.row[output_row] += row * inter_tap_select(v0, v1, tap);
+      }
+    }
+  }
+  return result;
+}
+#else
 InterPrediction inter_vertical(int column, int stride, int y, int height, int4 h0, int4 h1, int4 v0, int4 v1,
                                bool horizontal, bool outer) {
   const int taps[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
@@ -88,6 +123,7 @@ InterPrediction inter_vertical(int column, int stride, int y, int height, int4 h
   }
   return result;
 }
+#endif
 
 // The rows of the block alone: the identity vertical tap leaves four bits after the horizontal round.
 InterPrediction inter_horizontal(int column, int stride, int y, int height, int4 h0, int4 h1, bool outer) {

@@ -944,11 +944,17 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 AV1_PERF_INTER_COMP_DIFF_Y,
                 AV1_PERF_INTER_COMP_MASKED,
             ];
+            let comp_4x4 = super::compute::use_compound_4x4();
             for t in Warp..=CompoundMasked {
                 let threads = if t == Warp { 1 } else { wi_per_block };
                 let offsets = if t == Warp { block_map_wrp } else { lists_of(t) };
-                // A thread of an unscaled compound shader writes 4x2 samples.
-                let extra_y = u32::from(!scaled && t > CasualInter);
+                // Unscaled compound shaders write 4x2 samples, except the 4x4 rolled raw-SPIR-V
+                // average/distance/diff variants on Vulkan passthrough.
+                let extra_y = if comp_4x4 {
+                    u32::from(!scaled && t == CompoundMasked)
+                } else {
+                    u32::from(!scaled && t > CasualInter)
+                };
                 if !scaled || t == Warp {
                     pass.lists_merged(
                         shader_of(t),
@@ -993,12 +999,13 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             // The chroma of compound blocks with a mask from the difference of the references: it reads
             // the luma prediction of the block.
             if !scaled {
+                let diff_uv_extra_y = u32::from(!comp_4x4);
                 pass.lists_merged(
                     shader_of(CompoundDiffUv),
                     lists_of(CompoundDiffUv),
                     INTER_BLOCK_WIDTH_LUT.len(),
                     AV1_PERF_INTER_COMP_DIFF_UV,
-                    |i| ListWork::inter_size(i, 1, wi_per_block),
+                    |i| ListWork::inter_size(i, diff_uv_extra_y, wi_per_block),
                 );
             } else {
                 pass.lists(

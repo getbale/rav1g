@@ -201,14 +201,46 @@ fn shader_table(set: Set) -> &'static [Shader] {
     crate::sys::shaders::SHADERS
 }
 
+/// Whether the active backend is using the 4x4 rolled raw-SPIR-V compound shaders
+/// (`inter_compound_v2{,_hbd}`, `inter_compound_diff_{luma,chroma}{,_hbd}`).
+pub(crate) fn use_compound_4x4() -> bool {
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    {
+        crate::gpu::wgpu::wgpu_has_passthrough()
+            && shader_table(Set::Dxc).iter().any(|entry| entry.name == "inter_compound_v2_4x4")
+    }
+    #[cfg(not(all(feature = "wgpu", not(feature = "d3d12"))))]
+    {
+        false
+    }
+}
+
 /// The bytecode of a shader by its pipeline name, of one of the sets of the build.
 fn bytecode_of(name: &str, set: Set) -> Option<&'static [u8]> {
     #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
-    if name == "cdef_filter_v3"
-        && crate::gpu::wgpu::wgpu_prefer_f16()
-        && let Some(entry) = shader_table(set).iter().find(|entry| entry.name == "cdef_filter_v3_f16")
     {
-        return Some(entry.code);
+        if name == "cdef_filter_v3"
+            && crate::gpu::wgpu::wgpu_prefer_f16()
+            && let Some(entry) = shader_table(set).iter().find(|entry| entry.name == "cdef_filter_v3_f16")
+        {
+            return Some(entry.code);
+        }
+        if use_compound_4x4() {
+            let alt = match name {
+                "inter_compound_v2" => Some("inter_compound_v2_4x4"),
+                "inter_compound_v2_hbd" => Some("inter_compound_v2_hbd_4x4"),
+                "inter_compound_diff_luma" => Some("inter_compound_diff_luma_4x4"),
+                "inter_compound_diff_luma_hbd" => Some("inter_compound_diff_luma_hbd_4x4"),
+                "inter_compound_diff_chroma" => Some("inter_compound_diff_chroma_4x4"),
+                "inter_compound_diff_chroma_hbd" => Some("inter_compound_diff_chroma_hbd_4x4"),
+                _ => None,
+            };
+            if let Some(alt_name) = alt
+                && let Some(entry) = shader_table(set).iter().find(|entry| entry.name == alt_name)
+            {
+                return Some(entry.code);
+            }
+        }
     }
     shader_table(set).iter().find(|entry| entry.name == name).map(|entry| entry.code)
 }

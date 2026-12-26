@@ -229,11 +229,16 @@ static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 static LAZY_PIPELINES: AtomicBool = AtomicBool::new(false);
 static ENABLE_TIMESTAMPS: AtomicBool = AtomicBool::new(true);
 static PREFER_F16: AtomicBool = AtomicBool::new(false);
+static HAS_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 static PIPELINE_CACHE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ADAPTER_SUMMARY: OnceLock<String> = OnceLock::new();
 
 pub fn wgpu_prefer_f16() -> bool {
     PREFER_F16.load(Ordering::Relaxed)
+}
+
+pub fn wgpu_has_passthrough() -> bool {
+    HAS_PASSTHROUGH.load(Ordering::Relaxed)
 }
 
 pub fn wgpu_set_lazy_pipelines(lazy: bool) {
@@ -378,8 +383,37 @@ pub struct WgpuPipeline {
     device: wgpu::Device,
     pub layout: NativeLayout,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    source: Option<Box<str>>,
+    source: Option<Box<[u8]>>,
     compiled: OnceLock<Option<wgpu::ComputePipeline>>,
+}
+
+/// Compact DXC's sparse Vulkan binding numbers (`t`: 0..31, `u`: 32..63, `b`: 64..95) to
+/// match `wgpu-hal`'s gap-free `DescriptorSetLayout` numbering (`t_i -> i`, `u_j -> R+j`,
+/// `b_k -> R+W+k`) when loading raw DXC SPIR-V via `create_shader_module_passthrough`.
+fn remap_spirv_bindings(words: &mut [u32], read_buffers: u32, write_buffers: u32) {
+    let mut i = 5;
+    while i < words.len() {
+        let header = words[i];
+        let op = header & 0xffff;
+        let count = (header >> 16) as usize;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        // OpDecorate = 71, Decoration::Binding = 33
+        if op == 71 && count >= 4 && words[i + 2] == 33 {
+            let b = words[i + 3];
+            words[i + 3] = if b < 32 {
+                b
+            } else if b < 64 {
+                read_buffers + (b - 32)
+            } else if b < 96 {
+                read_buffers + write_buffers + (b - 64)
+            } else {
+                b
+            };
+        }
+        i += count;
+    }
 }
 
 impl WgpuPipeline {
@@ -387,29 +421,59 @@ impl WgpuPipeline {
         device: &wgpu::Device,
         layout: &NativeLayout,
         cache: Option<&wgpu::PipelineCache>,
-        src: &str,
+        src: &[u8],
         lazy: bool,
     ) -> wgpu::ComputePipeline {
         let t0 = Instant::now();
-        // SAFETY: Storage and uniform buffers remain hardware-protected by Vulkan
-        // robustBufferAccess (enabled by wgpu-hal). All WGSL shaders were audited for
-        // workgroup arrays (46 shaders) and function-scope arrays (45 shaders, 128 arrays):
-        // all dynamic writes use constant-bounded loop indices, all stream-derived table
-        // indices are clamped in HLSL (block_type <= 21, tx_size <= 18, low_bits & 15,
-        // SGR A2 <= 255), all workgroup indices are thread-ID/constant/host-bounded, and
-        // all loops terminate. Integer division checks stay enabled (int_div_checks: true).
-        let module = unsafe {
-            device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
+        let is_spirv = src.len() >= 4 && src[..4] == [0x03, 0x02, 0x23, 0x07];
+        let module = if is_spirv {
+            let mut words: Vec<u32> = src
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            remap_spirv_bindings(&mut words, layout.desc.read_buffers, layout.desc.write_buffers);
+            // SAFETY: Raw DXC SPIR-V is used only for the 6 audited 4x4 compound shaders
+            // (which have no variable integer division, no dynamic local arrays, and
+            // thread-ID-only workgroup indexing) on Vulkan adapters with PASSTHROUGH_SHADERS
+            // and hardware robustBufferAccess.
+            unsafe {
+                device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                     label: None,
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)),
-                },
-                wgpu::ShaderRuntimeChecks {
-                    bounds_checks: false,
-                    force_loop_bounding: false,
-                    ..wgpu::ShaderRuntimeChecks::checked()
-                },
-            )
+                    spirv: Some(Cow::Owned(words)),
+                    entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
+                        name: Cow::Borrowed("main"),
+                        workgroup_size: (0, 0, 0),
+                    }]),
+                    dxil: None,
+                    metallib: None,
+                    msl: None,
+                    hlsl: None,
+                    glsl: None,
+                    wgsl: None,
+                })
+            }
+        } else {
+            let wgsl = std::str::from_utf8(src).expect("WGSL shader source must be valid UTF-8");
+            // SAFETY: Storage and uniform buffers remain hardware-protected by Vulkan
+            // robustBufferAccess (enabled by wgpu-hal). All WGSL shaders were audited for
+            // workgroup arrays (46 shaders) and function-scope arrays (45 shaders, 128 arrays):
+            // all dynamic writes use constant-bounded loop indices, all stream-derived table
+            // indices are clamped in HLSL (block_type <= 21, tx_size <= 18, low_bits & 15,
+            // SGR A2 <= 255), all workgroup indices are thread-ID/constant/host-bounded, and
+            // all loops terminate. Integer division checks stay enabled (int_div_checks: true).
+            unsafe {
+                device.create_shader_module_trusted(
+                    wgpu::ShaderModuleDescriptor {
+                        label: None,
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+                    },
+                    wgpu::ShaderRuntimeChecks {
+                        bounds_checks: false,
+                        force_loop_bounding: false,
+                        ..wgpu::ShaderRuntimeChecks::checked()
+                    },
+                )
+            }
         };
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -1616,16 +1680,19 @@ impl<'a> Device<'a> {
                 compiled,
             })));
         }
-        let source = std::str::from_utf8(bytecode).map_err(|_| Error { step: "wgsl_utf8", code: -1 })?;
+        let is_spirv = bytecode.len() >= 4 && bytecode[..4] == [0x03, 0x02, 0x23, 0x07];
+        if !is_spirv && std::str::from_utf8(bytecode).is_err() {
+            return Err(Error { step: "wgsl_utf8", code: -1 });
+        }
         let compiled = OnceLock::new();
         if !LAZY_PIPELINES.load(Ordering::Relaxed) {
-            let p = WgpuPipeline::compile_now(&self.inner.device, layout, self.inner.pipeline_cache.as_ref(), source, false);
+            let p = WgpuPipeline::compile_now(&self.inner.device, layout, self.inner.pipeline_cache.as_ref(), bytecode, false);
             let _ = compiled.set(Some(p));
             return Ok(NativePipeline::from_arc(Arc::new(WgpuPipeline {
                 device: self.inner.device.clone(),
                 layout: layout.clone(),
                 pipeline_cache: self.inner.pipeline_cache.clone(),
-                source: Some(Box::from("")),
+                source: Some(Box::from([])),
                 compiled,
             })));
         }
@@ -1633,7 +1700,7 @@ impl<'a> Device<'a> {
             device: self.inner.device.clone(),
             layout: layout.clone(),
             pipeline_cache: self.inner.pipeline_cache.clone(),
-            source: Some(source.into()),
+            source: Some(bytecode.into()),
             compiled,
         })))
     }
@@ -1749,8 +1816,14 @@ pub fn create_hardware_device_and_queue() -> Result<(NativeDevice, NativeQueue),
     if pipeline_cache_enabled {
         required_features |= wgpu::Features::PIPELINE_CACHE;
     }
+    let passthrough_enabled = info.backend == wgpu::Backend::Vulkan
+        && supported.contains(wgpu::Features::PASSTHROUGH_SHADERS);
+    HAS_PASSTHROUGH.store(passthrough_enabled, Ordering::Relaxed);
     if f16_enabled {
         required_features |= wgpu::Features::SHADER_F16;
+    }
+    if passthrough_enabled {
+        required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
     }
     let limits = adapter.limits();
     let _ = ADAPTER_SUMMARY.set(format!(
@@ -1769,7 +1842,12 @@ pub fn create_hardware_device_and_queue() -> Result<(NativeDevice, NativeQueue),
         required_features,
         required_limits: limits.clone(),
         default_queue: wgpu::QueueDescriptor::default(),
-        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        experimental_features: if passthrough_enabled {
+            // SAFETY: Required by wgpu to enable Features::PASSTHROUGH_SHADERS on Vulkan.
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        },
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
     }))
