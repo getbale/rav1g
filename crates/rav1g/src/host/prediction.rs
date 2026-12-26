@@ -413,6 +413,8 @@ struct GlobalMotionWarp {
 }
 
 /// The constants of the inter shaders.
+const INTER_PASS_TABLE_CAP: usize = 160;
+
 #[repr(C)]
 struct InterData {
     planes: [[c_int; 4]; 3],
@@ -423,6 +425,7 @@ struct InterData {
     scale: [ScaleFactor; 8],
     obmc_mask: [c_int; (1 + 1 + 2 + 4 + 8) * 4],
     warp: [GlobalMotionWarp; 7],
+    pass_table: [[u32; 4]; INTER_PASS_TABLE_CAP],
 }
 
 /// The constants of the intra shaders and of the reconstruction.
@@ -608,6 +611,8 @@ struct InterPass<'a> {
     commands: Commands<'a>,
     shader: *const ComputeShader,
     detail: InterDetailRec<'a>,
+    pass_table: *mut [u32; 4],
+    pass_table_len: usize,
 }
 
 struct ListWork {
@@ -670,6 +675,79 @@ impl InterPass<'_> {
             self.detail.section(section);
         }
     }
+
+    /// Merges all non-empty size buckets of one shader into a single dispatch using `cb_pass_table`
+    /// when `buckets.len() >= 2` and the combined work fits in one 1D dispatch (<= 65535 groups).
+    /// Eliminates per-size dispatch overhead and prevents wgpu from inserting a GPU barrier
+    /// between disjoint size lists of the same shader.
+    ///
+    /// # Safety
+    /// Same as [`Self::lists`], and `self.pass_table` points to `INTER_PASS_TABLE_CAP` entries.
+    unsafe fn lists_merged(
+        &mut self,
+        shader: *const ComputeShader,
+        offsets: *const c_int,
+        lists: usize,
+        section: c_int,
+        work: impl Fn(usize) -> ListWork,
+    ) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let mut buckets: [(usize, c_int, c_int, ListWork, u32); 24] = std::mem::zeroed();
+            let mut n = 0usize;
+            let mut total_wi: u64 = 0;
+            for i in 0..lists {
+                let (offset, count) = list_range(offsets, i);
+                if count == 0 {
+                    continue;
+                }
+                let w = work(i);
+                let wi = u64::from(w.threads_per_record) * count as u64;
+                total_wi += wi;
+                if n < buckets.len() && wi <= u64::from(u32::MAX) {
+                    buckets[n] = (i, offset, count, w, wi as u32);
+                }
+                n += 1;
+            }
+            if n == 0 {
+                self.detail.section(section);
+                return;
+            }
+            const MAX_MERGED_WI: u64 = 65535 * 64;
+            if n == 1
+                || n > buckets.len()
+                || total_wi > MAX_MERGED_WI
+                || self.pass_table.is_null()
+                || self.pass_table_len + n > INTER_PASS_TABLE_CAP
+            {
+                self.lists(shader, offsets, lists, section, work);
+                return;
+            }
+
+            if self.shader != shader {
+                self.shader = shader;
+                self.commands.set_pipeline(pipeline(shader));
+            }
+            let table_start = self.pass_table_len;
+            let mut prefix: u32 = 0;
+            for &(i, offset, count, ref w, wi) in &buckets[..n] {
+                let end = prefix + wi;
+                *self.pass_table.add(self.pass_table_len) =
+                    [end, prefix, offset as u32, w.width_log2 | (w.height_log2 << 8)];
+                self.pass_table_len += 1;
+                prefix = end;
+                self.detail.dispatch(AV1_PERF_GPU_INTER, section, i as c_int, w.width, w.height, count, wi);
+            }
+            // Adjust detail dispatch count to reflect the single merged dispatch (detail.dispatch added n).
+            if let Some(d) = self.detail.d.as_mut() {
+                d.sections[section as usize].dispatches -= (n as c_int) - 1;
+            }
+            let inline = [prefix, table_start as u32, n as u32, 16u32];
+            self.commands.set_inline_constants(7, &inline, 0);
+            self.commands.dispatch(prefix.div_ceil(64), 1, 1);
+            self.detail.section(section);
+        }
+    }
 }
 
 /// The start of a list in the block records and the number of its blocks, from the starts of the lists
@@ -729,10 +807,17 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
             let counters = &td.perf_inter_tiles;
             detail.add_tiles(&counters[..counters.len().min(usize::try_from(tile_count).unwrap_or(0))]);
         }
-        let mut pass = InterPass { commands, shader: std::ptr::null(), detail };
+        let mut pass = InterPass {
+            commands,
+            shader: std::ptr::null(),
+            detail,
+            pass_table: std::ptr::null_mut(),
+            pass_table_len: 0,
+        };
         if do_inter {
             let constants = alloc_constants::<InterData>(&mut td.command_buffer);
             let inter_data = constants.data;
+            pass.pass_table = (*inter_data).pass_table.as_mut_ptr();
             (*inter_data).planes = plane_words(&*td.frame_buffer);
             (*inter_data).scale = td.scale_factors;
             for i in 0..7 {
@@ -839,9 +924,19 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 let offsets = if t == Warp { block_map_wrp } else { lists_of(t) };
                 // A thread of an unscaled compound shader writes 4x2 samples.
                 let extra_y = u32::from(!scaled && t > CasualInter);
-                pass.lists(shader_of(t), offsets, INTER_BLOCK_WIDTH_LUT.len(), SECTION_OF_TYPE[t as usize], |i| {
-                    ListWork::inter_size(i, extra_y, threads)
-                });
+                if !scaled || t == Warp {
+                    pass.lists_merged(
+                        shader_of(t),
+                        offsets,
+                        INTER_BLOCK_WIDTH_LUT.len(),
+                        SECTION_OF_TYPE[t as usize],
+                        |i| ListWork::inter_size(i, extra_y, threads),
+                    );
+                } else {
+                    pass.lists(shader_of(t), offsets, INTER_BLOCK_WIDTH_LUT.len(), SECTION_OF_TYPE[t as usize], |i| {
+                        ListWork::inter_size(i, extra_y, threads)
+                    });
+                }
             }
 
             // Compound blocks with a warped reference, luma and chroma: a thread per column of a 4x4.
@@ -871,13 +966,23 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             // The chroma of compound blocks with a mask from the difference of the references: it reads
             // the luma prediction of the block.
-            pass.lists(
-                shader_of(CompoundDiffUv),
-                lists_of(CompoundDiffUv),
-                INTER_BLOCK_WIDTH_LUT.len(),
-                AV1_PERF_INTER_COMP_DIFF_UV,
-                |i| ListWork::inter_size(i, u32::from(!scaled), wi_per_block),
-            );
+            if !scaled {
+                pass.lists_merged(
+                    shader_of(CompoundDiffUv),
+                    lists_of(CompoundDiffUv),
+                    INTER_BLOCK_WIDTH_LUT.len(),
+                    AV1_PERF_INTER_COMP_DIFF_UV,
+                    |i| ListWork::inter_size(i, 1, wi_per_block),
+                );
+            } else {
+                pass.lists(
+                    shader_of(CompoundDiffUv),
+                    lists_of(CompoundDiffUv),
+                    INTER_BLOCK_WIDTH_LUT.len(),
+                    AV1_PERF_INTER_COMP_DIFF_UV,
+                    |i| ListWork::inter_size(i, 0, wi_per_block),
+                );
+            }
 
             if enable_gm_warp {
                 warp_compound(&mut pass, CompoundDiffUvGlobalWarp, AV1_PERF_INTER_COMP_WARP_DIFF_UV);
@@ -885,18 +990,30 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
 
             // Overlapped prediction from the blocks above, then, behind a barrier, from the blocks to the
             // left. The place of a list is its size: (w << 2) | h above, (h << 2) | w to the left.
-            pass.lists(shader_of(ObmcAbove), lists_of(ObmcAbove), SIZES, AV1_PERF_INTER_OBMC_ABOVE, |i| {
-                ListWork::new((i >> 2) as u32, (i & 3) as u32, 0, wi_per_block)
-            });
+            if !scaled {
+                pass.lists_merged(shader_of(ObmcAbove), lists_of(ObmcAbove), SIZES, AV1_PERF_INTER_OBMC_ABOVE, |i| {
+                    ListWork::new((i >> 2) as u32, (i & 3) as u32, 0, wi_per_block)
+                });
+            } else {
+                pass.lists(shader_of(ObmcAbove), lists_of(ObmcAbove), SIZES, AV1_PERF_INTER_OBMC_ABOVE, |i| {
+                    ListWork::new((i >> 2) as u32, (i & 3) as u32, 0, wi_per_block)
+                });
+            }
 
             // sync 1
             commands.write_barrier(frame_buffers);
             pass.detail.sync(AV1_PERF_INTER_SYNC1);
 
             // pass 2: Obmc-left
-            pass.lists(shader_of(ObmcLeft), lists_of(ObmcLeft), SIZES, AV1_PERF_INTER_OBMC_LEFT, |i| {
-                ListWork::new((i & 3) as u32, (i >> 2) as u32, 0, wi_per_block)
-            });
+            if !scaled {
+                pass.lists_merged(shader_of(ObmcLeft), lists_of(ObmcLeft), SIZES, AV1_PERF_INTER_OBMC_LEFT, |i| {
+                    ListWork::new((i & 3) as u32, (i >> 2) as u32, 0, wi_per_block)
+                });
+            } else {
+                pass.lists(shader_of(ObmcLeft), lists_of(ObmcLeft), SIZES, AV1_PERF_INTER_OBMC_LEFT, |i| {
+                    ListWork::new((i & 3) as u32, (i >> 2) as u32, 0, wi_per_block)
+                });
+            }
 
             // sync 2: the timestamp of the stage is the one behind it.
             commands.write_barrier(frame_buffers);

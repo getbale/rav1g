@@ -32,11 +32,12 @@ int warp_vert_col(int s0, int s1, int s2, int s3, int s4, int s5, int s6, int s7
 [numthreads(64, 1, 1)] void main(uint3 thread : SV_DispatchThreadID) {
   if (thread.x >= cb_wi_count) return;
 
-  const int w_log = cb_width_log2;
-  const int h_log = cb_height_log2;
-  const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
+  const uint4 pass_info = inter_resolve_pass(thread.x);
+  const int w_log = (int)pass_info.z;
+  const int h_log = (int)pass_info.w;
+  const int subblock = (int)pass_info.x & ((1 << (w_log + h_log)) - 1);
 
-  const int offset = (cb_pass_offset + (thread.x >> (w_log + h_log))) * WarpBlockSize;
+  const int offset = ((int)pass_info.y + ((int)pass_info.x >> (w_log + h_log))) * WarpBlockSize;
   const uint4 info0 = warp_blocks.Load4(offset);
   const int4 info1 = warp_blocks.Load4(offset + 16);
   const int4 info2 = warp_blocks.Load4(offset + 32);

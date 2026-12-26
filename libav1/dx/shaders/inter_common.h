@@ -70,6 +70,8 @@ cbuffer PSSLInterData : register(b0) {
   int4 cb_scale[8];
   int4 cb_obmc_mask[1 + 1 + 2 + 4 + 8];
   GlobalMotionWarp cb_gm_warp[RefCount];
+  // Merged per-size bucket descriptors: (end_wi, start_wi, pass_offset, w_log | (h_log << 8)).
+  uint4 cb_pass_table[160];
 };
 
 cbuffer PSSLInterSRT : register(b1) {
@@ -78,6 +80,28 @@ cbuffer PSSLInterSRT : register(b1) {
   uint cb_width_log2;
   uint cb_height_log2;
 };
+
+// Resolves a dispatch thread index into uint4(local_tid, pass_offset, w_log, h_log).
+// Single-bucket dispatches set cb_height_log2 < 16 and use PSSLInterSRT directly.
+// Merged multi-size dispatches set cb_height_log2 >= 16, cb_pass_offset = table start,
+// cb_width_log2 = bucket count (<= 32), and binary-search cb_pass_table in 5 steps.
+uint4 inter_resolve_pass(uint tid) {
+  if (cb_height_log2 < 16u) {
+    return uint4(tid, cb_pass_offset, cb_width_log2, cb_height_log2);
+  }
+  uint lo = 0u;
+  uint hi = cb_width_log2 - 1u;
+  [unroll] for (int step = 0; step < 5; ++step) {
+    const uint mid = (lo + hi) >> 1;
+    if (tid >= cb_pass_table[cb_pass_offset + mid].x) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  const uint4 entry = cb_pass_table[cb_pass_offset + lo];
+  return uint4(tid - entry.y, entry.z, entry.w & 0xffu, entry.w >> 8);
+}
 
 // Four of the eight taps of a filter at one phase: -128 to 128.
 int4 filter_taps(int filter, int half) { return i24(cb_kernels[filter][half]); }

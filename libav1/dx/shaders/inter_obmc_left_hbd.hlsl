@@ -37,11 +37,12 @@ void store_hblend(RWByteAddressBuffer buf, uint addr, int4 v, int4 mask) {
                                  : SV_DispatchThreadID) {
   if (thread.x >= cb_wi_count) return;
 
-  const int w_log = cb_width_log2;
-  const int h_log = cb_height_log2;
-  const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
+  const uint4 pass_info = inter_resolve_pass(thread.x);
+  const int w_log = (int)pass_info.z;
+  const int h_log = (int)pass_info.w;
+  const int subblock = (int)pass_info.x & ((1 << (w_log + h_log)) - 1);
 
-  uint4 block = pred_blocks.Load4((cb_pass_offset + (thread.x >> (w_log + h_log))) * 16);
+  uint4 block = pred_blocks.Load4(((int)pass_info.y + ((int)pass_info.x >> (w_log + h_log))) * 16);
 
   int x = SubblockW * ((block.x & 0xffff) + (subblock & ((1 << w_log) - 1)));
   int y = SubblockH * ((block.x >> 16) + (subblock >> w_log));

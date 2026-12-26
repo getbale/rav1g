@@ -48,10 +48,11 @@ bool predict(uint3 thread, out int x, out int y, out int2 m0) {
   m0 = int2(0, 0);
   if (thread.x >= cb_wi_count) return false;
 
-  const int w_log = cb_width_log2;
-  const int h_log = cb_height_log2;
-  const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log));
+  const uint4 pass_info = inter_resolve_pass(thread.x);
+  const int w_log = (int)pass_info.z;
+  const int h_log = (int)pass_info.w;
+  const int subblock = (int)pass_info.x & ((1 << (w_log + h_log)) - 1);
+  const int block_index = (int)pass_info.y + ((int)pass_info.x >> (w_log + h_log));
   const uint4 block = pred_blocks.Load4(block_index << 4);
   x = 4 * ((block.x & 0xffff) + (subblock & ((1 << w_log) - 1)));
   y = 4 * (block.x >> 16) + 2 * (subblock >> w_log);

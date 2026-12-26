@@ -39,7 +39,7 @@ inter_2x2chroma	64	64	45	26	512	0	10	vgprs	2
 inter_compound_v2	64	64	80	24	0	0	6	vgprs	18
 inter_compound_diff_chroma	64	64	80	24	0	0	6	vgprs	16
 inter_compound_diff_luma	64	64	79	28	512	0	6	vgprs	16
-inter_compound_masked	64	64	90	30	0	0	5	vgprs	16
+inter_compound_masked	64	64	92	28	0	0	5	vgprs	8
 inter_main_v2	64	64	77	24	0	0	6	vgprs	2
 inter_obmc_above	64	64	100	20	0	0	4	vgprs	33
 inter_obmc_left	64	64	100	20	0	0	4	vgprs	33
@@ -53,7 +53,7 @@ inter_2x2chroma_hbd	64	64	45	22	0	0	10	vgprs	2
 inter_compound_diff_chroma_hbd	64	64	78	24	0	0	6	vgprs	16
 inter_compound_diff_luma_hbd	64	64	80	28	512	0	6	vgprs	16
 inter_compound_v2_hbd	64	64	78	24	0	0	6	vgprs	18
-inter_compound_masked_hbd	64	64	80	30	0	0	6	vgprs	16
+inter_compound_masked_hbd	64	64	82	28	0	0	5	vgprs	8
 inter_main_v2_hbd	64	64	105	24	0	0	4	vgprs	2
 inter_obmc_above_hbd	64	64	134	20	0	0	3	vgprs	33
 inter_obmc_left_hbd	64	64	134	20	0	0	3	vgprs	33

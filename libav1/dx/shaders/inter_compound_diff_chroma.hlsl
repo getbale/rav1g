@@ -25,10 +25,11 @@ int4 blend4(int4 src0, int4 src1, int4 m) {
 [numthreads(64, 1, 1)] void main(uint3 thread : SV_DispatchThreadID) {
   if (thread.x >= cb_wi_count) return;
 
-  const int w_log = cb_width_log2;
-  const int h_log = cb_height_log2;
-  const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log));
+  const uint4 pass_info = inter_resolve_pass(thread.x);
+  const int w_log = (int)pass_info.z;
+  const int h_log = (int)pass_info.w;
+  const int subblock = (int)pass_info.x & ((1 << (w_log + h_log)) - 1);
+  const int block_index = (int)pass_info.y + ((int)pass_info.x >> (w_log + h_log));
   const uint4 block = pred_blocks.Load4(block_index << 4);
   const int x = 4 * ((block.x & 0xffff) + (subblock & ((1 << w_log) - 1)));
   const int y = 4 * (block.x >> 16) + 2 * (subblock >> w_log);
