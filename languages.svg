@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="42" viewBox="0 0 800 42" role="img" aria-label="rav1g.dll is built from: Rust 75.5%, HLSL 21.4%, Assembly 3.1%">
+<title>rav1g.dll is built from: Rust 75.5%, HLSL 21.4%, Assembly 3.1% (bytes of source, commit 88dd9cc, 2026-12-26)</title>
+<clipPath id="bar"><rect width="800" height="10" rx="5"/></clipPath>
+<g clip-path="url(#bar)">
+<rect x="0.0" width="604.1" height="10" fill="#dea584"/>
+<rect x="604.1" width="171.1" height="10" fill="#aace60"/>
+<rect x="775.2" width="24.8" height="10" fill="#6E4C13"/>
+</g>
+<rect x="603.6" width="1" height="10" fill="#6e7781" opacity="0.6"/>
+<rect x="774.7" width="1" height="10" fill="#6e7781" opacity="0.6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13" fill="#6e7781">
+<circle cx="5.0" cy="30" r="4.5" fill="#dea584" stroke="#6e7781" stroke-opacity="0.6"/>
+<text x="16.0" y="34.5"><tspan font-weight="600">Rust</tspan> 75.5%</text>
+<circle cx="115.0" cy="30" r="4.5" fill="#aace60" stroke="#6e7781" stroke-opacity="0.6"/>
+<text x="126.0" y="34.5"><tspan font-weight="600">HLSL</tspan> 21.4%</text>
+<circle cx="225.0" cy="30" r="4.5" fill="#6E4C13" stroke="#6e7781" stroke-opacity="0.6"/>
+<text x="236.0" y="34.5"><tspan font-weight="600">Assembly</tspan> 3.1%</text>
+</g>
+</svg>
