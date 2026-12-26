@@ -292,7 +292,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
   const int mi_addr = cb_mi_offset + record;
   MB_MODE_INFO mi = buffer_mi[mi_addr];
 
-  int bsize = mi.block_type & 255;
+  int bsize = (int)min(mi.block_type & 255u, 21u);
   const int bw_log = mi_size_wide_log2[bsize];
   const int bh_log = mi_size_high_log2[bsize];
   const int bw = 1 << bw_log;
@@ -594,7 +594,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
       int count = 0;
       for (int col = 0; col < x_mis && count < min(bw_log, 4);) {
         int mi_addr_above = get_mi_index(mi_grid, mi_col + col + (mi_row - 1) * cb_mi_stride, cb_mi_addr_base);
-        int w = mi_size_wide_log2[buffer_mi[mi_addr_above].block_type & 255];
+        int w = mi_size_wide_log2[min(buffer_mi[mi_addr_above].block_type & 255u, 21u)];
         if (w == 0) {
           w = 1;
           mi_addr_above = get_mi_index(mi_grid, mi_col + col + 1 + (mi_row - 1) * cb_mi_stride, cb_mi_addr_base);
@@ -649,7 +649,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
       int count = 0;
       for (int row = 0; row < y_mis && count < min(bh_log, 4);) {
         int mi_addr_left = get_mi_index(mi_grid, mi_col - 1 + (mi_row + row) * cb_mi_stride, cb_mi_addr_base);
-        int h = mi_size_high_log2[buffer_mi[mi_addr_left].block_type & 255];
+        int h = mi_size_high_log2[min(buffer_mi[mi_addr_left].block_type & 255u, 21u)];
         if (h == 0) {
           h = 1;
           // left += xd->mi_stride;
@@ -713,7 +713,7 @@ void generate_blocks(uint record, uint lane, uint group, inout uint event) {
     const int interintra_mode = (mi.modes >> 16) & 255;
 
     uint tx_info = mi.tx_info;
-    uint tx_size = tx_info & 255;
+    uint tx_size = min(tx_info & 255u, 18u);
 
     int txw = tx_size_wide_log2[tx_size];
     int txh = tx_size_high_log2[tx_size];

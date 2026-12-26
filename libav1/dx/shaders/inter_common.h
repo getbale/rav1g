@@ -410,7 +410,7 @@ int2 filter_line2_hbd(RWByteAddressBuffer ref, int offset, int4 fkernel0, int4 f
 // is empty). A table lookup and an AND are the same everywhere.
 static const uint low_bits_mask[16] = {0x0000, 0x0001, 0x0003, 0x0007, 0x000f, 0x001f, 0x003f, 0x007f,
                                        0x00ff, 0x01ff, 0x03ff, 0x07ff, 0x0fff, 0x1fff, 0x3fff, 0x7fff};
-uint low_bits(uint value, uint count) { return value & low_bits_mask[count]; }
+uint low_bits(uint value, uint count) { return value & low_bits_mask[count & 15u]; }
 
 // The position val (1/16 sample) times the scale sf (1/16384), plus the offset of the scale, rounded to 1/1024
 // sample away from zero: scaled_x() and scaled_y() of av1/common/scale.c, which need 64 bits for the product.

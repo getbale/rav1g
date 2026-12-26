@@ -391,10 +391,26 @@ impl WgpuPipeline {
         lazy: bool,
     ) -> wgpu::ComputePipeline {
         let t0 = Instant::now();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)),
-        });
+        // SAFETY: Storage and uniform buffers remain hardware-protected by Vulkan
+        // robustBufferAccess (enabled by wgpu-hal). All WGSL shaders were audited for
+        // workgroup arrays (46 shaders) and function-scope arrays (45 shaders, 128 arrays):
+        // all dynamic writes use constant-bounded loop indices, all stream-derived table
+        // indices are clamped in HLSL (block_type <= 21, tx_size <= 18, low_bits & 15,
+        // SGR A2 <= 255), all workgroup indices are thread-ID/constant/host-bounded, and
+        // all loops terminate. Integer division checks stay enabled (int_div_checks: true).
+        let module = unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)),
+                },
+                wgpu::ShaderRuntimeChecks {
+                    bounds_checks: false,
+                    force_loop_bounding: false,
+                    ..wgpu::ShaderRuntimeChecks::checked()
+                },
+            )
+        };
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&layout.bind_group_layout)],

@@ -112,7 +112,8 @@ int get_tx_step(int plane, int col, int row, int bw_log, int bh_log, bool split_
   }
   const int tx_size_wide[] = {1, 2, 4, 8, 16, 1, 2, 2, 4, 4, 8, 8, 16, 1, 4, 2, 8, 4, 16};
   const int tx_size_high[] = {1, 2, 4, 8, 16, 2, 1, 4, 2, 8, 4, 16, 8, 4, 1, 8, 2, 16, 4};
-  return LfHorizontal ? tx_size_high[tx_size & 255] : tx_size_wide[tx_size & 255];
+  const uint tx = min(tx_size & 255u, 18u);
+  return LfHorizontal ? tx_size_high[tx] : tx_size_wide[tx];
 }
 
 struct EdgeMi {
@@ -128,7 +129,7 @@ EdgeMi read_edge_mi(uint address, int plane, int col, int row) {
   const uint mi_index = (address - cb_mi_addr_base) / ModeInfoSize;
   const uint tx_info = mi_pool[mi_index].tx_info;
   const uint block_type = mi_pool[mi_index].block_type;
-  const int bsize = block_type & 255;
+  const int bsize = (int)min(block_type & 255u, 21u);
   const int bw_log = mi_size_wide_log2[bsize];
   const int bh_log = mi_size_high_log2[bsize];
   const int ref0 = ((int)block_type << 8) >> 24;
