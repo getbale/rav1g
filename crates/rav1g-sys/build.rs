@@ -343,6 +343,10 @@ fn main() {
                 "inter_compound_diff_luma_hbd_4x4",
                 "inter_compound_diff_chroma_4x4",
                 "inter_compound_diff_chroma_hbd_4x4",
+                "inter_compound_masked_4x4",
+                "inter_compound_masked_hbd_4x4",
+                "inter_main_v2_rolled",
+                "inter_main_v2_hbd_rolled",
             ] {
                 if spv.join(format!("{extra}.spv")).is_file() {
                     spv_names.push(extra.to_owned());

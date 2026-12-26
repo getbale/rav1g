@@ -233,6 +233,10 @@ fn bytecode_of(name: &str, set: Set) -> Option<&'static [u8]> {
                 "inter_compound_diff_luma_hbd" => Some("inter_compound_diff_luma_hbd_4x4"),
                 "inter_compound_diff_chroma" => Some("inter_compound_diff_chroma_4x4"),
                 "inter_compound_diff_chroma_hbd" => Some("inter_compound_diff_chroma_hbd_4x4"),
+                "inter_compound_masked" => Some("inter_compound_masked_4x4"),
+                "inter_compound_masked_hbd" => Some("inter_compound_masked_hbd_4x4"),
+                "inter_main_v2" => Some("inter_main_v2_rolled"),
+                "inter_main_v2_hbd" => Some("inter_main_v2_hbd_rolled"),
                 _ => None,
             };
             if let Some(alt_name) = alt

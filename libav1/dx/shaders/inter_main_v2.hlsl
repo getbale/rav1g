@@ -12,6 +12,9 @@
  */
 
 #define InterRows 4
+#ifdef RAV1G_INTER_MAIN_ROLLED
+#define INTER_ROLL_VERTICAL
+#endif
 #include "inter_unscaled.h"
 
 // Same size lists and 4x4 output per lane as inter_main.

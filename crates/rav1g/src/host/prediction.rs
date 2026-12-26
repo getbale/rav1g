@@ -949,12 +949,8 @@ pub(super) unsafe fn prediction_run_all(dec: *mut Av1Core, cm: *mut AV1_COMMON) 
                 let threads = if t == Warp { 1 } else { wi_per_block };
                 let offsets = if t == Warp { block_map_wrp } else { lists_of(t) };
                 // Unscaled compound shaders write 4x2 samples, except the 4x4 rolled raw-SPIR-V
-                // average/distance/diff variants on Vulkan passthrough.
-                let extra_y = if comp_4x4 {
-                    u32::from(!scaled && t == CompoundMasked)
-                } else {
-                    u32::from(!scaled && t > CasualInter)
-                };
+                // variants on Vulkan passthrough.
+                let extra_y = if comp_4x4 { 0 } else { u32::from(!scaled && t > CasualInter) };
                 if !scaled || t == Warp {
                     pass.lists_merged(
                         shader_of(t),

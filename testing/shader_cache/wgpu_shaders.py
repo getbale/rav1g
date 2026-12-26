@@ -41,9 +41,11 @@ DXC_SPIRV_ARGS = [
 # read slot and a write slot in one dispatch without conflicting STORAGE_READ_ONLY/READ_WRITE usage.
 # Also prepend WebGPU `enable subgroups;` + `diagnostic(off, subgroup_uniformity);` when subgroup
 # builtins are used so Chrome/Dawn accepts shaders that explicitly vote on active lanes.
-def fix_read_bindings(wgsl: str) -> str:
+def fix_read_bindings(name: str, wgsl: str) -> str:
     if 'subgroup' in wgsl and 'diagnostic(off, subgroup_uniformity);' not in wgsl:
         wgsl = 'diagnostic(off, subgroup_uniformity);\n' + wgsl
+    if name in ('inter_warp', 'inter_warp_hbd') and not wgsl.startswith('// rav1g: bounds_checks\n'):
+        wgsl = '// rav1g: bounds_checks\n' + wgsl
     return wgsl
 
 
@@ -93,7 +95,7 @@ def main() -> int:
                 continue
 
             text = open(wgsl, 'r', encoding='utf-8').read()
-            fixed = fix_read_bindings(text)
+            fixed = fix_read_bindings(name, text)
             if fixed != text:
                 with open(wgsl, 'w', encoding='utf-8') as f:
                     f.write(fixed)
@@ -109,26 +111,29 @@ def main() -> int:
             print(f'  {name} ({stage}): {" | ".join(lines)}', file=sys.stderr)
         return 1
 
-    # Optional raw DXC SPIR-V 4x4 compound shaders for native Vulkan adapters exposing
+    # Optional raw DXC SPIR-V rolled inter shaders for native Vulkan adapters exposing
     # wgpu::Features::PASSTHROUGH_SHADERS (avoids naga's SPIR-V->WGSL->SPIR-V spill bloat).
     spv_dir = os.path.join(args.out, 'dx', 'shaders', 'spv')
     os.makedirs(spv_dir, exist_ok=True)
-    spv_names = [
-        'inter_compound_v2',
-        'inter_compound_v2_hbd',
-        'inter_compound_diff_luma',
-        'inter_compound_diff_luma_hbd',
-        'inter_compound_diff_chroma',
-        'inter_compound_diff_chroma_hbd',
+    spv_jobs = [
+        ('inter_compound_v2_4x4', 'inter_compound_v2.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_compound_v2_hbd_4x4', 'inter_compound_v2_hbd.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_compound_diff_luma_4x4', 'inter_compound_diff_luma.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_compound_diff_luma_hbd_4x4', 'inter_compound_diff_luma_hbd.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_compound_diff_chroma_4x4', 'inter_compound_diff_chroma.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_compound_diff_chroma_hbd_4x4', 'inter_compound_diff_chroma_hbd.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_compound_masked_4x4', 'inter_compound_masked.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_compound_masked_hbd_4x4', 'inter_compound_masked_hbd.hlsl', '-DRAV1G_COMPOUND_4X4'),
+        ('inter_main_v2_rolled', 'inter_main_v2.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
+        ('inter_main_v2_hbd_rolled', 'inter_main_v2_hbd.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
     ]
-    spv_args = [*DXC_SPIRV_ARGS, '-DRAV1G_COMPOUND_4X4']
-    for name in spv_names:
-        src = os.path.join(SHADERS, name + '.hlsl')
-        dst = os.path.join(spv_dir, name + '_4x4.spv')
-        r = subprocess.run([args.dxc, *spv_args, '-Fo', dst, src], capture_output=True, text=True)
+    for out_name, src_file, define in spv_jobs:
+        src = os.path.join(SHADERS, src_file)
+        dst = os.path.join(spv_dir, out_name + '.spv')
+        r = subprocess.run([args.dxc, *DXC_SPIRV_ARGS, define, '-Fo', dst, src], capture_output=True, text=True)
         if r.returncode != 0:
             lines = (r.stderr or r.stdout).strip().splitlines()[:2]
-            print(f'  {name}_4x4 (dxc-spv): {" | ".join(lines)}', file=sys.stderr)
+            print(f'  {out_name} (dxc-spv): {" | ".join(lines)}', file=sys.stderr)
             return 1
 
     dxc_ver = subprocess.run([args.dxc, '--version'], capture_output=True, text=True).stdout.strip().splitlines()[0]
@@ -136,7 +141,7 @@ def main() -> int:
     with open(os.path.join(args.out, 'shader_set.txt'), 'w', encoding='utf-8') as f:
         f.write(f'WGSL ({dxc_ver}; naga {naga_ver})\n')
 
-    print(f'wgpu_shaders: {len(jobs)}/{len(jobs)} WGSL + {len(spv_names)} raw SPIR-V shaders compiled to {args.out}')
+    print(f'wgpu_shaders: {len(jobs)}/{len(jobs)} WGSL + {len(spv_jobs)} raw SPIR-V shaders compiled to {args.out}')
     return 0
 
 
