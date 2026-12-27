@@ -401,7 +401,13 @@ impl Scheduler {
     /// Compiles a state this thread has taken (it is `Compiling`), and logs the requests it completes.
     fn run(&self, slot: usize) {
         let start = Instant::now();
-        let result = (self.compile)(slot);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.compile)(slot))) {
+            Ok(result) => result,
+            Err(_) => {
+                log(true, &format!("MEMORY FAILED compute pipeline state {slot} panicked during compilation"));
+                Err(-2147467259i32) // E_FAIL (0x80004005)
+            }
+        };
         let micros = start.elapsed().as_micros() as u64;
         let mut reports = Vec::new();
         {
@@ -799,5 +805,24 @@ mod tests {
         closer.join().unwrap();
         let compiled: usize = f.compiled.iter().map(|count| count.load(Ordering::SeqCst)).sum();
         assert_eq!(compiled, 1, "only the state that was being compiled is finished");
+    }
+
+    #[test]
+    fn a_panicking_compile_fails_the_slot_instead_of_hanging() {
+        let compile = Box::new(|slot: usize| -> Result<(), i32> {
+            if slot == 1 {
+                panic!("simulated shader validation failure");
+            }
+            Ok(())
+        });
+        let scheduler = Scheduler::new(3, 2, compile, Box::new(|_| {}));
+        scheduler.queue(&[0, 1, 2], Priority::Batch, Some("batch"));
+        let waiter = {
+            let scheduler = scheduler.clone();
+            std::thread::spawn(move || scheduler.wait(&[0, 1, 2], None))
+        };
+        let code = waiter.join().expect("waiter should not panic");
+        assert_ne!(code, 0, "panicking compile must report a non-zero failure code");
+        scheduler.close();
     }
 }

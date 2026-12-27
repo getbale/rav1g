@@ -423,86 +423,95 @@ impl WgpuPipeline {
         cache: Option<&wgpu::PipelineCache>,
         src: &[u8],
         lazy: bool,
-    ) -> wgpu::ComputePipeline {
+    ) -> Result<wgpu::ComputePipeline, Error> {
         let t0 = Instant::now();
         let is_spirv = src.len() >= 4 && src[..4] == [0x03, 0x02, 0x23, 0x07];
-        let module = if is_spirv {
-            let mut words: Vec<u32> = src
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            remap_spirv_bindings(&mut words, layout.desc.read_buffers, layout.desc.write_buffers);
-            // SAFETY: Raw DXC SPIR-V is used only for the 14 audited rolled inter shaders
-            // (which have no variable integer division, no dynamic local arrays, and
-            // thread-ID-only workgroup indexing) on Vulkan adapters with PASSTHROUGH_SHADERS
-            // and hardware robustBufferAccess.
-            unsafe {
-                device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-                    label: None,
-                    spirv: Some(Cow::Owned(words)),
-                    entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
-                        name: Cow::Borrowed("main"),
-                        workgroup_size: (0, 0, 0),
-                    }]),
-                    dxil: None,
-                    metallib: None,
-                    msl: None,
-                    hlsl: None,
-                    glsl: None,
-                    wgsl: None,
-                })
-            }
-        } else {
-            let wgsl = std::str::from_utf8(src).expect("WGSL shader source must be valid UTF-8");
-            // SAFETY: Storage and uniform buffers remain hardware-protected by Vulkan
-            // robustBufferAccess (enabled by wgpu-hal). All WGSL shaders were audited for
-            // workgroup arrays (46 shaders) and function-scope arrays (45 shaders, 128 arrays):
-            // all dynamic writes use constant-bounded loop indices, all stream-derived table
-            // indices are clamped in HLSL (block_type <= 21, tx_size <= 18, low_bits & 15,
-            // SGR A2 <= 255), all workgroup indices are thread-ID/constant/host-bounded, and
-            // all loops terminate. Integer division checks stay enabled (int_div_checks: true).
-            unsafe {
-                device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
+        // wgpu's default uncaptured error handler panics on the calling thread when a shader
+        // or pipeline fails validation. Catch it per-thread (avoiding shared device error-scope
+        // races across parallel rav1g-pipelines workers) and turn it into a clean Error.
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let module = if is_spirv {
+                let mut words: Vec<u32> = src
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                remap_spirv_bindings(&mut words, layout.desc.read_buffers, layout.desc.write_buffers);
+                // SAFETY: Raw DXC SPIR-V is used only for the 14 audited rolled inter shaders
+                // (which have no variable integer division, no dynamic local arrays, and
+                // thread-ID-only workgroup indexing) on Vulkan adapters with PASSTHROUGH_SHADERS
+                // and hardware robustBufferAccess.
+                unsafe {
+                    device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                         label: None,
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
-                    },
-                    wgpu::ShaderRuntimeChecks {
-                        bounds_checks: false,
-                        force_loop_bounding: false,
-                        ..wgpu::ShaderRuntimeChecks::checked()
-                    },
-                )
-            }
+                        spirv: Some(Cow::Owned(words)),
+                        entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
+                            name: Cow::Borrowed("main"),
+                            workgroup_size: (0, 0, 0),
+                        }]),
+                        dxil: None,
+                        metallib: None,
+                        msl: None,
+                        hlsl: None,
+                        glsl: None,
+                        wgsl: None,
+                    })
+                }
+            } else {
+                let wgsl = std::str::from_utf8(src).expect("WGSL shader source must be valid UTF-8");
+                // SAFETY: Storage and uniform buffers remain hardware-protected by Vulkan
+                // robustBufferAccess (enabled by wgpu-hal). All WGSL shaders were audited for
+                // workgroup arrays (46 shaders) and function-scope arrays (45 shaders, 128 arrays):
+                // all dynamic writes use constant-bounded loop indices, all stream-derived table
+                // indices are clamped in HLSL (block_type <= 21, tx_size <= 18, low_bits & 15,
+                // SGR A2 <= 255), all workgroup indices are thread-ID/constant/host-bounded, and
+                // all loops terminate. Integer division checks stay enabled (int_div_checks: true).
+                unsafe {
+                    device.create_shader_module_trusted(
+                        wgpu::ShaderModuleDescriptor {
+                            label: None,
+                            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+                        },
+                        wgpu::ShaderRuntimeChecks {
+                            bounds_checks: false,
+                            force_loop_bounding: false,
+                            ..wgpu::ShaderRuntimeChecks::checked()
+                        },
+                    )
+                }
+            };
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout.bind_group_layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache,
+            })
+        }));
+        let pipeline = match built {
+            Ok(pipeline) => pipeline,
+            Err(_) => return Err(Error { step: "create_pipeline", code: -2147467259i32 }),
         };
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout.bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: false,
-                ..Default::default()
-            },
-            cache,
-        });
         STAT_PIPELINES_CREATED.fetch_add(1, Ordering::Relaxed);
         if lazy {
             STAT_PIPELINE_COMPILE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        pipeline
+        Ok(pipeline)
     }
 
     fn get_or_compile(&self) -> Option<&wgpu::ComputePipeline> {
         self.compiled
             .get_or_init(|| {
                 let src = self.source.as_deref()?;
-                Some(Self::compile_now(&self.device, &self.layout, self.pipeline_cache.as_ref(), src, true))
+                Self::compile_now(&self.device, &self.layout, self.pipeline_cache.as_ref(), src, true).ok()
             })
             .as_ref()
     }
@@ -1686,7 +1695,8 @@ impl<'a> Device<'a> {
         }
         let compiled = OnceLock::new();
         if !LAZY_PIPELINES.load(Ordering::Relaxed) {
-            let p = WgpuPipeline::compile_now(&self.inner.device, layout, self.inner.pipeline_cache.as_ref(), bytecode, false);
+            let p =
+                WgpuPipeline::compile_now(&self.inner.device, layout, self.inner.pipeline_cache.as_ref(), bytecode, false)?;
             let _ = compiled.set(Some(p));
             return Ok(NativePipeline::from_arc(Arc::new(WgpuPipeline {
                 device: self.inner.device.clone(),
