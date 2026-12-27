@@ -1117,9 +1117,14 @@ pub(crate) unsafe fn upload_luts(dec: *mut Av1Core) -> i32 {
     };
 
     let mut fill_warp = |bytes: &mut [u8]| {
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
         for (dst, &tap) in bytes.iter_mut().zip(WARPED_FILTER.iter().flatten()) {
             debug_assert!((-128..=127).contains(&tap));
             *dst = tap as i8 as u8;
+        }
+        #[cfg(not(all(feature = "wgpu", not(feature = "d3d12"))))]
+        for (chunk, &tap) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(WARPED_FILTER.iter().flatten()) {
+            *chunk = i32::from(tap).to_ne_bytes();
         }
     };
     let wedge_offsets = &mut dec.wedge_offsets;

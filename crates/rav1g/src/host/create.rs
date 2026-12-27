@@ -493,10 +493,15 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
         (super::libaom::WEDGE_MASK_BUF_BYTES, size_of_val(&super::libaom::WARPED_FILTER));
     request!(assign, dec.inter_mask_lut, mem.buffer(wedge_mask_bytes * 2, DeviceOnlyConst, c"inter_mask_lut", -1));
     request!(assign, dec.idct_scans, mem.buffer(super::transform::SCAN_BYTES, DeviceOnlyConst, c"idct_scans", -1));
+    let warped_filter_buf_bytes = if cfg!(all(feature = "wgpu", not(feature = "d3d12"))) {
+        warped_filter_bytes / 2
+    } else {
+        warped_filter_bytes * 2
+    };
     request!(
         assign,
         dec.inter_warp_filter,
-        mem.buffer(warped_filter_bytes / 2, DeviceOnlyConst, c"inter_warp_filter", -1)
+        mem.buffer(warped_filter_buf_bytes, DeviceOnlyConst, c"inter_warp_filter", -1)
     );
 
     // Frame buffer size.

@@ -45,7 +45,11 @@
 #define WarpFiltRoundBits (WarpPrecBits - WarpReduceBits)
 #define WarpFiltRoundAdd (1 << (WarpFiltRoundBits - 1))
 #define WarpFiltOffset 64
+#ifdef RAV1G_WGSL
 #define WarpFilterSize 8
+#else
+#define WarpFilterSize 32
+#endif
 #define WarpBlockSize 48
 
 ByteAddressBuffer pred_blocks : register(t0);
@@ -426,9 +430,24 @@ int scale_value(int val, int sf) {
   return neg ? hi - ((128 - lo) >> 8) : hi + ((lo + 128) >> 8);
 }
 
+#ifdef RAV1G_WGSL
 int4 unpack_warp_taps4(uint w) {
   return int4(int(w << 24) >> 24, int(w << 16) >> 24, int(w << 8) >> 24, int(w) >> 24);
 }
+#define LOAD_WARP_TAPS(buf, idx, f0, f1)                                                                     \
+  do {                                                                                                       \
+    const uint2 _wf = (buf).Load2(WarpFilterSize * (idx));                                                   \
+    (f0) = i24(unpack_warp_taps4(_wf.x));                                                                    \
+    (f1) = i24(unpack_warp_taps4(_wf.y));                                                                    \
+  } while (0)
+#else
+#define LOAD_WARP_TAPS(buf, idx, f0, f1)                                                                     \
+  do {                                                                                                       \
+    const int _fo = WarpFilterSize * (idx);                                                                  \
+    (f0) = i24((int4)(buf).Load4(_fo));                                                                      \
+    (f1) = i24((int4)(buf).Load4(_fo + 16));                                                                 \
+  } while (0)
+#endif
 
 int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer filter, int sx, int alpha) {
   uint4 l = ref.Load4(offset & (~3));
@@ -438,9 +457,8 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
   l.z = (l.z >> shift) | ((l.w << (24 - shift)) << 8);
   int4 sum = int4(WarpHorizSumAdd, WarpHorizSumAdd, WarpHorizSumAdd, WarpHorizSumAdd);
 
-  uint2 wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  int4 f0 = i24(unpack_warp_taps4(wf.x));
-  int4 f1 = i24(unpack_warp_taps4(wf.y));
+  int4 f0, f1;
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.x += f0.x * (int)((l.x >> 0) & 0xff);
   sum.x += f0.y * (int)((l.x >> 8) & 0xff);
@@ -452,9 +470,7 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
   sum.x += f1.w * (int)((l.y >> 24) & 0xff);
 
   sx += alpha;
-  wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  f0 = i24(unpack_warp_taps4(wf.x));
-  f1 = i24(unpack_warp_taps4(wf.y));
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.y += f0.x * (int)((l.x >> 8) & 0xff);
   sum.y += f0.y * (int)((l.x >> 16) & 0xff);
@@ -466,9 +482,7 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
   sum.y += f1.w * (int)((l.z >> 0) & 0xff);
 
   sx += alpha;
-  wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  f0 = i24(unpack_warp_taps4(wf.x));
-  f1 = i24(unpack_warp_taps4(wf.y));
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.z += f0.x * (int)((l.x >> 16) & 0xff);
   sum.z += f0.y * (int)((l.x >> 24) & 0xff);
@@ -480,9 +494,7 @@ int4 filter_line_warp(RWByteAddressBuffer ref, int offset, ByteAddressBuffer fil
   sum.z += f1.w * (int)((l.z >> 8) & 0xff);
 
   sx += alpha;
-  wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  f0 = i24(unpack_warp_taps4(wf.x));
-  f1 = i24(unpack_warp_taps4(wf.y));
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.w += f0.x * (int)((l.x >> 24) & 0xff);
   sum.w += f0.y * (int)((l.y >> 0) & 0xff);
@@ -514,9 +526,8 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
 
   int4 sum = int4(WarpHorizSumAdd10, WarpHorizSumAdd10, WarpHorizSumAdd10, WarpHorizSumAdd10);
 
-  uint2 wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  int4 f0 = i24(unpack_warp_taps4(wf.x));
-  int4 f1 = i24(unpack_warp_taps4(wf.y));
+  int4 f0, f1;
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.x += f0.x * (int)((l0.x >> 0) & PixelMax10);
   sum.x += f0.y * (int)((l0.x >> 16) & PixelMax10);
@@ -528,9 +539,7 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
   sum.x += f1.w * (int)((l0.w >> 16) & PixelMax10);
 
   sx += alpha;
-  wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  f0 = i24(unpack_warp_taps4(wf.x));
-  f1 = i24(unpack_warp_taps4(wf.y));
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.y += f0.x * (int)((l0.x >> 16) & PixelMax10);
   sum.y += f0.y * (int)((l0.y >> 0) & PixelMax10);
@@ -542,9 +551,7 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
   sum.y += f1.w * (int)((l4.x >> 0) & PixelMax10);
 
   sx += alpha;
-  wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  f0 = i24(unpack_warp_taps4(wf.x));
-  f1 = i24(unpack_warp_taps4(wf.y));
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.z += f0.x * (int)((l0.y >> 0) & PixelMax10);
   sum.z += f0.y * (int)((l0.y >> 16) & PixelMax10);
@@ -556,9 +563,7 @@ int4 filter_line_warp_hbd(RWByteAddressBuffer ref, int offset, ByteAddressBuffer
   sum.z += f1.w * (int)((l4.x >> 16) & PixelMax10);
 
   sx += alpha;
-  wf = filter.Load2(WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
-  f0 = i24(unpack_warp_taps4(wf.x));
-  f1 = i24(unpack_warp_taps4(wf.y));
+  LOAD_WARP_TAPS(filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
 
   sum.w += f0.x * (int)((l0.y >> 16) & PixelMax10);
   sum.w += f0.y * (int)((l0.z >> 0) & PixelMax10);
