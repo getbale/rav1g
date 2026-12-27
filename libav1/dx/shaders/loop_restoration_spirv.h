@@ -509,6 +509,15 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
   const bool do_restore = rType.x == RESTORE_SGRPROJ;
 #endif
   if (do_copy) {
+#ifdef LR_WIENER_HBD_ONLY
+    const uint tx = id & 7u;
+    const uint ty = id >> 3;
+    if (ty < tile_h) {
+      const int at = (gy + int(ty)) * plane.stride + ((gx + int(tx << 1)) << 1);
+      dst.Store(dst_offset + at, src.Load(plane.offset + at));
+    }
+    return;
+#else
     if ((lx & 3) == 0) {
       for (uint r = 0; r < tile_h; r += WG_HEIGHT) {
         const int py = gy + ly + (int)r;
@@ -534,6 +543,7 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
         }
       }
     }
+#endif
   }
 
   const int stripe_id = uint((gy << subsampling) + 8) / STRIPE_SIZE;
