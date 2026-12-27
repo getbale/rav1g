@@ -330,7 +330,7 @@ fn main() {
             let wgsl = shaders.join("dx").join("shaders").join("wgsl");
             let spv = shaders.join("dx").join("shaders").join("spv");
             let mut wgsl_names = names.clone();
-            for extra in ["cdef_filter_v3_f16"] {
+            for extra in ["cdef_filter_v3_f16", "loop_restoration_wiener_hbd"] {
                 if wgsl.join(format!("{extra}.wgsl")).is_file() {
                     wgsl_names.push(extra.to_owned());
                 }

@@ -111,6 +111,8 @@ pub struct compute_shader_lib {
     pub shader_idct_sort: ComputeShader,
     pub shader_loop_rest: ComputeShader,
     pub shader_loop_rest_wiener: ComputeShader,
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    pub shader_loop_rest_wiener_hbd: ComputeShader,
     pub shader_loop_rest_sp_tex: ComputeShader,
     pub shader_loop_rest_wiener_sp_tex: ComputeShader,
     pub shader_cdef_filter_v3: ComputeShader,

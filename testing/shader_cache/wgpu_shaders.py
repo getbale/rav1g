@@ -74,6 +74,11 @@ def main() -> int:
                 '-fvk-s-shift', '96', '0',
             ],
         ),
+        (
+            'loop_restoration_wiener_hbd',
+            os.path.join(SHADERS, 'loop_restoration_wiener.hlsl'),
+            [*DXC_SPIRV_ARGS, '-DLR_WIENER_HBD_ONLY'],
+        ),
     ]
     jobs = [(os.path.splitext(os.path.basename(src))[0], src, DXC_SPIRV_ARGS) for src in shaders] + extra
     failed = []

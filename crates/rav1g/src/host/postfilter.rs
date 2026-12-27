@@ -764,7 +764,11 @@ unsafe fn looprestoration(
                 // Under wgpu, loop_restoration_wiener handles Wiener + unfiltered (copy) tiles at
                 // 32 regs / 1120 B WLS, and loop_restoration handles SGR tiles only. Mixed planes
                 // dispatch both without a barrier between them (disjoint dst tiles, read-only src).
-                let wiener_shader = &raw const (*lib).shader_loop_rest_wiener;
+                let wiener_shader = if td.is_hbd != 0 {
+                    &raw const (*lib).shader_loop_rest_wiener_hbd
+                } else {
+                    &raw const (*lib).shader_loop_rest_wiener
+                };
                 let sgr_shader = &raw const (*lib).shader_loop_rest;
                 let first = direct_planes.iter().position(|&d| !d).unwrap_or(0);
                 let mut bound = if has_wiener_or_none[first] { wiener_shader } else { sgr_shader };

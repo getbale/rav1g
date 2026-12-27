@@ -59,6 +59,95 @@ void load_wiener_row_src(int gx, int x0, int row_y, int StripeStartY, int Stripe
   }
 }
 
+#ifdef LR_WIENER_HBD_ONLY
+void wiener_filter_direct_hbd(uint id, int gx, int gy, int StripeStartY, int StripeEndY,
+                              int pp_offset, PlaneInfo plane, int dst_offset, int unit_id,
+                              int bit_depth, int sample_max, uint tile_h, bool active) {
+  const int horizontal_bias = 1 << (bit_depth + FILTER_BITS - 1);
+  const int limit = (1 << (bit_depth + 1 + FILTER_BITS - InterRound0)) - 1;
+  const int offset = unit_id * 64;
+  const uint tx = id & 7u;
+  const uint ty = id >> 3;
+  const uint x0 = tx << 1;
+  if (active) {
+    const int4 hfilter = LrWiener.Load4(offset + 0);
+    const bool interior = gx >= 4 && (gx + 20) <= plane.width;
+    int p0, p1, p2, p3, p4, p5, p6, p7;
+    load_wiener_row_src(gx, int(x0), gy + int(ty) - 3, StripeStartY, StripeEndY,
+                        pp_offset, plane, true, interior, p0, p1, p2, p3, p4, p5, p6, p7);
+    const int s00 = (p3 << 7) + horizontal_bias
+                  + hfilter.x * (p0 + p6)
+                  + hfilter.y * (p1 + p5)
+                  + hfilter.z * (p2 + p4)
+                  + hfilter.w * p3;
+    const int s10 = (p4 << 7) + horizontal_bias
+                  + hfilter.x * (p1 + p7)
+                  + hfilter.y * (p2 + p6)
+                  + hfilter.z * (p3 + p5)
+                  + hfilter.w * p4;
+    const uint v00 = uint(clamp(Round2(s00, InterRound0), 0, limit));
+    const uint v10 = uint(clamp(Round2(s10, InterRound0), 0, limit));
+    work[ty * 8u + tx] = v00 | (v10 << 16);
+
+    if (ty + 8u < tile_h + 6u) {
+      int q0, q1, q2, q3, q4, q5, q6, q7;
+      load_wiener_row_src(gx, int(x0), gy + int(ty + 8u) - 3, StripeStartY, StripeEndY,
+                          pp_offset, plane, true, interior, q0, q1, q2, q3, q4, q5, q6, q7);
+      const int s01 = (q3 << 7) + horizontal_bias
+                    + hfilter.x * (q0 + q6)
+                    + hfilter.y * (q1 + q5)
+                    + hfilter.z * (q2 + q4)
+                    + hfilter.w * q3;
+      const int s11 = (q4 << 7) + horizontal_bias
+                    + hfilter.x * (q1 + q7)
+                    + hfilter.y * (q2 + q6)
+                    + hfilter.z * (q3 + q5)
+                    + hfilter.w * q4;
+      const uint v01 = uint(clamp(Round2(s01, InterRound0), 0, limit));
+      const uint v11 = uint(clamp(Round2(s11, InterRound0), 0, limit));
+      work[(ty + 8u) * 8u + tx] = v01 | (v11 << 16);
+    }
+  }
+
+  GroupMemoryBarrierWithGroupSync();
+
+  if (active && ty < tile_h) {
+    const int4 vfilter = LrWiener.Load4(offset + 32);
+    const int vbias = 1 << (bit_depth + InterRound1 - 1);
+    const uint base = ty * 8u + tx;
+    const uint w0 = work[base + 0u];
+    const uint w1 = work[base + 8u];
+    const uint w2 = work[base + 16u];
+    const uint w3 = work[base + 24u];
+    const uint w4 = work[base + 32u];
+    const uint w5 = work[base + 40u];
+    const uint w6 = work[base + 48u];
+
+    const int a0 = int(w0 & 0xffffu), b0 = int(w0 >> 16);
+    const int a1 = int(w1 & 0xffffu), b1 = int(w1 >> 16);
+    const int a2 = int(w2 & 0xffffu), b2 = int(w2 >> 16);
+    const int a3 = int(w3 & 0xffffu), b3 = int(w3 >> 16);
+    const int a4 = int(w4 & 0xffffu), b4 = int(w4 >> 16);
+    const int a5 = int(w5 & 0xffffu), b5 = int(w5 >> 16);
+    const int a6 = int(w6 & 0xffffu), b6 = int(w6 >> 16);
+
+    int sa = (a3 << 7) - vbias
+           + vfilter.x * (a0 + a6)
+           + vfilter.y * (a1 + a5)
+           + vfilter.z * (a2 + a4)
+           + vfilter.w * a3;
+    int sb = (b3 << 7) - vbias
+           + vfilter.x * (b0 + b6)
+           + vfilter.y * (b1 + b5)
+           + vfilter.z * (b2 + b4)
+           + vfilter.w * b3;
+    const uint out0 = uint(clamp(Round2(sa, InterRound1), 0, sample_max));
+    const uint out1 = uint(clamp(Round2(sb, InterRound1), 0, sample_max));
+    dst.Store(dst_offset + (gy + int(ty)) * plane.stride + (gx + int(x0)) * 2, out0 | (out1 << 16));
+  }
+}
+#endif
+
 int2 wiener_filter_direct(uint lx, uint ly, uint id, int gx, int gy, int StripeStartY, int StripeEndY,
                           int pp_offset, PlaneInfo plane, bool hbd, int unit_id, int bit_depth,
                           uint tile_h, bool active) {
@@ -455,6 +544,11 @@ int2 sgr_filter_uniform(uint lx, uint ly, uint id, int4 rType, int bit_depth, ui
   const int sample_max = (1 << bit_depth) - 1;
 
 #ifdef WIENER_WGSL_DIRECT
+#ifdef LR_WIENER_HBD_ONLY
+  wiener_filter_direct_hbd(id, gx, gy, StripeStartY, StripeEndY,
+                           pp_offset, plane, dst_offset, unitId, bit_depth, sample_max, tile_h, do_restore);
+  return;
+#endif
   const bool do_write = do_restore;
   const int2 filtered = wiener_filter_direct(lx, ly, id, gx, gy, StripeStartY, StripeEndY,
                                              pp_offset, plane, hbd, unitId, bit_depth, tile_h, do_restore);

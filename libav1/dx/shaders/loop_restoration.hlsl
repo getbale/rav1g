@@ -580,7 +580,11 @@ void main(uint3 local : SV_GroupThreadID, uint3 group : SV_GroupID, uint id : SV
 #else
   const int gy = group.y * (int)tile_h;
 #endif
+#ifdef LR_WIENER_HBD_ONLY
+  const bool hbd = true;
+#else
   const bool hbd = pl[plane_id].hbd != 0;
+#endif
   const PlaneInfo plane = pl[plane_id].plane;
   const int dst_offset = pl[plane_id].dst_offset;
 

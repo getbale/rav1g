@@ -360,7 +360,7 @@ const _: () = {
     assert!(SHADERS * size_of::<ComputeShader>() == offset_of!(compute_shader_lib, sig_idct));
     // 20 transform pipelines, 34 shared shaders and 20 per bit depth: one slot per pipeline of
     // `create_tasks` (the test `every_pipeline_names_its_shader_once`).
-    assert!(SHADERS == 20 + 34 + 2 * 20);
+    assert!(SHADERS == 20 + 34 + 2 * 20 + cfg!(all(feature = "wgpu", not(feature = "d3d12"))) as usize);
     assert!(LAYOUTS == 21);
     assert!(offset_of!(ShaderLib, lib) == 0);
 };
@@ -588,6 +588,8 @@ unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Resul
             ("fill_buffer", &layouts.idct_front, &raw mut (*lib).shader_fill_buffer),
             ("loop_restoration", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest),
             ("loop_restoration_wiener", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest_wiener),
+            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+            ("loop_restoration_wiener_hbd", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest_wiener_hbd),
             ("loop_restoration_sp_tex", &layouts.loop_rest_sp_tex, &raw mut (*lib).shader_loop_rest_sp_tex),
             (
                 "loop_restoration_wiener_sp_tex",
