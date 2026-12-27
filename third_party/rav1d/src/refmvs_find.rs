@@ -543,7 +543,7 @@ fn search<S: Candidates, const COMPOUND: bool>(
             &mut stack,
             r#ref,
             has_top.then_some(above),
-            has_left.then_some((rows, bx4 as usize - 1)),
+            has_left.then(|| (rows, bx4 as usize - 1)),
             sz4,
             tgmv,
         );

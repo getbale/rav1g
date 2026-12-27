@@ -143,6 +143,22 @@ impl VarTx {
     }
 }
 
+/// Number of `inter_tx_size` entries covered by a full (in-frame) block of each `BLOCK_SIZE`.
+const VARTX_ENTRIES: [u8; 22] = {
+    let mut out = [0u8; 22];
+    let mut b = 0;
+    while b < 22 {
+        let max_tx = MAX_TXSIZE_RECT_LOOKUP[b] as usize;
+        let index_txs = SUB_TX_SIZE_MAP[max_tx] as usize;
+        let w = 1i32 << MI_SIZE_WIDE_LOG2[b];
+        let h = 1i32 << MI_SIZE_HIGH_LOG2[b];
+        let n = (w / TX_SIZE_WIDE_UNIT[index_txs]) * (h / TX_SIZE_HIGH_UNIT[index_txs]);
+        out[b] = n as u8;
+        b += 1;
+    }
+    out
+};
+
 /// The transform size fields of an inter block (intra block copy included).
 #[inline(always)]
 fn inter_tx(
@@ -156,17 +172,23 @@ fn inter_tx(
     let b = bsize as usize;
     let max_tx = MAX_TXSIZE_RECT_LOOKUP[b];
     if frame.hdr.txfm_mode == Rav1dTxfmMode::Switchable && bsize != 0 && !skip && !lossless {
+        let bw_log2 = i32::from(MI_SIZE_WIDE_LOG2[b]);
+        let width = 1 << bw_log2;
+        let height = 1 << i32::from(MI_SIZE_HIGH_LOG2[b]);
+        let mi_row = i32::from(mi.mi_row);
+        let mi_col = i32::from(mi.mi_col);
+        if inter.tx_split0 == 0 && mi_col + width <= frame.mi_cols && mi_row + height <= frame.mi_rows {
+            // No split and wholly inside the frame: every covered entry gets `max_tx`.
+            mi.inter_tx_size[..usize::from(VARTX_ENTRIES[b])].fill(max_tx);
+            mi.tx_size = max_tx;
+            return;
+        }
         // The sizes were coded as a tree, one for every largest transform of the block.
         // The entries of `inter_tx_size` are the transforms one level under the largest
         // (`MAX_VARTX_DEPTH - 1` levels, `av1_get_txb_size_index`).
         let index_txs = SUB_TX_SIZE_MAP[max_tx as usize] as usize;
         let tx_w_log2 = TX_SIZE_WIDE_UNIT[index_txs].trailing_zeros() as i32;
         let tx_h_log2 = TX_SIZE_HIGH_UNIT[index_txs].trailing_zeros() as i32;
-        let bw_log2 = i32::from(MI_SIZE_WIDE_LOG2[b]);
-        let width = 1 << bw_log2;
-        let height = 1 << i32::from(MI_SIZE_HIGH_LOG2[b]);
-        let mi_row = i32::from(mi.mi_row);
-        let mi_col = i32::from(mi.mi_col);
         let mut walker = VarTx {
             inter_tx_size: [0; 16],
             tx_size: 0,
@@ -348,6 +370,45 @@ mod tests {
             let filter = Filter2d::from_repr(index).expect("a Filter2d");
             let (h, v) = filter.hv();
             assert_eq!(super::INTERP_FILTERS_OF[index], [v as u8, h as u8]);
+        }
+    }
+
+    #[test]
+    fn vartx_entries_matches_walk_without_split() {
+        for b in 1..22 {
+            let max_tx = super::MAX_TXSIZE_RECT_LOOKUP[b];
+            let index_txs = super::SUB_TX_SIZE_MAP[max_tx as usize] as usize;
+            let tx_w_log2 = super::TX_SIZE_WIDE_UNIT[index_txs].trailing_zeros() as i32;
+            let tx_h_log2 = super::TX_SIZE_HIGH_UNIT[index_txs].trailing_zeros() as i32;
+            let bw_log2 = i32::from(super::MI_SIZE_WIDE_LOG2[b]);
+            let width = 1 << bw_log2;
+            let height = 1 << i32::from(super::MI_SIZE_HIGH_LOG2[b]);
+            let mut walker = super::VarTx {
+                inter_tx_size: [0; 16],
+                tx_size: 0,
+                split: [0, 0],
+                tx_w_log2,
+                tx_h_log2,
+                stride_log2: bw_log2 - tx_w_log2,
+                min_txs: index_txs,
+                max_blocks_wide: width,
+                max_blocks_high: height,
+            };
+            let bw = super::TX_SIZE_WIDE_UNIT[max_tx as usize];
+            let bh = super::TX_SIZE_HIGH_UNIT[max_tx as usize];
+            let mut idy = 0;
+            while idy < height {
+                let mut idx = 0;
+                while idx < width {
+                    walker.walk(max_tx, 0, idy, idx, idx / bw, idy / bh);
+                    idx += bw;
+                }
+                idy += bh;
+            }
+            let mut expected = [0u8; 16];
+            expected[..usize::from(super::VARTX_ENTRIES[b])].fill(max_tx);
+            assert_eq!(walker.inter_tx_size, expected, "bsize {b}");
+            assert_eq!(walker.tx_size, max_tx, "bsize {b}");
         }
     }
 }

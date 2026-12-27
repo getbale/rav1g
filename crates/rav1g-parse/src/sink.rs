@@ -730,7 +730,7 @@ impl<H: SinkHost> Sink<H> {
         unsafe {
             let state = &mut *lists.state.get();
             let (ready_piece, ready_count) = ((ready >> 32) as usize, ready as u32 as c_int);
-            let (mut piece, mut index) = state.listed;
+            let (piece, mut index) = state.listed;
             // Nothing to count: the count stopped where the records end.
             if (piece, index) >= (ready_piece, ready_count) {
                 return;
