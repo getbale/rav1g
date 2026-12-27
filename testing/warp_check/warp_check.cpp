@@ -411,7 +411,7 @@ static void add_blocks(Case *c, int attempts) {
 // ---------------------------------------------------------------------------
 // One case: the pool, the block records, the shaders, libaom, the comparison.
 // ---------------------------------------------------------------------------
-static std::vector<uint8_t> g_warp_filter;  // inter_warp_filter: the filter taps as 32-bit integers
+static std::vector<uint8_t> g_warp_filter;  // inter_warp_filter: the filter taps as 8-bit signed integers
 static std::vector<uint8_t> g_wedge_lut;    // inter_mask_lut
 static int g_wedge_offsets[22][2];
 static int g_kernels[8 * 16][8];
@@ -955,10 +955,9 @@ int main(int argc, char **argv) {
 
   ref_init();
   const int16_t *filter = ref_warp_filter();
-  g_warp_filter.resize(193 * 8 * 4);
+  g_warp_filter.resize(193 * 8);
   for (int i = 0; i < 193 * 8; i++) {
-    const int tap = filter[i];  // as av1_compute.cpp uploads inter_warp_filter
-    memcpy(&g_warp_filter[static_cast<size_t>(i) * 4], &tap, 4);
+    g_warp_filter[static_cast<size_t>(i)] = static_cast<uint8_t>(static_cast<int8_t>(filter[i]));
   }
   ref_kernels(g_kernels);
   g_wedge_lut.resize(1 << 18);

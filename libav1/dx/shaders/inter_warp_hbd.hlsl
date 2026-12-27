@@ -21,8 +21,9 @@
 #define PixelMax 1023
 
 int warp_vert_col(int s0, int s1, int s2, int s3, int s4, int s5, int s6, int s7, int sy) {
-  int4 filter0, filter1;
-  load_warp_taps(warp_filter, ((sy + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, filter0, filter1);
+  const uint2 wf = warp_filter.Load2(WarpFilterSize * (((sy + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset));
+  const int4 filter0 = i24(unpack_warp_taps4(wf.x));
+  const int4 filter1 = i24(unpack_warp_taps4(wf.y));
   const int sum = i24(s0) * filter0.x + i24(s1) * filter0.y + i24(s2) * filter0.z + i24(s3) * filter0.w +
                   i24(s4) * filter1.x + i24(s5) * filter1.y + i24(s6) * filter1.z + i24(s7) * filter1.w;
   return clamp((int)(((sum + VertSumAdd) >> VertBits) - VertSub), 0, PixelMax);

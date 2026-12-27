@@ -561,7 +561,7 @@ unsafe fn create_layouts(device: Device<'_>, lib: *mut compute_shader_lib) -> Re
 /// `lib` is the library.
 unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Result<Vec<Task>, String> {
     // SAFETY: only addresses of fields of the library are taken (the caller's contract).
-    let list: Vec<(&'static str, &Layout, *mut ComputeShader)> = unsafe {
+    let mut list: Vec<(&'static str, &Layout, *mut ComputeShader)> = unsafe {
         let idct = |tx: c_int| &raw mut (*lib).shader_idct[tx as usize];
         vec![
             ("idct4x16", &layouts.idct, idct(TX_4X16)),
@@ -588,8 +588,6 @@ unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Resul
             ("fill_buffer", &layouts.idct_front, &raw mut (*lib).shader_fill_buffer),
             ("loop_restoration", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest),
             ("loop_restoration_wiener", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest_wiener),
-            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
-            ("loop_restoration_wiener_hbd", &layouts.loop_rest, &raw mut (*lib).shader_loop_rest_wiener_hbd),
             ("loop_restoration_sp_tex", &layouts.loop_rest_sp_tex, &raw mut (*lib).shader_loop_rest_sp_tex),
             (
                 "loop_restoration_wiener_sp_tex",
@@ -686,6 +684,9 @@ unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Resul
             ("mi_grid_build", &layouts.mi_grid_build, &raw mut (*lib).shader_mi_grid_build),
         ]
     };
+    #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+    // SAFETY: address of a field of the library (the caller's contract).
+    list.push(("loop_restoration_wiener_hbd", &layouts.loop_rest, unsafe { &raw mut (*lib).shader_loop_rest_wiener_hbd }));
     // Resolve the bytecode set per shader. In the normal build every shader uses the DXC set.
     let names = shader_names();
     let sets = shader_pick::resolve(&shader_pick::get(), &names)?;
