@@ -3893,6 +3893,96 @@ jobs:
           path: out/shader-regs/
           if-no-files-found: warn
 
+  # Compile all wgpu WGSL + raw SPIR-V shaders (testing/shader_cache/wgpu_shaders.py), verify that no
+  # passthrough SPIR-V module contains integer division opcodes, and build the wgpu backend + example
+  # on Linux so wgpu cannot drift when D3D12 shaders or Rust host code change.
+  wgpu-check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Key of the pinned DXC
+        id: tools
+        run: python3 testing/shader_regs/shader_regs.py key >> "$GITHUB_OUTPUT"
+
+      - name: DXC from the cache
+        uses: actions/cache@v6
+        with:
+          path: shader-regs-downloads
+          key: ${{ steps.tools.outputs.key }}
+
+      - name: Rust toolchain and nasm
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends nasm
+          rustc --version
+          nasm -v
+
+      - name: naga-cli from the cache
+        id: naga
+        uses: actions/cache@v6
+        with:
+          path: naga-bin
+          key: naga-cli-31.0.1-ubuntu-26.04
+
+      - name: Install naga-cli 31.0.1
+        if: steps.naga.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo install --locked naga-cli --version 31.0.1 --root "$PWD/naga-bin"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wgpu-check
+
+      - name: Compile WGSL + raw SPIR-V shaders and audit passthrough SPIR-V
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/wgpu-tools"
+          python3 testing/shader_regs/shader_regs.py fetch --tools "$tools" --downloads shader-regs-downloads
+          dxc=$(echo "$tools"/dxc-*/bin/dxc)
+          test -x "$dxc"
+          naga="$PWD/naga-bin/bin/naga"
+          test -x "$naga"
+          out="$RUNNER_TEMP/wgpu-shaders"
+          python3 testing/shader_cache/wgpu_shaders.py --dxc "$dxc" --naga "$naga" --out "$out"
+          python3 - "$out" <<'PY'
+          import glob, os, struct, sys
+          DIV_OPS = {134: 'OpUDiv', 135: 'OpSDiv', 137: 'OpUMod', 138: 'OpSRem', 139: 'OpSMod'}
+          spvs = sorted(glob.glob(os.path.join(sys.argv[1], 'dx', 'shaders', 'spv', '*.spv')))
+          assert spvs, 'expected raw SPIR-V shaders'
+          bad = 0
+          for path in spvs:
+              data = open(path, 'rb').read()
+              words = struct.unpack(f'<{len(data)//4}I', data)
+              i = 5
+              found = []
+              while i < len(words):
+                  op = words[i] & 0xffff
+                  cnt = words[i] >> 16
+                  if op in DIV_OPS:
+                      found.append(DIV_OPS[op])
+                  i += cnt
+              if found:
+                  print(f'FAIL {os.path.basename(path)}: {found}', file=sys.stderr)
+                  bad += 1
+          print(f'wgpu-check: audited {len(spvs)} raw SPIR-V shaders, {bad} with integer division')
+          sys.exit(bad)
+          PY
+          echo "RAV1G_WGSL_DIR=$out" >> "$GITHUB_ENV"
+
+      - name: Build wgpu backend and wgpu_decode
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path crates/rav1g/Cargo.toml \
+            --no-default-features --features wgpu --example wgpu_decode
+
   # testing/precheck.sh, the check on one's own machine, runs the checks of testing/*/run.sh that a change
   # touches: each of them has to be in its mapping, so that a new check is not left out. (The checks
   # themselves run in the jobs above; CI does not run precheck.sh.)
@@ -3957,7 +4047,7 @@ jobs:
       rust-dumps-equal, shader-pick-decoder, rust-dxc, rust-equal, shader-bytecode,
       rust-cross, rust-cross-run, rust-cross-run-switches, rav1d, parse-check, parse-digest, colour, sync-check,
       cdef-check, warp-check, inter-check, superres-check, tables-check, intra-check, shader-regs,
-      precheck-mapping]
+      wgpu-check, precheck-mapping]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
