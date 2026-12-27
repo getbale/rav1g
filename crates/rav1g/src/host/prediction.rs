@@ -260,6 +260,10 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
                 tile.gen_index_base = base as c_int;
                 base += count;
             }
+            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+            if base > 0 {
+                buffer(td.gen_mi_block_indexes).mark_dirty_range(0, (base * size_of::<u32>()) as u64);
+            }
         }
 
         td.intra_iters = intra_iters;
@@ -302,6 +306,10 @@ pub(super) unsafe fn prediction_gen_blocks(pbi: *mut AV1Decoder, dec: *mut Av1Co
             tile.gen_block_warp_offset = map_end as c_int;
             tile.gen_block_map_offset = map_end as c_int + BLOCK_MAP_WARP;
             map_end += used;
+        }
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        if map_end > 0 {
+            buffer(td.gen_block_map).mark_dirty_range(0, (map_end * size_of::<c_int>()) as u64);
         }
         (*data).block_map_last = map_end as u32 - 1;
         super::mem_stats::pred_blocks(dec, pred_block_total, pred_warp_count, map_end);

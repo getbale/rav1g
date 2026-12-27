@@ -347,6 +347,15 @@ pub(crate) unsafe fn filmgrain_run(dec: *mut Av1Core, cm: &AV1_COMMON, enable_ch
                 *random_offset.add((row * stride + col) as usize) = rng.get_random_number(8);
             }
         }
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        {
+            let buf = buffer(td.filmgrain_rand_offset);
+            buf.mark_dirty_range(0, TEMPLATE_BYTES as u64);
+            let off_bytes = (groups_y * stride) as u64 * size_of::<c_int>() as u64;
+            if off_bytes > 0 {
+                buf.mark_dirty_range(GRAIN_BUFFER_TEMPLATE_BYTES as u64, off_bytes);
+            }
+        }
 
         let frame_buffers = buffer((*dec).frame_buffer_pool);
         let shader = pipeline(match target {

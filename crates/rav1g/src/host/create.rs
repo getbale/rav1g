@@ -725,17 +725,34 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
             }
         }
         for i in 0..cfg.gpu_pipeline_depth as usize {
-            let ptr = dec.frame_thread_data[i].command_buffer.cb_alloc;
-            if !ptr.is_null() {
-                // SAFETY: `ptr` was just allocated by `mem.buffer` in this function.
-                unsafe { super::core::buffer(ptr) }.enable_dirty_tracking();
+            let td = &dec.frame_thread_data[i];
+            for ptr in [
+                td.command_buffer.cb_alloc,
+                td.gen_mi_block_indexes,
+                td.gen_block_map,
+                td.cdef_indexes,
+                td.cdef_masks,
+                td.loop_rest_types,
+                td.loop_rest_wiener,
+                td.filmgrain_rand_offset,
+                td.mi_runs,
+            ] {
+                if !ptr.is_null() {
+                    // SAFETY: `ptr` was just allocated by `mem.buffer` in this function.
+                    unsafe { super::core::buffer(ptr) }.enable_dirty_tracking();
+                }
+            }
+            if gpu_grid && !td.mode_info_grid.is_null() {
+                // SAFETY: `mode_info_grid` is written only by the GPU `mi_grid_build` pass when `gpu_grid` is on.
+                unsafe { super::core::buffer(td.mode_info_grid) }.enable_dirty_tracking();
             }
         }
         for i in 0..OutputThreadDataCount as usize {
-            let ptr = dec.output_thread_data[i].command_buffer.cb_alloc;
-            if !ptr.is_null() {
-                // SAFETY: `ptr` was just allocated by `mem.buffer` in this function.
-                unsafe { super::core::buffer(ptr) }.enable_dirty_tracking();
+            for ptr in [dec.output_thread_data[i].command_buffer.cb_alloc, dec.output_thread_data[i].filmgrain_rand_offset] {
+                if !ptr.is_null() {
+                    // SAFETY: `ptr` was just allocated by `mem.buffer` in this function.
+                    unsafe { super::core::buffer(ptr) }.enable_dirty_tracking();
+                }
             }
         }
     }

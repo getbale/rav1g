@@ -75,6 +75,8 @@ pub(crate) unsafe fn record(dec: *mut Av1Core, cm: *const AV1_COMMON) {
         if runs == 0 || records == 0 {
             return;
         }
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        buffer(td.mi_runs).mark_dirty_range(0, (runs * 2 * size_of::<u32>()) as u64);
         let grid = buffer(target);
         let commands = commands(dec);
         let shader = pipeline(&raw const (*(*dec).shader_lib).shader_mi_grid_build);

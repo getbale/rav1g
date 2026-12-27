@@ -402,6 +402,14 @@ unsafe fn cdef_filter_run(
                     }
                 }
             }
+            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+            {
+                let count = (nvfb * nhfb) as u64;
+                if count > 0 {
+                    buffer(td.cdef_indexes).mark_dirty_range(0, count * size_of::<c_int>() as u64);
+                    buffer(td.cdef_masks).mark_dirty_range(0, 2 * count * size_of::<u32>() as u64);
+                }
+            }
         }
 
         let constants = alloc_constants::<CdefData>(&mut td.command_buffer);
@@ -681,6 +689,12 @@ unsafe fn looprestoration(
                     needs_general[p] = true;
                 }
             }
+        }
+
+        #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+        if lr_ptr > 0 {
+            buffer(td.loop_rest_types).mark_dirty_range(0, lr_ptr as u64 * 16);
+            buffer(td.loop_rest_wiener).mark_dirty_range(0, lr_ptr as u64 * 64);
         }
 
         // -dumpstages: the two lists loop restoration reads besides the frames. Per unit, the planes one

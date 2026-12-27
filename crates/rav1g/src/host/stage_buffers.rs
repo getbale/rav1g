@@ -217,6 +217,10 @@ pub(crate) unsafe fn for_frame(dec: *mut Av1Core, td: *const av1_frame_thread_da
             if !memory.resize_buffer(device, object, size) {
                 return false;
             }
+            #[cfg(all(feature = "wgpu", not(feature = "d3d12")))]
+            if matches!(index, INDEX_LIST | GRID_RUNS | BLOCK_MAP) {
+                super::core::buffer(object).enable_dirty_tracking();
+            }
             (*dec).stage_growths[index] += 1;
             log(
                 false,
