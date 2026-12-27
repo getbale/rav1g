@@ -322,13 +322,16 @@ impl<S: Candidates, const COMPOUND: bool> Search<S, COMPOUND> {
         let mut around = around.into_iter().flatten();
         let mut y = 0;
         let mut x = 0;
+        let mut row_off = first;
+        let row_step = step_v * stride;
         loop {
             // The next record that differs, or the end of the block and the ones around it.
             let mut next = None;
+            let run_mv = run.mv.into_aligned();
             while y < h8 {
-                let record = *rf.rp_proj.index(first + y * stride + x);
+                let record = *rf.rp_proj.index(row_off + x);
                 let mv = record.mv.into_aligned();
-                if mv != run.mv.into_aligned() || (!mv.is_invalid() && record.r#ref != run.r#ref) {
+                if mv != run_mv || (!mv.is_invalid() && record.r#ref != run.r#ref) {
                     next = Some(record);
                     break;
                 }
@@ -337,6 +340,7 @@ impl<S: Candidates, const COMPOUND: bool> Search<S, COMPOUND> {
                 if x >= w8 {
                     x = 0;
                     y += step_v;
+                    row_off += row_step;
                 }
             }
             let next = match next {

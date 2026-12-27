@@ -1381,26 +1381,87 @@ fn create_lf_mask_intra_block(
 }
 
 #[inline(always)]
-unsafe fn rmw_u8<T: Copy>(buf: &DisjointMut<Align8<[T; 32]>>, base: usize, mask: u64, val: T) {
+fn splat_u64<T: Copy>(val: T) -> u64 {
     const { assert!(mem::size_of::<T>() == 1 && mem::align_of::<T>() == 1) };
     // SAFETY: `val` is 1 byte with alignment 1; reading its raw byte preserves its representation.
-    // `buf` is `Align8<[T; 32]>` and `base` is a multiple of 8 with `base + 8 <= 32`.
+    let b = unsafe { std::ptr::read((&raw const val).cast::<u8>()) };
+    (b as u64).wrapping_mul(0x0101_0101_0101_0101)
+}
+
+#[inline(always)]
+unsafe fn write_splat_n<T: Copy, const N: usize>(
+    buf: &DisjointMut<Align8<[T; 32]>>,
+    off: usize,
+    splat: u64,
+) {
+    const { assert!(mem::size_of::<T>() == 1 && mem::align_of::<T>() == 1) };
+    // SAFETY: caller ensures `off + N <= 32` and no element is concurrently borrowed.
+    let mut guard = buf.index_mut(off..off + N);
     unsafe {
-        let byte = std::ptr::read((&raw const val).cast::<u8>());
-        let splat = (byte as u64).wrapping_mul(0x0101_0101_0101_0101);
-        let mut guard = buf.index_mut(base..base + 8);
-        let ptr = guard.as_mut_ptr().cast::<u64>();
-        ptr.write((ptr.read() & !mask) | (splat & mask));
+        let p = guard.as_mut_ptr().cast::<u8>();
+        match N {
+            1 => p.write(splat as u8),
+            2 => p.cast::<u16>().write_unaligned(splat as u16),
+            4 => p.cast::<u32>().write_unaligned(splat as u32),
+            8 => p.cast::<u64>().write_unaligned(splat),
+            16 => p.cast::<[u64; 2]>().write_unaligned([splat, splat]),
+            32 => p.cast::<[u64; 4]>().write_unaligned([splat, splat, splat, splat]),
+            _ => unreachable!(),
+        }
     }
 }
 
 #[inline(always)]
-unsafe fn rmw_slice_u8(buf: &mut [u8; 32], base: usize, mask: u64, val: u8) {
-    // SAFETY: `base + 8 <= 32`.
+unsafe fn write_slice_splat_n<const N: usize>(buf: &mut [u8; 32], off: usize, splat: u64) {
+    // SAFETY: caller ensures `off + N <= 32`.
     unsafe {
-        let splat = (val as u64).wrapping_mul(0x0101_0101_0101_0101);
-        let ptr = buf.as_mut_ptr().add(base).cast::<u64>();
-        ptr.write_unaligned((ptr.read_unaligned() & !mask) | (splat & mask));
+        let p = buf.as_mut_ptr().add(off);
+        match N {
+            1 => p.write(splat as u8),
+            2 => p.cast::<u16>().write_unaligned(splat as u16),
+            4 => p.cast::<u32>().write_unaligned(splat as u32),
+            8 => p.cast::<u64>().write_unaligned(splat),
+            16 => p.cast::<[u64; 2]>().write_unaligned([splat, splat]),
+            32 => p.cast::<[u64; 4]>().write_unaligned([splat, splat, splat, splat]),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[inline(always)]
+fn update_intra_dir<const N: usize>(
+    dir: &BlockContext,
+    pal_sz_uv: &mut [u8; 32],
+    is_inter_or_switch: bool,
+    y_mode_s: u64,
+    pal_sz_y_s: u64,
+    pal_uv_s: u64,
+    seg_pred_s: u64,
+    skip_s: u64,
+    tx_s: u64,
+    tx_intra_s: u64,
+    off: usize,
+) {
+    assert!(off + N <= 32);
+    // SAFETY: `off + N <= 32` checked above and no element is concurrently borrowed.
+    unsafe {
+        write_splat_n::<_, N>(&dir.tx_intra, off, tx_intra_s);
+        write_splat_n::<_, N>(&dir.tx, off, tx_s);
+        write_splat_n::<_, N>(&dir.mode, off, y_mode_s);
+        write_splat_n::<_, N>(&dir.pal_sz, off, pal_sz_y_s);
+        write_splat_n::<_, N>(&dir.seg_pred, off, seg_pred_s);
+        write_splat_n::<_, N>(&dir.skip_mode, off, 0);
+        write_splat_n::<_, N>(&dir.intra, off, 0x0101_0101_0101_0101);
+        write_splat_n::<_, N>(&dir.skip, off, skip_s);
+        write_slice_splat_n::<N>(pal_sz_uv, off, pal_uv_s);
+        if is_inter_or_switch {
+            write_splat_n::<_, N>(&dir.comp_type, off, splat_u64(Option::<CompInterType>::None));
+            write_splat_n::<_, N>(&dir.r#ref[0], off, u64::MAX);
+            write_splat_n::<_, N>(&dir.r#ref[1], off, u64::MAX);
+            let nf = splat_u64(Rav1dFilterMode::N_SWITCHABLE_FILTERS);
+            write_splat_n::<_, N>(&dir.filter[0], off, nf);
+            write_splat_n::<_, N>(&dir.filter[1], off, nf);
+        }
     }
 }
 
@@ -1422,56 +1483,24 @@ fn update_intra_ctx(
     bh4: usize,
 ) {
     // see aomedia bug 2183 for why we use luma coordinates here
-    let pal_uv = if has_chroma { pal_sz[1] } else { 0 };
-    let seg_pred_u8 = u8::from(seg_pred);
+    let pal_uv_s = splat_u64(if has_chroma { pal_sz[1] } else { 0 });
+    let seg_pred_s = splat_u64(u8::from(seg_pred));
+    let y_mode_s = splat_u64(y_mode_nofilt);
+    let pal_sz_y_s = splat_u64(pal_sz[0]);
+    let skip_s = splat_u64(skip);
     for (dir, lw_lh, dir_index, off, len) in [(&t.l, lh, 1, by4, bh4), (ta, lw, 0, bx4, bw4)] {
         // TODO check unwrap is optimized out
-        let tx = TxfmSize::from_repr(lw_lh as _).unwrap();
-        let tx_intra = lw_lh as i8;
-        if len <= 8 {
-            let base = off & 24;
-            let mask = (u64::MAX >> (64 - len * 8)) << ((off & 7) * 8);
-            // SAFETY: `len` is in 1..=8 and `off` is `len`-aligned in 0..32, so `off..off + len`
-            // lies within `base..base + 8 <= 32`, and no element is concurrently borrowed.
-            unsafe {
-                rmw_u8(&dir.tx_intra, base, mask, tx_intra);
-                rmw_u8(&dir.tx, base, mask, tx);
-                rmw_u8(&dir.mode, base, mask, y_mode_nofilt);
-                rmw_u8(&dir.pal_sz, base, mask, pal_sz[0]);
-                rmw_u8(&dir.seg_pred, base, mask, seg_pred_u8);
-                rmw_u8(&dir.skip_mode, base, mask, 0);
-                rmw_u8(&dir.intra, base, mask, 1);
-                rmw_u8(&dir.skip, base, mask, skip);
-                rmw_slice_u8(&mut t.pal_sz_uv[dir_index], base, mask, pal_uv);
-                if is_inter_or_switch {
-                    rmw_u8(&dir.comp_type, base, mask, None);
-                    rmw_u8(&dir.r#ref[0], base, mask, -1);
-                    rmw_u8(&dir.r#ref[1], base, mask, -1);
-                    rmw_u8(&dir.filter[0], base, mask, Rav1dFilterMode::N_SWITCHABLE_FILTERS);
-                    rmw_u8(&dir.filter[1], base, mask, Rav1dFilterMode::N_SWITCHABLE_FILTERS);
-                }
-            }
-        } else {
-            dir.tx_intra.index_mut(off..off + len).fill(tx_intra);
-            dir.tx.index_mut(off..off + len).fill(tx);
-            dir.mode.index_mut(off..off + len).fill(y_mode_nofilt);
-            dir.pal_sz.index_mut(off..off + len).fill(pal_sz[0]);
-            dir.seg_pred.index_mut(off..off + len).fill(seg_pred_u8);
-            dir.skip_mode.index_mut(off..off + len).fill(0);
-            dir.intra.index_mut(off..off + len).fill(1);
-            dir.skip.index_mut(off..off + len).fill(skip);
-            t.pal_sz_uv[dir_index][off..off + len].fill(pal_uv);
-            if is_inter_or_switch {
-                dir.comp_type.index_mut(off..off + len).fill(None);
-                dir.r#ref[0].index_mut(off..off + len).fill(-1);
-                dir.r#ref[1].index_mut(off..off + len).fill(-1);
-                dir.filter[0]
-                    .index_mut(off..off + len)
-                    .fill(Rav1dFilterMode::N_SWITCHABLE_FILTERS);
-                dir.filter[1]
-                    .index_mut(off..off + len)
-                    .fill(Rav1dFilterMode::N_SWITCHABLE_FILTERS);
-            }
+        let tx_s = splat_u64(TxfmSize::from_repr(lw_lh as _).unwrap());
+        let tx_intra_s = splat_u64(lw_lh as i8);
+        let pal_sz_uv = &mut t.pal_sz_uv[dir_index];
+        match len {
+            1 => update_intra_dir::<1>(dir, pal_sz_uv, is_inter_or_switch, y_mode_s, pal_sz_y_s, pal_uv_s, seg_pred_s, skip_s, tx_s, tx_intra_s, off),
+            2 => update_intra_dir::<2>(dir, pal_sz_uv, is_inter_or_switch, y_mode_s, pal_sz_y_s, pal_uv_s, seg_pred_s, skip_s, tx_s, tx_intra_s, off),
+            4 => update_intra_dir::<4>(dir, pal_sz_uv, is_inter_or_switch, y_mode_s, pal_sz_y_s, pal_uv_s, seg_pred_s, skip_s, tx_s, tx_intra_s, off),
+            8 => update_intra_dir::<8>(dir, pal_sz_uv, is_inter_or_switch, y_mode_s, pal_sz_y_s, pal_uv_s, seg_pred_s, skip_s, tx_s, tx_intra_s, off),
+            16 => update_intra_dir::<16>(dir, pal_sz_uv, is_inter_or_switch, y_mode_s, pal_sz_y_s, pal_uv_s, seg_pred_s, skip_s, tx_s, tx_intra_s, off),
+            32 => update_intra_dir::<32>(dir, pal_sz_uv, is_inter_or_switch, y_mode_s, pal_sz_y_s, pal_uv_s, seg_pred_s, skip_s, tx_s, tx_intra_s, off),
+            _ => unreachable!(),
         }
     }
 }
@@ -2010,6 +2039,42 @@ fn create_lf_mask_inter_block(
     );
 }
 
+#[inline(always)]
+fn update_inter_dir<const N: usize>(
+    dir: &BlockContext,
+    pal_sz_uv: &mut [u8; 32],
+    comp_type_s: u64,
+    filter0_s: u64,
+    filter1_s: u64,
+    ref0_s: u64,
+    ref1_s: u64,
+    seg_pred_s: u64,
+    skip_mode_s: u64,
+    skip_s: u64,
+    tx_intra_s: u64,
+    off: usize,
+) {
+    assert!(off + N <= 32);
+    // SAFETY: `off + N <= 32` checked above and no element is concurrently borrowed.
+    unsafe {
+        write_splat_n::<_, N>(&dir.seg_pred, off, seg_pred_s);
+        write_splat_n::<_, N>(&dir.skip_mode, off, skip_mode_s);
+        write_splat_n::<_, N>(&dir.intra, off, 0);
+        write_splat_n::<_, N>(&dir.skip, off, skip_s);
+        write_splat_n::<_, N>(&dir.pal_sz, off, 0);
+        // see aomedia bug 2183 for why this is outside if (has_chroma)
+        write_slice_splat_n::<N>(pal_sz_uv, off, 0);
+        write_splat_n::<_, N>(&dir.tx_intra, off, tx_intra_s);
+        write_splat_n::<_, N>(&dir.comp_type, off, comp_type_s);
+        write_splat_n::<_, N>(&dir.filter[0], off, filter0_s);
+        write_splat_n::<_, N>(&dir.filter[1], off, filter1_s);
+        // rav1g: no `mode`: only the luma modes of key and intra-only frames are read back
+        // (the context of `y_mode`), and an inter block is in neither. No `uvmode` (above).
+        write_splat_n::<_, N>(&dir.r#ref[0], off, ref0_s);
+        write_splat_n::<_, N>(&dir.r#ref[1], off, ref1_s);
+    }
+}
+
 #[inline(never)]
 fn update_inter_ctx(
     t: &mut Rav1dTaskContext,
@@ -2026,47 +2091,25 @@ fn update_inter_ctx(
     bw4: usize,
     bh4: usize,
 ) {
-    let seg_pred_u8 = u8::from(seg_pred);
+    let comp_type_s = splat_u64(comp_type);
+    let filter0_s = splat_u64(filter[0]);
+    let filter1_s = splat_u64(filter[1]);
+    let ref0_s = splat_u64(r#ref[0]);
+    let ref1_s = splat_u64(r#ref[1]);
+    let seg_pred_s = splat_u64(u8::from(seg_pred));
+    let skip_mode_s = splat_u64(skip_mode);
+    let skip_s = splat_u64(skip);
     for (dir, dir_index, off, len) in [(&t.l, 1, by4, bh4), (ta, 0, bx4, bw4)] {
-        let tx_intra = b_dim[2 + dir_index] as i8;
-        if len <= 8 {
-            let base = off & 24;
-            let mask = (u64::MAX >> (64 - len * 8)) << ((off & 7) * 8);
-            // SAFETY: `len` is in 1..=8 and `off` is `len`-aligned in 0..32, so `off..off + len`
-            // lies within `base..base + 8 <= 32`, and no element is concurrently borrowed.
-            unsafe {
-                rmw_u8(&dir.seg_pred, base, mask, seg_pred_u8);
-                rmw_u8(&dir.skip_mode, base, mask, skip_mode);
-                rmw_u8(&dir.intra, base, mask, 0);
-                rmw_u8(&dir.skip, base, mask, skip);
-                rmw_u8(&dir.pal_sz, base, mask, 0);
-                // see aomedia bug 2183 for why this is outside if (has_chroma)
-                rmw_slice_u8(&mut t.pal_sz_uv[dir_index], base, mask, 0);
-                rmw_u8(&dir.tx_intra, base, mask, tx_intra);
-                rmw_u8(&dir.comp_type, base, mask, comp_type);
-                rmw_u8(&dir.filter[0], base, mask, filter[0]);
-                rmw_u8(&dir.filter[1], base, mask, filter[1]);
-                // rav1g: no `mode`: only the luma modes of key and intra-only frames are read back
-                // (the context of `y_mode`), and an inter block is in neither. No `uvmode` (above).
-                rmw_u8(&dir.r#ref[0], base, mask, r#ref[0]);
-                rmw_u8(&dir.r#ref[1], base, mask, r#ref[1]);
-            }
-        } else {
-            dir.seg_pred.index_mut(off..off + len).fill(seg_pred_u8);
-            dir.skip_mode.index_mut(off..off + len).fill(skip_mode);
-            dir.intra.index_mut(off..off + len).fill(0);
-            dir.skip.index_mut(off..off + len).fill(skip);
-            dir.pal_sz.index_mut(off..off + len).fill(0);
-            // see aomedia bug 2183 for why this is outside if (has_chroma)
-            t.pal_sz_uv[dir_index][off..off + len].fill(0);
-            dir.tx_intra.index_mut(off..off + len).fill(tx_intra);
-            dir.comp_type.index_mut(off..off + len).fill(comp_type);
-            dir.filter[0].index_mut(off..off + len).fill(filter[0]);
-            dir.filter[1].index_mut(off..off + len).fill(filter[1]);
-            // rav1g: no `mode`: only the luma modes of key and intra-only frames are read back
-            // (the context of `y_mode`), and an inter block is in neither. No `uvmode` (above).
-            dir.r#ref[0].index_mut(off..off + len).fill(r#ref[0]);
-            dir.r#ref[1].index_mut(off..off + len).fill(r#ref[1]);
+        let tx_intra_s = splat_u64(b_dim[2 + dir_index] as i8);
+        let pal_sz_uv = &mut t.pal_sz_uv[dir_index];
+        match len {
+            1 => update_inter_dir::<1>(dir, pal_sz_uv, comp_type_s, filter0_s, filter1_s, ref0_s, ref1_s, seg_pred_s, skip_mode_s, skip_s, tx_intra_s, off),
+            2 => update_inter_dir::<2>(dir, pal_sz_uv, comp_type_s, filter0_s, filter1_s, ref0_s, ref1_s, seg_pred_s, skip_mode_s, skip_s, tx_intra_s, off),
+            4 => update_inter_dir::<4>(dir, pal_sz_uv, comp_type_s, filter0_s, filter1_s, ref0_s, ref1_s, seg_pred_s, skip_mode_s, skip_s, tx_intra_s, off),
+            8 => update_inter_dir::<8>(dir, pal_sz_uv, comp_type_s, filter0_s, filter1_s, ref0_s, ref1_s, seg_pred_s, skip_mode_s, skip_s, tx_intra_s, off),
+            16 => update_inter_dir::<16>(dir, pal_sz_uv, comp_type_s, filter0_s, filter1_s, ref0_s, ref1_s, seg_pred_s, skip_mode_s, skip_s, tx_intra_s, off),
+            32 => update_inter_dir::<32>(dir, pal_sz_uv, comp_type_s, filter0_s, filter1_s, ref0_s, ref1_s, seg_pred_s, skip_mode_s, skip_s, tx_intra_s, off),
+            _ => unreachable!(),
         }
     }
 }

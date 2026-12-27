@@ -110,7 +110,8 @@ pub(crate) type ReadPalUVFn = fn(
 #[inline(always)]
 fn load_u64_aligned(buf: &[u8; 32], off: usize) -> u64 {
     let base = off & 24;
-    u64::from_ne_bytes(buf[base..base + 8].try_into().unwrap())
+    // SAFETY: `base` is in `{0, 8, 16, 24}`, so `base..base + 8` is within `buf` (`[u8; 32]`).
+    unsafe { buf.as_ptr().add(base).cast::<u64>().read_unaligned() }
 }
 
 #[inline(always)]
@@ -118,20 +119,22 @@ fn fill_ctx(buf: &mut [u8; 32], off: usize, len: usize, val: u8) {
     debug_assert!(len.is_power_of_two() && len <= 32);
     debug_assert_eq!(off & (len - 1), 0);
     debug_assert!(off + len <= 32);
-    let rep = (val as u64).wrapping_mul(0x0101_0101_0101_0101);
-    if len <= 8 {
-        let base = off & 24;
-        let shift = (off & 7) * 8;
-        let mask = (u64::MAX >> (64 - len * 8)) << shift;
-        let cur = u64::from_ne_bytes(buf[base..base + 8].try_into().unwrap());
-        let next = (cur & !mask) | (rep & mask);
-        buf[base..base + 8].copy_from_slice(&next.to_ne_bytes());
-    } else if len == 16 {
-        let base = off & 16;
-        buf[base..base + 8].copy_from_slice(&rep.to_ne_bytes());
-        buf[base + 8..base + 16].copy_from_slice(&rep.to_ne_bytes());
-    } else {
-        *buf = [val; 32];
+    // SAFETY: `off + len <= 32` and `off` is `len`-aligned; direct sized writes avoid RMW and bounds checks.
+    unsafe {
+        let p = buf.as_mut_ptr().add(off & 31);
+        match len {
+            1 => p.write(val),
+            2 => p.cast::<u16>().write_unaligned((val as u16) * 0x0101),
+            4 => p.cast::<u32>().write_unaligned((val as u32) * 0x0101_0101),
+            8 => p.cast::<u64>().write_unaligned((val as u64) * 0x0101_0101_0101_0101),
+            16 => {
+                let rep = (val as u64) * 0x0101_0101_0101_0101;
+                let q = p.cast::<u64>();
+                q.write_unaligned(rep);
+                q.add(1).write_unaligned(rep);
+            }
+            _ => *buf = [val; 32],
+        }
     }
 }
 
@@ -174,7 +177,7 @@ fn get_skip_ctx(
     l_off: usize,
     chroma: bool,
     layout: Rav1dPixelLayout,
-) -> InRange<u8, 0, { 13 - 1 }> {
+) -> usize {
     let b_dim = bs.dimensions();
     let txw = t_dim.w as usize;
     let txh = t_dim.h as usize;
@@ -217,7 +220,8 @@ fn get_skip_ctx(
 
         DAV1D_SKIP_CTX[ldir(a_buf, a_off, txw)][ldir(l_buf, l_off, txh)]
     };
-    InRange::new(skip_ctx).unwrap()
+    debug_assert!(skip_ctx < 13);
+    skip_ctx as usize
 }
 
 #[inline(always)]
@@ -276,12 +280,12 @@ fn decode_coefs(
     let sctx = get_skip_ctx(t_dim, bs, a_buf, a_off, l_buf, l_off, chroma, f.cur.p.layout);
     let all_skip = rav1d_msac_decode_bool_adapt(
         &mut ts_c.msac,
-        &mut ts_c.cdf.coef.skip[t_dim.ctx as usize][sctx.get() as usize],
+        &mut ts_c.cdf.coef.skip[t_dim.ctx as usize][sctx],
     );
     if dbg {
         println!(
             "Post-non-zero[{}][{}][{}]: r={}",
-            t_dim.ctx, sctx, all_skip, ts_c.msac.rng,
+            t_dim.ctx, sctx, all_skip, ts_c.msac.rng
         );
     }
     if all_skip {
