@@ -18,13 +18,11 @@
 #define VertBits 11
 #define VertSumAdd ((1 << 19) + (1 << (VertBits - 1)))
 #define VertSub ((1 << (8 - 1)) + (1 << 8))
-#define FilterSize 32
 #define BlockSize 48
 
 int warp_vert_col(int s0, int s1, int s2, int s3, int s4, int s5, int s6, int s7, int sy) {
-  const int filter_addr = FilterSize * (((sy + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-  const int4 filter0 = i24((int4)warp_filter.Load4(filter_addr));
-  const int4 filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
+  int4 filter0, filter1;
+  load_warp_taps(warp_filter, ((sy + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, filter0, filter1);
   const int sum = i24(s0) * filter0.x + i24(s1) * filter0.y + i24(s2) * filter0.z + i24(s3) * filter0.w +
                   i24(s4) * filter1.x + i24(s5) * filter1.y + i24(s6) * filter1.z + i24(s7) * filter1.w;
   return clamp((int)(((sum + VertSumAdd) >> VertBits) - VertSub), 0, 255);

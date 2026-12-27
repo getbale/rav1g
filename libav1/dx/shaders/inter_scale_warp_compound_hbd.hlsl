@@ -128,9 +128,8 @@ int blend(int src0, int src1, int coef) {
 
       int sum = WarpHorizSumAdd10;
       const int sx = sx4 + info2.y * i + wi * info2.x;
-      int filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      int4 f0 = i24((int4)warp_filter.Load4(filter_offset));
-      int4 f1 = i24((int4)warp_filter.Load4(filter_offset + 16));
+      int4 f0, f1;
+      load_warp_taps(warp_filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
       sum += f0.x * (int)((l0.x >> 0) & PixelMax10);
       sum += f0.y * (int)((l0.x >> 16) & PixelMax10);
       sum += f0.z * (int)((l0.y >> 0) & PixelMax10);
@@ -184,10 +183,8 @@ int blend(int src0, int src1, int coef) {
   if (active && info0.x) {
     int sy = sy4 + wi * info2.z;
     for (i = 0; i < 4; ++i) {
-      int filter_addr =
-          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      int4 filter0 = i24((int4)warp_filter.Load4(filter_addr));
-      int4 filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
+      int4 filter0, filter1;
+      load_warp_taps(warp_filter, ((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, filter0, filter1);
       int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
       output0[i] = i24(intermediate_buffer[local_grp + 0]) * filter0.x +
                    i24(intermediate_buffer[local_grp + 1]) * filter0.y +
@@ -270,9 +267,8 @@ int blend(int src0, int src1, int coef) {
 
       int sum = WarpHorizSumAdd10;
       const int sx = sx4 + info2.y * i + wi * info2.x;
-      int filter_offset = WarpFilterSize * (((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      int4 f0 = i24((int4)warp_filter.Load4(filter_offset));
-      int4 f1 = i24((int4)warp_filter.Load4(filter_offset + 16));
+      int4 f0, f1;
+      load_warp_taps(warp_filter, ((sx + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, f0, f1);
       sum += f0.x * (int)((l0.x >> 0) & PixelMax10);
       sum += f0.y * (int)((l0.x >> 16) & PixelMax10);
       sum += f0.z * (int)((l0.y >> 0) & PixelMax10);
@@ -326,10 +322,8 @@ int blend(int src0, int src1, int coef) {
   if (active && info0.x) {
     int sy = sy4 + wi * info2.z;
     for (i = 0; i < 4; ++i) {
-      int filter_addr =
-          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
-      int4 filter0 = i24((int4)warp_filter.Load4(filter_addr));
-      int4 filter1 = i24((int4)warp_filter.Load4(filter_addr + 16));
+      int4 filter0, filter1;
+      load_warp_taps(warp_filter, ((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset, filter0, filter1);
       int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
       output1[i] = i24(intermediate_buffer[local_grp + 0]) * filter0.x +
                    i24(intermediate_buffer[local_grp + 1]) * filter0.y +

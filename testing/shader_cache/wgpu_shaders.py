@@ -41,11 +41,9 @@ DXC_SPIRV_ARGS = [
 # read slot and a write slot in one dispatch without conflicting STORAGE_READ_ONLY/READ_WRITE usage.
 # Also prepend WebGPU `enable subgroups;` + `diagnostic(off, subgroup_uniformity);` when subgroup
 # builtins are used so Chrome/Dawn accepts shaders that explicitly vote on active lanes.
-def fix_read_bindings(name: str, wgsl: str) -> str:
+def fix_read_bindings(wgsl: str) -> str:
     if 'subgroup' in wgsl and 'diagnostic(off, subgroup_uniformity);' not in wgsl:
         wgsl = 'diagnostic(off, subgroup_uniformity);\n' + wgsl
-    if name in ('inter_warp', 'inter_warp_hbd') and not wgsl.startswith('// rav1g: bounds_checks\n'):
-        wgsl = '// rav1g: bounds_checks\n' + wgsl
     return wgsl
 
 
@@ -95,7 +93,7 @@ def main() -> int:
                 continue
 
             text = open(wgsl, 'r', encoding='utf-8').read()
-            fixed = fix_read_bindings(name, text)
+            fixed = fix_read_bindings(text)
             if fixed != text:
                 with open(wgsl, 'w', encoding='utf-8') as f:
                     f.write(fixed)
@@ -126,6 +124,10 @@ def main() -> int:
         ('inter_compound_masked_hbd_4x4', 'inter_compound_masked_hbd.hlsl', '-DRAV1G_COMPOUND_4X4'),
         ('inter_main_v2_rolled', 'inter_main_v2.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
         ('inter_main_v2_hbd_rolled', 'inter_main_v2_hbd.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
+        ('inter_obmc_above_rolled', 'inter_obmc_above.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
+        ('inter_obmc_above_hbd_rolled', 'inter_obmc_above_hbd.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
+        ('inter_obmc_left_rolled', 'inter_obmc_left.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
+        ('inter_obmc_left_hbd_rolled', 'inter_obmc_left_hbd.hlsl', '-DRAV1G_INTER_MAIN_ROLLED'),
     ]
     for out_name, src_file, define in spv_jobs:
         src = os.path.join(SHADERS, src_file)

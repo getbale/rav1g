@@ -237,6 +237,10 @@ fn bytecode_of(name: &str, set: Set) -> Option<&'static [u8]> {
                 "inter_compound_masked_hbd" => Some("inter_compound_masked_hbd_4x4"),
                 "inter_main_v2" => Some("inter_main_v2_rolled"),
                 "inter_main_v2_hbd" => Some("inter_main_v2_hbd_rolled"),
+                "inter_obmc_above" => Some("inter_obmc_above_rolled"),
+                "inter_obmc_above_hbd" => Some("inter_obmc_above_hbd_rolled"),
+                "inter_obmc_left" => Some("inter_obmc_left_rolled"),
+                "inter_obmc_left_hbd" => Some("inter_obmc_left_hbd_rolled"),
                 _ => None,
             };
             if let Some(alt_name) = alt
@@ -1016,12 +1020,6 @@ pub unsafe extern "C" fn av1_destroy_pipeline_cache_handle(handle: *mut c_void) 
 // The constant tables of the shaders.
 // ---------------------------------------------------------------------------------------------------------
 
-fn write_ints(bytes: &mut [u8], values: impl Iterator<Item = i32>) {
-    for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *chunk = value.to_ne_bytes();
-    }
-}
-
 /// The masks of compound prediction with a wedge and of inter-intra prediction, for luma blocks and then
 /// for their chroma blocks of half the size, as `inter_compound_masked.hlsl` and the other mask readers
 /// index them. `offsets[bsize]` gets where the masks of a block size start, luma and chroma, in units of
@@ -1116,7 +1114,10 @@ pub(crate) unsafe fn upload_luts(dec: *mut Av1Core) -> i32 {
     };
 
     let mut fill_warp = |bytes: &mut [u8]| {
-        write_ints(bytes, WARPED_FILTER.iter().flatten().map(|&tap| i32::from(tap)));
+        for (dst, &tap) in bytes.iter_mut().zip(WARPED_FILTER.iter().flatten()) {
+            debug_assert!((-128..=127).contains(&tap));
+            *dst = tap as i8 as u8;
+        }
     };
     let wedge_offsets = &mut dec.wedge_offsets;
     let mut fill_masks = |bytes: &mut [u8]| {

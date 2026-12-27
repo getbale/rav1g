@@ -347,6 +347,10 @@ fn main() {
                 "inter_compound_masked_hbd_4x4",
                 "inter_main_v2_rolled",
                 "inter_main_v2_hbd_rolled",
+                "inter_obmc_above_rolled",
+                "inter_obmc_above_hbd_rolled",
+                "inter_obmc_left_rolled",
+                "inter_obmc_left_hbd_rolled",
             ] {
                 if spv.join(format!("{extra}.spv")).is_file() {
                     spv_names.push(extra.to_owned());

@@ -432,7 +432,7 @@ impl WgpuPipeline {
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             remap_spirv_bindings(&mut words, layout.desc.read_buffers, layout.desc.write_buffers);
-            // SAFETY: Raw DXC SPIR-V is used only for the 10 audited rolled inter shaders
+            // SAFETY: Raw DXC SPIR-V is used only for the 14 audited rolled inter shaders
             // (which have no variable integer division, no dynamic local arrays, and
             // thread-ID-only workgroup indexing) on Vulkan adapters with PASSTHROUGH_SHADERS
             // and hardware robustBufferAccess.
@@ -454,9 +454,6 @@ impl WgpuPipeline {
             }
         } else {
             let wgsl = std::str::from_utf8(src).expect("WGSL shader source must be valid UTF-8");
-            // inter_warp{,_hbd} keep bounds_checks enabled: on Mali-G710 the index clamps
-            // change register allocation and cut spills from 1,260 to 384 B (-27% warp time).
-            let bounds_checks = wgsl.starts_with("// rav1g: bounds_checks\n");
             // SAFETY: Storage and uniform buffers remain hardware-protected by Vulkan
             // robustBufferAccess (enabled by wgpu-hal). All WGSL shaders were audited for
             // workgroup arrays (46 shaders) and function-scope arrays (45 shaders, 128 arrays):
@@ -471,7 +468,7 @@ impl WgpuPipeline {
                         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
                     },
                     wgpu::ShaderRuntimeChecks {
-                        bounds_checks,
+                        bounds_checks: false,
                         force_loop_bounding: false,
                         ..wgpu::ShaderRuntimeChecks::checked()
                     },

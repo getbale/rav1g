@@ -12,6 +12,9 @@
  */
 
 #define InterRows 4
+#ifdef RAV1G_INTER_MAIN_ROLLED
+#define INTER_ROLL_VERTICAL
+#endif
 #include "inter_unscaled.h"
 
 void store_hblend(RWByteAddressBuffer buf, uint addr, int4 v, int4 mask) {

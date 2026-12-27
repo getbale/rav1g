@@ -496,7 +496,7 @@ unsafe fn allocate_buffers(dec: *mut Av1Core, mem: &mut Requests, cfg: &Resource
     request!(
         assign,
         dec.inter_warp_filter,
-        mem.buffer(warped_filter_bytes * 2, DeviceOnlyConst, c"inter_warp_filter", -1)
+        mem.buffer(warped_filter_bytes / 2, DeviceOnlyConst, c"inter_warp_filter", -1)
     );
 
     // Frame buffer size.
