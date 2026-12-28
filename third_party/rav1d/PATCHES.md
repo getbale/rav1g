@@ -222,6 +222,8 @@ changes. What dav1d changes in its scheduler (`thread_task.c`, and the scheduler
 | `9af5ae4` (1.6.0) | `src/x86/msac.asm` | Fold the CDF count increment into the vector store (`paddw`/`pinsrw`) in `adapt4`, `adapt8` and `hi_tok`, removing the overlapping 2-byte store-to-load forwarding stall. |
 | `4e3ab21` (1.6.0) | `src/arm/64/refmvs.S` | Use unsigned pointer comparisons (`b.hs`/`b.lo`) in `save_tmvs_neon` (AV1 7.9.2). |
 | `f38aa47` (1.6.0) | `src/recon.rs`, `src/decode.rs` | Branchless conditional sign negation for DC coefficients (`decode_coefs`, AV1 5.11.39) and motion vector components (`read_mv_component_diff`, AV1 5.11.33). |
+| `2f57632`, `171b2fd`, `1fa8265`, `30ba9be`, `87527f7`, `fb8e108`, `30ef84e` (1.6.0) | `src/cdf.rs`, `src/decode.rs`, `src/recon.rs`, `src/coef_tokens.rs`, `src/coef_tokens/tables.rs` | Shrink `CdfContext` and `DEFAULT_CDF` by dropping unused entries (`interintra`, `interintra_mode`, `motion_mode`, `obmc`, `use_filter_intra`, 64-point chroma `eob_base_tok`/`base_tok`/`eob_hi_bit`, 1D `base_tok` above 16x16, and the two leading `eob_hi_bit` slots) and deduplicating `dc_sign` out of per-qcat `CdfCoefContext` into `CdfModeContext`. |
+| `8d2a546`, `6e13716` (1.6.0) | `src/obu.rs` | Reject tile groups with `tg_end >= cols * rows` (AV1 6.10.1), and add the `+ 2` offset to `major_level` in reduced still picture headers (AV1 5.5.1). |
 
 ## From Deckard
 

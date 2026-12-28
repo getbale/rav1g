@@ -53,7 +53,8 @@ impl Random {
 #[derive(Clone, PartialEq, Debug)]
 struct Cdfs {
     eob_base: [Cdf4; 4],
-    base: [Cdf4; 41],
+    base_2d: [Cdf4; 26],
+    base_1d: [Cdf4; 15],
     br: [Cdf4; 21],
 }
 
@@ -131,8 +132,8 @@ impl Block {
             TxClass::TwoD => {
                 ctx + usize::from(DAV1D_LO_CTX_OFFSETS[self.shape][row.min(4)][col.min(4)])
             }
-            TxClass::H => ctx + [26, 31, 36][col.min(2)],
-            TxClass::V => ctx + [26, 31, 36][row.min(2)],
+            TxClass::H => ctx + [0, 5, 10][col.min(2)],
+            TxClass::V => ctx + [0, 5, 10][row.min(2)],
         }
     }
 
@@ -178,7 +179,12 @@ impl Block {
                 1 + rav1d_msac_decode_symbol_adapt4(msac, &mut cdfs.eob_base[ctx], 2)
             } else {
                 let ctx = self.base_ctx(&quant, position);
-                rav1d_msac_decode_symbol_adapt4(msac, &mut cdfs.base[ctx], 3)
+                let cdf = if self.class == TxClass::TwoD {
+                    &mut cdfs.base_2d[ctx]
+                } else {
+                    &mut cdfs.base_1d[ctx]
+                };
+                rav1d_msac_decode_symbol_adapt4(msac, cdf, 3)
             };
             if level > 2 {
                 let ctx = self.br_ctx(&quant, position);
@@ -261,7 +267,8 @@ fn the_loops_read_what_the_specification_says(dsp: &Rav1dMsacDSPContext) -> usiz
         let mut here = msac(&data, keep_cdfs, dsp);
         let mut cdfs = Cdfs {
             eob_base: std::array::from_fn(|_| random.cdf(3)),
-            base: std::array::from_fn(|_| random.cdf(4)),
+            base_2d: std::array::from_fn(|_| random.cdf(4)),
+            base_1d: std::array::from_fn(|_| random.cdf(4)),
             br: std::array::from_fn(|_| random.cdf(4)),
         };
         let mut cdfs_here = cdfs.clone();
@@ -276,7 +283,17 @@ fn the_loops_read_what_the_specification_says(dsp: &Rav1dMsacDSPContext) -> usiz
                 block.tx, class as u8, block.last
             );
             let levels = block.levels(&mut expected, &mut cdfs);
-            let Cdfs { eob_base, base, br } = &mut cdfs_here;
+            let Cdfs {
+                eob_base,
+                base_2d,
+                base_1d,
+                br,
+            } = &mut cdfs_here;
+            let base = if class == TxClass::TwoD {
+                TokenBaseCdf::TwoD(base_2d)
+            } else {
+                TokenBaseCdf::OneD(base_1d)
+            };
             let token_cdfs = TokenCdfs { eob_base, base, br };
             let (count, dc) = block_tokens(
                 &mut here,

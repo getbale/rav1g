@@ -107,10 +107,16 @@ impl TokenScratch {
     }
 }
 
+/// The `coeff_base` CDFs of a transform block: 2D (26 contexts) or 1D (15 contexts).
+pub enum TokenBaseCdf<'a> {
+    TwoD(&'a mut [Cdf4; 26]),
+    OneD(&'a mut [Cdf4; 15]),
+}
+
 /// The CDFs of a transform block's tokens.
 pub struct TokenCdfs<'a> {
     pub eob_base: &'a mut [Cdf4; 4],
-    pub base: &'a mut [Cdf4; 41],
+    pub base: TokenBaseCdf<'a>,
     pub br: &'a mut [Cdf4; 21],
 }
 
@@ -157,9 +163,9 @@ fn high_token(
 /// The tokens at the positions of `scan`, from the last to the first. Returns the number of entries
 /// of [`TokenScratch::tokens`], one of which is there before.
 #[inline(always)]
-fn tokens<const ONE_D: bool>(
+fn tokens<const ONE_D: bool, const BASE_N: usize>(
     msac: &mut MsacContext,
-    base: &mut [Cdf4; 41],
+    base: &mut [Cdf4; BASE_N],
     br: &mut [Cdf4; 21],
     scratch: &mut TokenScratch,
     tables: &Tables,
@@ -175,7 +181,12 @@ fn tokens<const ONE_D: bool>(
         let index = rest.len();
         let position = usize::from(position.get());
         let context = scratch.context[position];
-        let cdf = &mut base[usize::from(tables.lo_ctx[usize::from(context)].get())];
+        let lo_idx = if ONE_D {
+            usize::from(tables.lo_ctx_1d[usize::from(context)].get())
+        } else {
+            usize::from(tables.lo_ctx_2d[usize::from(context)].get())
+        };
+        let cdf = &mut base[lo_idx];
         let range = w.range();
         let v0 = bound(range, cdf[0], 12);
         let (dif, not_zero) = w.dif.overflowing_sub(v0);
@@ -216,9 +227,11 @@ fn tokens<const ONE_D: bool>(
 }
 
 #[inline(always)]
-fn class_tokens<const ONE_D: bool>(
+fn class_tokens<const ONE_D: bool, const BASE_N: usize>(
     msac: &mut MsacContext,
-    cdfs: TokenCdfs,
+    eob_base: &mut [Cdf4; 4],
+    base: &mut [Cdf4; BASE_N],
+    br: &mut [Cdf4; 21],
     scratch: &mut TokenScratch,
     tx: TxfmSize,
     class: TxClass,
@@ -238,11 +251,11 @@ fn class_tokens<const ONE_D: bool>(
     let position = usize::from(last.get());
     let size = LOG2[tx as usize].0 + LOG2[tx as usize].1;
     let ctx = 1 + usize::from(scan.len() > 2 << size) + usize::from(scan.len() > 4 << size);
-    let symbol = rav1d_msac_decode_symbol_adapt4(msac, &mut cdfs.eob_base[ctx], 2);
+    let symbol = rav1d_msac_decode_symbol_adapt4(msac, &mut eob_base[ctx], 2);
     let mut level = symbol + 1;
     if symbol == 2 {
         let ctx = tables.hi_ctx[usize::from(scratch.context[position] >> 4)];
-        level = rav1d_msac_decode_hi_tok(msac, &mut cdfs.br[usize::from(ctx)]);
+        level = rav1d_msac_decode_hi_tok(msac, &mut br[usize::from(ctx)]);
     }
     scratch.level[position] = level;
     scratch.add::<ONE_D>(position, symbol + 1);
@@ -251,7 +264,7 @@ fn class_tokens<const ONE_D: bool>(
         level: level.into(),
     };
 
-    let count = tokens::<ONE_D>(msac, cdfs.base, cdfs.br, scratch, tables, scan);
+    let count = tokens::<ONE_D, BASE_N>(msac, base, br, scratch, tables, scan);
     let dc = scratch.level[FIRST];
     (count - usize::from(dc != 0), dc.into())
 }
@@ -265,10 +278,13 @@ fn any_tokens(
     class: TxClass,
     eob: u16,
 ) -> (usize, u32) {
-    if class == TxClass::TwoD {
-        class_tokens::<false>(msac, cdfs, scratch, tx, class, eob)
-    } else {
-        class_tokens::<true>(msac, cdfs, scratch, tx, class, eob)
+    match cdfs.base {
+        TokenBaseCdf::TwoD(base) => {
+            class_tokens::<false, 26>(msac, cdfs.eob_base, base, cdfs.br, scratch, tx, class, eob)
+        }
+        TokenBaseCdf::OneD(base) => {
+            class_tokens::<true, 15>(msac, cdfs.eob_base, base, cdfs.br, scratch, tx, class, eob)
+        }
     }
 }
 

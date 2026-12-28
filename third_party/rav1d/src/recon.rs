@@ -9,7 +9,7 @@ use libc::intptr_t;
 use to_method::To as _;
 
 use crate::coef_tokens::{
-    block_signs, block_tokens, read_golomb, AcQuantizer, TokenCdfs, TokenScratch,
+    block_signs, block_tokens, read_golomb, AcQuantizer, TokenBaseCdf, TokenCdfs, TokenScratch,
 };
 use crate::env::get_uv_inter_txtp;
 use crate::in_range::InRange;
@@ -427,9 +427,12 @@ fn decode_coefs(
             ts_c.msac.rng,
         );
     }
+    let tx_ctx = (t_dim.ctx as usize) * 2 + chroma;
+    debug_assert!(chroma == 0 || (t_dim.max as usize) < TxfmSize::S64x64 as usize);
+    debug_assert!(tx_class == TxClass::TwoD || (t_dim.max as usize) < TxfmSize::S32x32 as usize);
     let eob = if eob_bin > 1 {
         let eob_hi_bit_cdf =
-            &mut ts_c.cdf.coef.eob_hi_bit[t_dim.ctx as usize][chroma][eob_bin as usize];
+            &mut ts_c.cdf.coef.eob_hi_bit[tx_ctx][(eob_bin - 2) as usize];
         let eob_hi_bit = rav1d_msac_decode_bool_adapt(&mut ts_c.msac, eob_hi_bit_cdf) as u16;
         if dbg {
             println!(
@@ -488,14 +491,19 @@ fn decode_coefs(
     if eob != 0 {
         // rav1g: the tokens up to `eob`, the DC one too (`coef_tokens.rs`).
         let coef = &mut ts_c.cdf.coef;
+        let base = if tx_class == TxClass::TwoD {
+            TokenBaseCdf::TwoD(&mut coef.base_tok_2d[tx_ctx])
+        } else {
+            TokenBaseCdf::OneD(&mut coef.base_tok_1d[tx_ctx])
+        };
         let cdfs = TokenCdfs {
-            eob_base: &mut coef.eob_base_tok[t_dim.ctx as usize][chroma],
-            base: &mut coef.base_tok[t_dim.ctx as usize][chroma],
+            eob_base: &mut coef.eob_base_tok[tx_ctx],
+            base,
             br: &mut coef.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma],
         };
         (cursor, dc_tok) = block_tokens(&mut ts_c.msac, cdfs, tokens, tx, tx_class, eob);
     } else {
-        let eob_cdf = &mut ts_c.cdf.coef.eob_base_tok[t_dim.ctx as usize][chroma];
+        let eob_cdf = &mut ts_c.cdf.coef.eob_base_tok[tx_ctx];
         let hi_cdf = &mut ts_c.cdf.coef.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma];
 
         // dc-only
@@ -542,7 +550,7 @@ fn decode_coefs(
         dc_sign_level = 1 << 6;
     } else {
         dc_sign_ctx = get_dc_sign_ctx(t_dim, a_buf, a_off, l_buf, l_off) as c_int;
-        let dc_sign_cdf = &mut ts_c.cdf.coef.dc_sign[chroma][dc_sign_ctx as usize];
+        let dc_sign_cdf = &mut ts_c.cdf.m.dc_sign[chroma][dc_sign_ctx as usize];
         dc_sign = rav1d_msac_decode_bool_adapt(&mut ts_c.msac, dc_sign_cdf) as c_int;
         if dbg {
             println!(

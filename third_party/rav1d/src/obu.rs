@@ -144,7 +144,7 @@ fn parse_seq_hdr(
         [Rav1dSequenceHeaderOperatingParameterInfo::default(); RAV1D_MAX_OPERATING_POINTS];
     if reduced_still_picture_header != 0 {
         num_operating_points = 1;
-        operating_points[0].major_level = gb.get_bits(3) as u8;
+        operating_points[0].major_level = 2 + gb.get_bits(3) as u8;
         operating_points[0].minor_level = gb.get_bits(2) as u8;
         operating_points[0].initial_display_delay = 10;
 
@@ -2418,14 +2418,12 @@ fn parse_obus(
         props: &Rav1dDataProps,
         gb: &mut GetBits,
     ) -> Rav1dResult {
-        let hdr = parse_tile_hdr(
-            &state
-                .frame_hdr
-                .as_ref()
-                .ok_or(Rav1dError::InvalidArgument)?
-                .tiling,
-            gb,
-        );
+        let frame_hdr = state
+            .frame_hdr
+            .as_ref()
+            .ok_or(Rav1dError::InvalidArgument)?;
+        let hdr = parse_tile_hdr(&frame_hdr.tiling, gb);
+        let n_tiles = frame_hdr.tiling.cols as c_int * frame_hdr.tiling.rows as c_int;
         // Align to the next byte boundary and check for overrun.
         gb.bytealign();
         if gb.has_error() != 0 {
@@ -2436,7 +2434,7 @@ fn parse_obus(
         data.slice_in_place(gb.byte_pos()..);
         data.slice_in_place(..gb.remaining_len());
         // Ensure tile groups are in order and sane; see 6.10.1.
-        if hdr.start > hdr.end || hdr.start != state.n_tiles {
+        if hdr.start > hdr.end || hdr.start != state.n_tiles || hdr.end >= n_tiles {
             state.tiles.clear();
             state.n_tiles = 0;
             return Err(Rav1dError::InvalidArgument);

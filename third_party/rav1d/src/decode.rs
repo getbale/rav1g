@@ -1253,7 +1253,7 @@ fn decode_filter_intra(
 ) -> (u8, i8) {
     let is_filter = rav1d_msac_decode_bool_adapt(
         &mut ts_c.msac,
-        &mut ts_c.cdf.m.use_filter_intra[bs as usize],
+        &mut ts_c.cdf.m.use_filter_intra[bs as usize - BlockSize::Bs32x32 as usize],
     );
     if is_filter {
         y_mode = FILTER_PRED as u8;
@@ -3034,7 +3034,7 @@ fn decode_b(
             let mv1d0 = mv1d0;
 
             // interintra flags
-            let ii_sz_grp = DAV1D_YMODE_SIZE_CONTEXT[bs as usize] as c_int;
+            let ii_sz_grp = DAV1D_YMODE_SIZE_CONTEXT[bs as usize] as c_int - 1;
             let (interintra_mode, interintra_type, wedge_idx) = if seq_hdr.inter_intra != 0
                 && INTERINTRA_ALLOWED_MASK & (1 << bs as u8) != 0
                 && rav1d_msac_decode_bool_adapt(

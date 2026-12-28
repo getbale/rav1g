@@ -56,12 +56,24 @@ pub const LOG2: [(usize, usize); 19] = [
 const KINDS: [(u8, u8); 13] = [
     (0, 0), // the DC position of the 2D scans: context 0 whatever the tokens beside it are
     (1, 7), (6, 7), (6, 14), (21, 14), (16, 7), (16, 14), (11, 7), (11, 14),
-    (26, 0), (26, 7), (31, 14), (36, 14),
+    (0, 0), (0, 7), (5, 14), (10, 14),
 ];
 
-/// The kind with these offsets, in bits 4-7.
-const fn kind_of(lo: u8, hi: u8) -> u8 {
+/// The kind with these offsets, in bits 4-7 (2D kinds: indices 0..9).
+const fn kind_of_2d(lo: u8, hi: u8) -> u8 {
     let mut i = 0;
+    while i < 9 {
+        if KINDS[i].0 == lo && KINDS[i].1 == hi {
+            return (i as u8) << 4;
+        }
+        i += 1;
+    }
+    panic!()
+}
+
+/// The kind with these offsets, in bits 4-7 (1D kinds: indices 9..13).
+const fn kind_of_1d(lo: u8, hi: u8) -> u8 {
+    let mut i = 9;
     while i < KINDS.len() {
         if KINDS[i].0 == lo && KINDS[i].1 == hi {
             return (i as u8) << 4;
@@ -71,12 +83,23 @@ const fn kind_of(lo: u8, hi: u8) -> u8 {
     panic!()
 }
 
-const LO_CTX: [InRange<u8, 0, 40>; 256] = {
-    let mut table = [InRange::<u8, 0, 40>::const_new(0); 256];
+const LO_CTX_2D: [InRange<u8, 0, 25>; 256] = {
+    let mut table = [InRange::<u8, 0, 25>::const_new(0); 256];
     let mut i = 16;
+    while i < 9 * 16 {
+        let sum = (i as u8 & 15).div_ceil(2);
+        table[i] = InRange::<u8, 0, 25>::const_new(KINDS[i / 16].0 + if sum < 4 { sum } else { 4 });
+        i += 1;
+    }
+    table
+};
+
+const LO_CTX_1D: [InRange<u8, 0, 14>; 256] = {
+    let mut table = [InRange::<u8, 0, 14>::const_new(0); 256];
+    let mut i = 9 * 16;
     while i < KINDS.len() * 16 {
         let sum = (i as u8 & 15).div_ceil(2);
-        table[i] = InRange::<u8, 0, 40>::const_new(KINDS[i / 16].0 + if sum < 4 { sum } else { 4 });
+        table[i] = InRange::<u8, 0, 14>::const_new(KINDS[i / 16].0 + if sum < 4 { sum } else { 4 });
         i += 1;
     }
     table
@@ -104,9 +127,9 @@ pub static KINDS_2D: [[u8; 32 * STRIDE_2D]; 3] = {
                 let lo = DAV1D_LO_CTX_OFFSETS[shape][if y < 4 { y } else { 4 }]
                     [if x < 4 { x } else { 4 }];
                 table[shape][x * STRIDE_2D + y] = if x == 0 && y == 0 {
-                    kind_of(0, 0)
+                    kind_of_2d(0, 0)
                 } else {
-                    kind_of(lo, if (x | y) > 1 { 14 } else { 7 })
+                    kind_of_2d(lo, if (x | y) > 1 { 14 } else { 7 })
                 };
                 y += 1;
             }
@@ -119,14 +142,14 @@ pub static KINDS_2D: [[u8; 32 * STRIDE_2D]; 3] = {
 
 /// The kinds of the positions of the horizontal and vertical classes.
 pub static KINDS_1D: [u8; 16 * STRIDE_1D] = {
-    let mut table = [kind_of(36, 14); 16 * STRIDE_1D];
+    let mut table = [kind_of_1d(10, 14); 16 * STRIDE_1D];
     let mut x = 0;
     while x < 16 {
-        table[x] = kind_of(26, 7);
-        table[STRIDE_1D + x] = kind_of(31, 14);
+        table[x] = kind_of_1d(0, 7);
+        table[STRIDE_1D + x] = kind_of_1d(5, 14);
         x += 1;
     }
-    table[0] = kind_of(26, 0);
+    table[0] = kind_of_1d(0, 0);
     table
 };
 
@@ -346,8 +369,10 @@ pub struct Tables {
     /// By four times the counter and the symbol: the four targets.
     target: [Cdf4; 256 * 4],
     /// By the kind of a position (bits 4-7) and the sum of its neighbours' tokens (bits 0-3; at
-    /// most 5 * 3): the context of `coeff_base`.
-    pub lo_ctx: [InRange<u8, 0, 40>; 256],
+    /// most 5 * 3): the context of `coeff_base` for 2D transforms (0..26).
+    pub lo_ctx_2d: [InRange<u8, 0, 25>; 256],
+    /// The same for 1D transforms (0..15).
+    pub lo_ctx_1d: [InRange<u8, 0, 14>; 256],
     /// By the kind of a position: the offset of the context of `coeff_br`.
     pub hi_ctx: [u8; 16],
 }
@@ -357,7 +382,8 @@ const fn tables(update: bool) -> Tables {
     let mut table = Tables {
         rate: [15; 257],
         target: [[0; 4]; 256 * 4],
-        lo_ctx: LO_CTX,
+        lo_ctx_2d: LO_CTX_2D,
+        lo_ctx_1d: LO_CTX_1D,
         hi_ctx: HI_CTX,
     };
     if update {
