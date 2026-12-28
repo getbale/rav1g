@@ -21,9 +21,9 @@ idct64x64	64	64	93	26	16384	0	2	lds	230
 idct_lossless	64	64	13	23	1024	0	16	waves	1
 idct_sort_blocks	64	64	6	22	0	0	16	waves	0
 fill_buffer	64	64	14	16	0	0	16	waves	2
-loop_restoration	64	64	26	59	3072	0	10.5	lds	9
+loop_restoration	64	64	25	44	2048	0	16	waves	5
 loop_restoration_wiener	64	64	25	51	2048	0	16	waves	1
-loop_restoration_sp_tex	64	64	26	70	3072	0	10.5	lds	23
+loop_restoration_sp_tex	64	64	26	70	2048	0	16	waves	19
 loop_restoration_wiener_sp_tex	64	64	26	62	2048	0	16	waves	7
 film_grain_filter	768	64	41	51	30720	0	6	vgprs	96
 cdef_filter_v3	64	64	73	56	5120	0	6	vgprs	27

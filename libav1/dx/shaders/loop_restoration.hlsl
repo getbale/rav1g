@@ -95,7 +95,14 @@ cbuffer cb_loop_rest_data : register(b2) {
 #define WG_WIDTH 16
 #define WG_HEIGHT 4
 #define WG_THREADS (WG_WIDTH * WG_HEIGHT)
+#if !defined(LR_WIENER_ONLY) && !defined(RAV1G_WGSL)
+// D3D12 general loop restoration (SGR + Wiener) uses 16x4 luma tiles: 16x8 triggers
+// non-deterministic SGR (radius-2 / use5=1) corruption on Xbox Series X D3D12.
+// Wiener-only and RAV1G_WGSL keep 16x8 luma tiles.
+#define MAX_TILE_H 4
+#else
 #define MAX_TILE_H 8
+#endif
 #define INPUT_WIDTH (WG_WIDTH + 8)
 #define INPUT_W_PAIRS (INPUT_WIDTH / 2)
 #define INPUT_W_QUADS (INPUT_WIDTH / 4)

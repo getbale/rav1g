@@ -74,6 +74,7 @@ namespace optimized {
 #include "optimized.gen.h"
 #include "optimized.entry.h"
 #include "shader_adapter.h"
+#undef MAX_TILE_H
 }
 
 namespace wiener {
@@ -83,6 +84,7 @@ namespace wiener {
 #include "optimized.entry.h"
 #include "shader_adapter.h"
 #undef LR_WIENER_ONLY
+#undef MAX_TILE_H
 }
 
 namespace sp_tex {
@@ -138,9 +140,9 @@ static void dispatch_luma(const Case &c, std::vector<uint8_t> &result, Texture<u
   LrWiener = {reinterpret_cast<const uint8_t *>(c.taps.data()), c.taps.size() * sizeof(c.taps[0])};
   sp_luma = {&tex_y};
   shader_scramble(&order);
-  for (int y = 0; y < c.dispatch_height; y += 8) {
+  for (int y = 0; y < c.dispatch_height; y += MAX_TILE_H) {
     for (int x = 0; x < c.dispatch_width; x += kThreadsX) {
-      uint3 group(x / kThreadsX, y / 8, 0);
+      uint3 group(x / kThreadsX, y / MAX_TILE_H, 0);
       gs_run_group(kThreadsX * kThreadsY, run_thread, &group, &order);
     }
   }
