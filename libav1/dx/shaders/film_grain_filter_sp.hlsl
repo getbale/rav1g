@@ -8,7 +8,7 @@
  * www.aomedia.org/license/patent.
  */
 
-// film_grain_filter.hlsl with the semi-planar output (output_sp.h) as its destination, in the buffer.
+// 0-LDS semi-planar (NV12/P010) buffer-output film grain apply shader.
 
 #define SEMI_PLANAR
-#include "film_grain_filter.hlsl"
+#include "film_grain_v2_wgsl.h"

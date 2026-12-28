@@ -88,7 +88,8 @@ copy_plane_sp_tex_v2	64	64	26	30	0	0	16	waves	2
 display_pass	256	64	112	106	15360	0	4	vgprs	83
 display_pass_sdr	256	64	96	95	9216	0	4	vgprs	93
 display_pass_hlg	256	64	96	103	15360	0	4	vgprs	83
-film_grain_filter_sp	768	64	39	50	30720	0	12	waves	89
+film_grain_filter_sp	256	64	24	43	0	0	16	waves	62
+film_grain_filter_v2	256	64	27	44	0	0	16	waves	127
 film_grain_filter_sp_tex_v2	256	64	26	46	0	0	16	waves	60
 cdef_lists	64	64	11	28	0	0	16	waves	3
 cdef_lists_v2	64	64	13	32	512	0	16	waves	2

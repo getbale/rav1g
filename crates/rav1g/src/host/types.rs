@@ -122,6 +122,7 @@ pub struct compute_shader_lib {
     pub shader_intra_filter: ComputeShader,
     pub shader_intra_filter_hbd: ComputeShader,
     pub shader_filmgrain_filter: ComputeShader,
+    pub shader_filmgrain_filter_v2: ComputeShader,
     pub shader_copy_plane: ComputeShader,
     pub shader_copy_plane_10bit10x3: ComputeShader,
     // The semi-planar output (`output.rs`): into the staging area, and into the planes of a texture.

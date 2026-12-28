@@ -358,9 +358,9 @@ const LAYOUTS: usize =
 const _: () = {
     assert!(offset_of!(compute_shader_lib, shader_idct) == 0);
     assert!(SHADERS * size_of::<ComputeShader>() == offset_of!(compute_shader_lib, sig_idct));
-    // 20 transform pipelines, 34 shared shaders and 20 per bit depth: one slot per pipeline of
+    // 20 transform pipelines, 35 shared shaders and 20 per bit depth: one slot per pipeline of
     // `create_tasks` (the test `every_pipeline_names_its_shader_once`).
-    assert!(SHADERS == 20 + 34 + 2 * 20 + cfg!(all(feature = "wgpu", not(feature = "d3d12"))) as usize);
+    assert!(SHADERS == 20 + 35 + 2 * 20 + cfg!(all(feature = "wgpu", not(feature = "d3d12"))) as usize);
     assert!(LAYOUTS == 21);
     assert!(offset_of!(ShaderLib, lib) == 0);
 };
@@ -595,6 +595,7 @@ unsafe fn create_tasks(lib: *mut compute_shader_lib, layouts: &Layouts) -> Resul
                 &raw mut (*lib).shader_loop_rest_wiener_sp_tex,
             ),
             ("film_grain_filter", &layouts.film_grain, &raw mut (*lib).shader_filmgrain_filter),
+            ("film_grain_filter_v2", &layouts.film_grain, &raw mut (*lib).shader_filmgrain_filter_v2),
             ("cdef_filter_v3", &layouts.cdef_filter, &raw mut (*lib).shader_cdef_filter_v3),
             ("cdef_filter_v3_sp_tex", &layouts.cdef_filter_sp_tex, &raw mut (*lib).shader_cdef_filter_v3_sp_tex),
             ("gen_pred_blocks", &layouts.pred_blocks, &raw mut (*lib).shader_gen_pred_blocks),
@@ -1165,7 +1166,7 @@ mod tests {
         assert_eq!(count(class::CORE), 38);
         assert_eq!((count(class::DEPTH_8), count(class::DEPTH_10)), (16, 16));
         assert_eq!((count(class::SCALED_8), count(class::SCALED_10)), (8, 8));
-        assert_eq!((count(class::FILM_GRAIN), count(class::SUPERRES)), (3, 2));
+        assert_eq!((count(class::FILM_GRAIN), count(class::SUPERRES)), (4, 2));
         assert_eq!((count(class::DISPLAY_PQ), count(class::DISPLAY_SDR), count(class::DISPLAY_HLG)), (1, 1, 1));
         let classes = [
             class::CORE,
@@ -1222,18 +1223,18 @@ mod tests {
             assert_eq!(SLOWEST_FIRST.iter().filter(|&&name| name == slow).count(), 1, "{slow} is listed once");
         }
         let kinds =
-            [(class::CORE, 38), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 19), (class::DEPTH_8, 16)];
+            [(class::CORE, 38), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 20), (class::DEPTH_8, 16)];
         assert_eq!(check_order(&compile_order(class::CORE), &kinds), 18);
     }
 
     #[test]
     fn the_kinds_the_application_names_are_compiled_first() {
         let first = class::CORE | class::DEPTH_8;
-        let kinds = [(first, 54), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 19)];
+        let kinds = [(first, 54), (class::DISPLAY, 3), (class::DEPTH_10 | class::FILM_GRAIN, 20)];
         assert_eq!(check_order(&compile_order(first), &kinds), 18);
         let first = class::CORE | class::DEPTH_10 | class::DISPLAY_PQ;
         let others = class::DISPLAY_SDR | class::DISPLAY_HLG;
-        let kinds = [(first, 55), (others, 2), (class::FILM_GRAIN, 3), (class::DEPTH_8, 16)];
+        let kinds = [(first, 55), (others, 2), (class::FILM_GRAIN, 4), (class::DEPTH_8, 16)];
         assert_eq!(check_order(&compile_order(first), &kinds), 18);
         assert_eq!(compile_order(first)[0], "display_pass", "the slowest state of all is named");
     }

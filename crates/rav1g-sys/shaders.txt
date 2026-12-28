@@ -93,6 +93,7 @@ display_pass_sdr
 display_pass_hlg
 film_grain_filter_sp
 film_grain_filter_sp_tex_v2
+film_grain_filter_v2
 cdef_lists
 cdef_lists_v2
 mi_grid_build

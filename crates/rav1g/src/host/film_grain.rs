@@ -313,11 +313,12 @@ pub(crate) unsafe fn filmgrain_run(dec: *mut Av1Core, cm: &AV1_COMMON, enable_ch
         (*data).ar_padding = ar_padding;
         (*data).width = src.y_crop_width;
         (*data).height = src.y_crop_height;
-        (*data).is_10x3 = c_int::from(target == GrainTarget::Planes && (*dec).tryhdr10x3 != 0 && src.hbd != 0);
-        let direct = matches!(target, GrainTarget::SemiPlanarTexture(_));
-        // The shared-memory shader processes three adjacent grain blocks per group. The direct
-        // shader (and the wgpu buffer-output v2 shader) processes one.
-        let v2 = direct || cfg!(all(feature = "wgpu", not(feature = "d3d12")));
+        let is_10x3 = target == GrainTarget::Planes && (*dec).tryhdr10x3 != 0 && src.hbd != 0;
+        (*data).is_10x3 = c_int::from(is_10x3);
+        // The 0-LDS v2 shaders process one grain block per group and handle planar (non-10x3),
+        // semi-planar buffer, and semi-planar texture output. Only the legacy 10x3 packed path
+        // uses the 3-block-per-group shared-memory shader.
+        let v2 = !is_10x3;
         let blocks_per_group = if v2 { 1 } else { 3 };
         let groups_x = (src.y_crop_width as u32).div_ceil(luma_subblock_size_x as u32 * blocks_per_group);
         let groups_y = (src.y_crop_height as u32).div_ceil(luma_subblock_size_y as u32);
@@ -359,6 +360,7 @@ pub(crate) unsafe fn filmgrain_run(dec: *mut Av1Core, cm: &AV1_COMMON, enable_ch
 
         let frame_buffers = buffer((*dec).frame_buffer_pool);
         let shader = pipeline(match target {
+            GrainTarget::Planes if !is_10x3 => &raw const (*lib).shader_filmgrain_filter_v2,
             GrainTarget::Planes => &raw const (*lib).shader_filmgrain_filter,
             GrainTarget::SemiPlanar => &raw const (*lib).shader_filmgrain_filter_sp,
             GrainTarget::SemiPlanarTexture(_) => &raw const (*lib).shader_filmgrain_filter_sp_tex_v2,
