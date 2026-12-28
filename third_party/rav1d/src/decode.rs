@@ -162,12 +162,8 @@ fn read_mv_component_diff(
     let hp = hp as u16;
 
     let diff = ((up << 3 | (fp as u16) << 1 | hp) + 1) as c_int;
-
-    if sign {
-        -diff
-    } else {
-        diff
-    }
+    let s = c_int::from(sign);
+    diff.wrapping_sub(s) ^ s.wrapping_neg()
 }
 
 fn read_mv_residual(ts_c: &mut Rav1dTileStateContext, ref_mv: &mut Mv, mv_prec: i32) {

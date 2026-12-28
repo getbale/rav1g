@@ -219,6 +219,9 @@ changes. What dav1d changes in its scheduler (`thread_task.c`, and the scheduler
 | `f8ab763d` (master) | `src/obu.rs` | A frame wider or higher than the sequence header's `max_frame_width_minus_1 + 1` or `max_frame_height_minus_1 + 1` is an error of its frame header, both for a coded size (`frame_size_override_flag`, AV1 5.9.5) and for a size taken from a reference (`found_ref`, 5.9.7): a requirement of conformance (6.8.4). |
 | `028ea64c` (1.5.5) | `src/refmvs.rs` | The temporal candidates of `rav1d_refmvs_find` (AV1 7.10.2.5, 7.10.2.6): a run of identical records of the projected motion field is one call of `add_temporal_candidate` with the weight of the run (2 per record) instead of one call per record. The stack, its order, its count and the contexts are the same; the comment at the loop has the argument. |
 | `705f3cc`, `5f67765`, `df3e7b9` | `src/refmvs.rs`, `src/env.rs`, `src/decode.rs` | Small `refmvs` / context cleanups from dav1d. |
+| `9af5ae4` (1.6.0) | `src/x86/msac.asm` | Fold the CDF count increment into the vector store (`paddw`/`pinsrw`) in `adapt4`, `adapt8` and `hi_tok`, removing the overlapping 2-byte store-to-load forwarding stall. |
+| `4e3ab21` (1.6.0) | `src/arm/64/refmvs.S` | Use unsigned pointer comparisons (`b.hs`/`b.lo`) in `save_tmvs_neon` (AV1 7.9.2). |
+| `f38aa47` (1.6.0) | `src/recon.rs`, `src/decode.rs` | Branchless conditional sign negation for DC coefficients (`decode_coefs`, AV1 5.11.39) and motion vector components (`read_mv_component_diff`, AV1 5.11.33). |
 
 ## From Deckard
 

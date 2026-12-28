@@ -579,7 +579,7 @@ fn decode_coefs(
             ); // rav1g: as in dav1d (see `coef_tokens.rs`).
         }
         cul_level = dc_tok;
-        put_dc(if dc_sign != 0 { -dc_dq } else { dc_dq });
+        put_dc(dc_dq.wrapping_sub(dc_sign) ^ dc_sign.wrapping_neg());
     }
     if cursor != 0 {
         let quantizer = AcQuantizer {
