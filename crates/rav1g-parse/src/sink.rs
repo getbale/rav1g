@@ -1793,3 +1793,42 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `txb_call`'s `coef_count` and `tx_block_info_gpu::flags` bit-packing:
+    /// - always allocates enough slots to cover `0..=eob` (AV1 5.11.39, max coded eob = 1023),
+    /// - never overflows `i32` or `u32`,
+    /// - never has bit-field collisions between `coef_count`, `TX_TYPE_SCAN`, `TX_TYPE_FLAGS`, and `plane`.
+    #[kani::proof]
+    fn txb_flags_and_coef_count_packing() {
+        let eob: u16 = kani::any();
+        kani::assume(eob <= 1023);
+        let txtp: u8 = kani::any();
+        kani::assume(txtp <= WHT_WHT);
+        let plane: u8 = kani::any();
+        kani::assume(plane < 3);
+
+        let coef_count = (i32::from(eob) + 4) >> 2;
+        assert!(coef_count >= 1 && coef_count <= 256);
+        let allocated = coef_count << 2;
+        assert!(allocated > i32::from(eob));
+        assert!(allocated - i32::from(eob) <= 4);
+
+        let tx_type = if txtp == WHT_WHT { 0 } else { usize::from(txtp) };
+        let f_count = coef_count as u32;
+        let f_scan = TX_TYPE_SCAN[tx_type] << 11;
+        let f_type = TX_TYPE_FLAGS[tx_type];
+        let f_plane = u32::from(plane) << 21;
+
+        // Every bit-field is mutually disjoint.
+        assert_eq!(f_count & f_scan, 0);
+        assert_eq!(f_count & f_type, 0);
+        assert_eq!(f_count & f_plane, 0);
+        assert_eq!(f_scan & f_type, 0);
+        assert_eq!(f_scan & f_plane, 0);
+        assert_eq!(f_type & f_plane, 0);
+    }
+}

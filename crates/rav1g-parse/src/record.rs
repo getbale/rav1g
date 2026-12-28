@@ -103,6 +103,7 @@ impl VarTx {
             while idx < TX_SIZE_WIDE_UNIT[split_size] {
                 let index =
                     (((blk_row + idy) >> self.tx_h_log2) << self.stride_log2) + ((blk_col + idx) >> self.tx_w_log2);
+                debug_assert!((0..16).contains(&index));
                 self.inter_tx_size[index as usize & 15] = txs;
                 idx += TX_SIZE_WIDE_UNIT[self.min_txs];
             }
@@ -410,5 +411,133 @@ mod tests {
             assert_eq!(walker.inter_tx_size, expected, "bsize {b}");
             assert_eq!(walker.tx_size, max_tx, "bsize {b}");
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use rav1d::levels::TxfmSize;
+
+    fn run_walk(b: usize, split0: u8, split1: u16, max_w: i32, max_h: i32) -> ([u8; 16], u8) {
+        let max_tx = MAX_TXSIZE_RECT_LOOKUP[b];
+        let index_txs = SUB_TX_SIZE_MAP[max_tx as usize] as usize;
+        let tx_w_log2 = TX_SIZE_WIDE_UNIT[index_txs].trailing_zeros() as i32;
+        let tx_h_log2 = TX_SIZE_HIGH_UNIT[index_txs].trailing_zeros() as i32;
+        let bw_log2 = i32::from(MI_SIZE_WIDE_LOG2[b]);
+        let width = 1 << bw_log2;
+        let height = 1 << i32::from(MI_SIZE_HIGH_LOG2[b]);
+        let mut walker = VarTx {
+            inter_tx_size: [0; 16],
+            tx_size: 0,
+            split: [u16::from(split0), split1],
+            tx_w_log2,
+            tx_h_log2,
+            stride_log2: bw_log2 - tx_w_log2,
+            min_txs: index_txs,
+            max_blocks_wide: max_w,
+            max_blocks_high: max_h,
+        };
+        let bw = TX_SIZE_WIDE_UNIT[max_tx as usize];
+        let bh = TX_SIZE_HIGH_UNIT[max_tx as usize];
+        let mut idy = 0;
+        while idy < height {
+            let mut idx = 0;
+            while idx < width {
+                walker.walk(max_tx, 0, idy, idx, idx / bw, idy / bh);
+                idx += bw;
+            }
+            idy += bh;
+        }
+        (walker.inter_tx_size, walker.tx_size)
+    }
+
+    fn verify_vartx_all_splits<const B: usize>() {
+        let width = 1i32 << i32::from(MI_SIZE_WIDE_LOG2[B]);
+        let height = 1i32 << i32::from(MI_SIZE_HIGH_LOG2[B]);
+        let max_w: i32 = kani::any();
+        let max_h: i32 = kani::any();
+        kani::assume(max_w >= 1 && max_w <= width);
+        kani::assume(max_h >= 1 && max_h <= height);
+        let split0: u8 = kani::any();
+        let split1: u16 = kani::any();
+
+        let (inter_tx_size, tx_size) = run_walk(B, split0, split1, max_w, max_h);
+        assert!(tx_size < 19);
+        let i: usize = kani::any();
+        kani::assume(i < 16);
+        assert!(inter_tx_size[i] < 19);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vartx_walk_128x128_all_splits() {
+        verify_vartx_all_splits::<15>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vartx_walk_64x16_all_splits() {
+        verify_vartx_all_splits::<21>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vartx_walk_16x64_all_splits() {
+        verify_vartx_all_splits::<20>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vartx_walk_16x16_all_splits() {
+        verify_vartx_all_splits::<6>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vartx_fast_path_matches_walk() {
+        let b: usize = kani::any();
+        kani::assume(b >= 1 && b < 22);
+        let width = 1i32 << i32::from(MI_SIZE_WIDE_LOG2[b]);
+        let height = 1i32 << i32::from(MI_SIZE_HIGH_LOG2[b]);
+        let split1: u16 = kani::any();
+
+        let (inter_tx_size, tx_size) = run_walk(b, 0, split1, width, height);
+        let max_tx = MAX_TXSIZE_RECT_LOOKUP[b];
+        let i: usize = kani::any();
+        kani::assume(i < 16);
+        let expected = if i < usize::from(VARTX_ENTRIES[b]) { max_tx } else { 0 };
+        assert_eq!(inter_tx_size[i], expected);
+        assert_eq!(tx_size, max_tx);
+    }
+
+    #[kani::proof]
+    fn intra_cfl_no_overflow_and_in_range() {
+        let u: i8 = kani::any();
+        let v: i8 = kani::any();
+        kani::assume((-16..=16).contains(&u) && (-16..=16).contains(&v));
+        kani::assume(u != 0 || v != 0);
+        let y_mode: u8 = kani::any();
+        kani::assume(y_mode <= 13);
+        let y_angle: i8 = kani::any();
+        let uv_angle: i8 = kani::any();
+        let lossless: bool = kani::any();
+
+        let mut mi = MB_MODE_INFO::default();
+        let block = Av1BlockIntra {
+            y_mode,
+            uv_mode: 13, // CFL_PRED
+            tx: TxfmSize::S4x4,
+            pal_sz: [0, 0],
+            y_angle,
+            uv_angle,
+            cfl_alpha: [u, v],
+        };
+        intra(&mut mi, &block, lossless);
+        assert!(mi.cfl_alpha_signs < 8);
+        let u_mag = (mi.cfl_alpha_idx >> 4) & 0xF;
+        let v_mag = mi.cfl_alpha_idx & 0xF;
+        assert_eq!(u_mag, if u == 0 { 0 } else { u.unsigned_abs() - 1 });
+        assert_eq!(v_mag, if v == 0 { 0 } else { v.unsigned_abs() - 1 });
     }
 }
