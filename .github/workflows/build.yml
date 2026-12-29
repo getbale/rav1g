@@ -760,8 +760,13 @@ jobs:
         if: steps.streams.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          for attempt in 1 2 3; do
+            if sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 10
+          done
           sh testing/conformance/prepare_streams.sh conformance-streams 2>&1 | grep -v '^Svt\[info\]' | tee prepare.log
 
       - name: Collect the md5 references (no media)
@@ -3632,8 +3637,13 @@ jobs:
       - name: ffmpeg and ffprobe with libdav1d
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          for attempt in 1 2 3; do
+            if sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 10
+          done
           ffprobe -hide_banner -version | head -n 1
           ffprobe -hide_banner -decoders 2>/dev/null | grep libdav1d
 

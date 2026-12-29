@@ -442,10 +442,10 @@ impl Scheduler {
                 }
             }
         }
-        self.changed.notify_all();
         for report in &reports {
             (self.report)(report);
         }
+        self.changed.notify_all();
     }
 }
 
