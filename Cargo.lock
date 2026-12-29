@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "rav1g"
-version = "0.9.0-alpha.11"
+version = "0.9.0-alpha.12"
 dependencies = [
  "rav1g-parse",
  "rav1g-sys",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "rav1g-dec"
-version = "0.9.0-alpha.11"
+version = "0.9.0-alpha.12"
 dependencies = [
  "cc",
  "rav1g",
@@ -914,14 +914,14 @@ dependencies = [
 
 [[package]]
 name = "rav1g-header"
-version = "0.9.0-alpha.11"
+version = "0.9.0-alpha.12"
 dependencies = [
  "cbindgen",
 ]
 
 [[package]]
 name = "rav1g-parse"
-version = "0.9.0-alpha.11"
+version = "0.9.0-alpha.12"
 dependencies = [
  "rav1d",
  "rav1g-sys",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "rav1g-parse-check"
-version = "0.9.0-alpha.11"
+version = "0.9.0-alpha.12"
 dependencies = [
  "rav1g-parse",
  "rav1g-sys",
@@ -937,11 +937,11 @@ dependencies = [
 
 [[package]]
 name = "rav1g-sys"
-version = "0.9.0-alpha.11"
+version = "0.9.0-alpha.12"
 
 [[package]]
 name = "rav1g-tables"
-version = "0.9.0-alpha.11"
+version = "0.9.0-alpha.12"
 dependencies = [
  "rav1g-sys",
 ]
