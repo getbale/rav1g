@@ -16,8 +16,10 @@ uavsync = ["rav1g/uavsync"]
 shader-pick = ["rav1g/shader-pick"]
 
 [dependencies]
-# With the interface for C: -capi runs a task through the functions of rav1g.h.
-rav1g = { workspace = true, features = ["capi"] }
+# With the interface for C: -capi runs a task through the functions of rav1g.h,
+# and test-exports supplies av1_set_intra_step_timing / av1_set_pipeline_prepare_test
+# for player_common linked into rav1g_dec_shim.
+rav1g = { workspace = true, features = ["capi", "test-exports"] }
 
 [dependencies.windows]
 version = "0.62"

@@ -219,7 +219,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
           $clock = [Diagnostics.Stopwatch]::StartNew()
-          & src/testing/uwp_dx12_player/build_rav1g_dll.ps1 -Shaders '${{ steps.shaders.outputs.dir }}' -Features 'capi,app-container' `
+          & src/testing/uwp_dx12_player/build_rav1g_dll.ps1 -Shaders '${{ steps.shaders.outputs.dir }}' -Features 'capi,app-container,test-exports' `
             -TargetDir target-app-clang -Out rust-clang
           "## Rust library for the default package, linked by lld-link", '', "cargo rustc: $([math]::Round($clock.Elapsed.TotalMinutes, 1)) min ($(rustc --version); $(& (Join-Path $llvm 'lld-link.exe') --version | Select-Object -First 1))." >> $env:GITHUB_STEP_SUMMARY
 
@@ -311,6 +311,14 @@ jobs:
           path: out/
           if-no-files-found: warn
 
+      # The library for release, without internal test-only av1_set_* exports (test-exports).
+      - name: Rust library for release, linked by lld-link (rav1g.dll without test-exports)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & src/testing/uwp_dx12_player/build_rav1g_dll.ps1 -Shaders '${{ steps.shaders.outputs.dir }}' -Features 'capi,app-container' `
+            -TargetDir target-app-clang -Out rust-release
+
       # The library of the default package by itself, as an application loads it (docs/integration.md):
       # rav1g.dll with its import library and its symbols. The job release publishes it for a tag.
       - name: Preserve rav1g.dll of the default package
@@ -318,9 +326,9 @@ jobs:
         with:
           name: rav1g-dll-x64-${{ github.run_id }}
           path: |
-            rust-clang/rav1g.dll
-            rust-clang/rav1g.dll.lib
-            rust-clang/rav1g.pdb
+            rust-release/rav1g.dll
+            rust-release/rav1g.dll.lib
+            rust-release/rav1g.pdb
           if-no-files-found: error
 
       # The hevcPlayback package: the default package of this run with one more line in its manifest,
@@ -428,7 +436,7 @@ jobs:
           $env:CARGO_ENCODED_RUSTFLAGS = "-Ctarget-feature=-crt-static${separator}--cfg${separator}windows_slim_errors"
           New-Item -ItemType Directory -Force rust-msvc | Out-Null
           $clock = [Diagnostics.Stopwatch]::StartNew()
-          cargo build --manifest-path src/Cargo.toml --release --locked -p rav1g --lib --features capi,app-container `
+          cargo build --manifest-path src/Cargo.toml --release --locked -p rav1g --lib --features capi,app-container,test-exports `
             --target-dir target-app-msvc
           if ($LASTEXITCODE -ne 0) { throw 'cargo build of the library failed' }
           Copy-Item target-app-msvc/release/rav1g.lib rust-msvc/
@@ -524,7 +532,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & src/testing/uwp_dx12_player/build_rav1g_dll.ps1 -Shaders '${{ steps.uavsync-shaders.outputs.dir }}' -Features 'capi,app-container,uavsync' `
+          & src/testing/uwp_dx12_player/build_rav1g_dll.ps1 -Shaders '${{ steps.uavsync-shaders.outputs.dir }}' -Features 'capi,app-container,uavsync,test-exports' `
             -TargetDir target-app-uavsync -Out rust-uavsync
 
       - name: Stamp the uavsync package (same identity, revision 1)
@@ -609,7 +617,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & src/testing/uwp_dx12_player/build_rav1g_dll.ps1 -Shaders '${{ steps.pick-shaders.outputs.dir }}' -Features 'capi,app-container,shader-pick' `
+          & src/testing/uwp_dx12_player/build_rav1g_dll.ps1 -Shaders '${{ steps.pick-shaders.outputs.dir }}' -Features 'capi,app-container,shader-pick,test-exports' `
             -TargetDir target-app-clang -Out rust-dxc
 
       - name: Stamp the shader-pick package (same identity, revision 4)

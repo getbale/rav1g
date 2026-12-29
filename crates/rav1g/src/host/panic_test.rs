@@ -19,7 +19,7 @@ static PLACE: AtomicI32 = AtomicI32::new(AV1_PANIC_OFF);
 static FRAME: AtomicI32 = AtomicI32::new(0);
 
 /// `av1_set_panic_test` (`dx/av1_perf.h`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "test-exports", unsafe(no_mangle))]
 pub extern "C" fn av1_set_panic_test(place: c_int, frame: c_int) {
     FRAME.store(frame, Ordering::Relaxed);
     PLACE.store(place, Ordering::Relaxed);

@@ -186,7 +186,7 @@ fn compile_rank(name: &str, first: u32) -> (usize, usize, bool) {
 static PREPARE_TEST: AtomicI32 = AtomicI32::new(0);
 
 /// `av1_set_pipeline_prepare_test` (`dx/av1_perf.h`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "test-exports", unsafe(no_mangle))]
 pub extern "C" fn av1_set_pipeline_prepare_test(mode: c_int) {
     PREPARE_TEST.store(mode.clamp(0, 2), Ordering::Relaxed);
 }

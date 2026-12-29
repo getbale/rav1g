@@ -110,7 +110,7 @@ pub unsafe extern "C" fn av1_log_video_memory_now(d3d12device: *mut c_void, labe
 static POISON_BUFFERS: AtomicI32 = AtomicI32::new(AV1_POISON_OFF);
 
 /// `av1_set_poison_buffers` (`dx/av1_perf.h`).
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "test-exports", unsafe(no_mangle))]
 pub extern "C" fn av1_set_poison_buffers(level: c_int) {
     POISON_BUFFERS.store(level, Ordering::Relaxed);
 }

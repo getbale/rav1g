@@ -47,7 +47,7 @@ static WANTED: RwLock<Option<Wanted>> = RwLock::new(None);
 /// # Safety
 /// `frames` is null or valid for `count` numbers; `cb` may be called with `private` from the completion
 /// thread of any decoder until it is replaced.
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "test-exports", unsafe(no_mangle))]
 pub unsafe extern "C" fn av1_set_stage_dump(
     cb: sys::av1_stage_dump_cb_fn_t,
     private: *mut c_void,
