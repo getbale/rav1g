@@ -1,0 +1,24 @@
+[package]
+name = "rav1g-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rav1d = { path = "../third_party/rav1d" }
+rav1g-parse = { path = "../crates/rav1g-parse" }
+rav1g-sys = { path = "../crates/rav1g-sys" }
+
+[[bin]]
+name = "parse_sink"
+path = "fuzz_targets/parse_sink.rs"
+test = false
+doc = false
+bench = false
